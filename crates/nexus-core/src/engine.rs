@@ -149,7 +149,7 @@ impl Engine {
         }
     }
 
-    async fn run_steps(&self, run: &Run, sop: &Sop, goal: &str) -> Result<(), String> {
+    async fn run_steps(&self, run: &Arc<Run>, sop: &Sop, goal: &str) -> Result<(), String> {
         let workspace = run.workspace();
         let max_retries = self.config.exit_criteria.max_self_heal_retries.max(1);
         let mut hooks_ok = true;
@@ -264,7 +264,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn agent_step(
         &self,
-        run: &Run,
+        run: &Arc<Run>,
         sop: &Sop,
         step: &Step,
         role: &Role,
@@ -273,6 +273,16 @@ impl Engine {
         workspace: &Path,
         max_retries: u32,
     ) -> Result<(u32, bool), String> {
+        if let Some(model) = self.provider.model() {
+            crate::chat::ChatSession::run_sop_step(
+                run.clone(), sop, step, goal, model, self.config.clone(), self.skills.clone(),
+            ).await?;
+            let attempts = run.events().iter().filter_map(|e| match &e.body {
+                EventBody::SelfHealRetry { step_id, attempt, .. } if step_id == &step.id => Some(*attempt),
+                _ => None,
+            }).max().unwrap_or(1);
+            return Ok((attempts, true));
+        }
         let sid = step.id.clone();
         let rid = role.id.clone();
         let mut attempt = 1u32;

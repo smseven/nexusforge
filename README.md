@@ -6,7 +6,7 @@
 두 가지 모드가 있다.
 
 - **대화형 개발**: 구독 계정으로 로그인된 AI 엔진 CLI(Claude Code, Codex 등)를 골라 대화로 지시한다. 실제 AI 가 일한다.
-- **SOP 실행**: 역할별 에이전트가 정해진 절차대로 일하는 모습을 보여 준다. 에이전트는 대본대로 움직이는 시뮬레이션이다.
+- **SOP 실행**: AI 엔진을 선택하면 역할별 실제 에이전트가 산출물을 인수인계하며 설계 승인 → 구현 → 검증까지 진행한다. 대본 기반 시뮬레이션도 별도로 선택할 수 있다.
 
 기준 문서: [docs/PRD.md](docs/PRD.md)
 
@@ -40,6 +40,12 @@ cargo run -p nexusforge-desktop
 ```
 
 테스트: `cargo test --workspace`
+
+실제 구독 CLI의 승인·완료·반려·대화형 개발 검증은 서버를 띄운 뒤 `node scripts/verify-live.mjs`로 실행한다. 기본값은 Docker이며, Docker가 없는 개발 PC에서 명시적으로 호스트 테스트를 할 때만 `--host`를 붙인다. 이 옵션은 프로젝트의 `harness.toml`을 바꾸지 않는다. 테스트는 알려진 카운터 앱 설계 산출물을 확인하고 그 테스트 실행의 승인 요청에 응답한다. 기록은 `.nexus/live-verification.json`에 저장된다.
+
+브라우저 검증은 `npm install --prefix .nexus/browser-check --no-save playwright` 후 `node scripts/verify-studio.mjs`로 실행한다. Chrome과 빌드된 서버가 필요하다. 포트 4778에서 Docker와 `node:24-alpine` 이미지의 준비 상태를 확인한 뒤 역할 그래프, 설계 열람·승인, 완료 시간 정지, 실제 대화형 개발을 확인한다. 호스트 실행은 `--host` 옵션으로 선택한다. 스크린샷은 `.nexus/studio-*.png`에 저장한다.
+
+실제 SOP가 만든 카운터 앱의 브라우저 동작은 `node scripts/verify-generated-app.mjs`로 추가 검증한다. `verify-live.mjs`의 성공 기록을 읽고 초기값, 버튼 클릭, 키보드 조작 및 브라우저 오류를 확인한다.
 
 Studio 를 고치면서 볼 때는 서버를 띄운 채 `cd studio && npm run dev` (http://localhost:3000).
 
@@ -94,7 +100,9 @@ Studio 를 고치면서 볼 때는 서버를 띄운 채 `cd studio && npm run de
 - **새 SOP**: `sops/<id>.yaml` 추가. 역할(`roles`)이 그래프의 노드, 인수인계(`handoff`)와 검증(`verify`)이 엣지가 된다.
 - **새 스킬**: `skills/<이름>/SKILL.md` 추가 후 SOP 단계의 `skills` 에 이름을 적는다.
 - **새 스택**: `templates/harness/<id>.toml` 추가. 하네스 생성기의 프리셋 목록에 나타난다.
-- **SOP 실행에 실제 LLM 연결**: `nexus_core::provider::AgentProvider` 트레이트를 구현해 `SimulatedProvider` 자리에 넣는다. 하네스와 Studio 는 그대로다.
+- **SOP 실제 AI 실행**: Studio의 SOP AI 엔진 선택에서 로그인된 CLI를 고른다. API에서는 `POST /api/runs`에 `engine` id를 전달한다. 생략하면 기존 시뮬레이션이다. 실제 AI는 대화형 개발과 같은 하네스 루프로 실행되며 역할의 설명, 단계 목표, 지정 스킬, 이전 역할의 메시지와 공유 산출물을 활용한다.
+- **앱 개발 역할 세분화**: `sops/app-delivery.yaml`은 Coordinator, Product Analyst, Architect, UX Designer, 승인자, Backend, Frontend, QA, Security, Release, Harness의 11개 역할을 정의한다. 역할 설명과 단계별 목표를 YAML에서 수정한다. SOP 산출물 탭에서 설계 문서를 읽고 승인·반려할 수 있다.
+- **경과 시간**: SOP는 승인 대기를 포함한 실행 시간, 대화형 개발은 지시 사이 대기를 제외한 누적 작업 시간을 표시한다.
 
 ## 지금 실제로 동작하는 것과 아닌 것
 
@@ -113,7 +121,9 @@ Studio 를 고치면서 볼 때는 서버를 띄운 채 `cd studio && npm run de
 
 아직 아니다:
 
-- **SOP 실행 모드의 에이전트는 LLM 이 아니라 대본(`*.sim.yaml`)대로 행동한다.** 하네스의 판정만 실제다.
+- SOP에서 **시뮬레이션 에이전트**를 선택하면 대본(`*.sim.yaml`)대로 행동한다. 실제 AI 실행은 엔진을 명시적으로 선택해야 하며, Studio에서 두 실행을 구분해 표시한다.
+- 실제 AI SOP(`app-delivery`) 끝까지 실행은 이 PC에서 `--host` 로만 확인했다. WSL2 의 "가상 머신 플랫폼" 기능이 꺼져 있어 Docker 엔진을 띄우지 못했다. Docker 에서 다시 확인하려면 관리자 권한으로 `wsl --install --no-distribution` 후 재부팅하고 Docker Desktop 을 켠 뒤 `node scripts/verify-live.mjs` 를 옵션 없이 실행한다.
+- 시뮬레이션 대본이 없는 SOP(`app-delivery`)를 시뮬레이션으로 돌리면 단계마다 "(대본 없음)" 메시지만 남긴다.
 - Codex 어댑터는 호출 경로까지만 확인했다. 이 PC 에서는 Codex 설정의 모델이 ChatGPT 계정에서 지원되지 않아 실패한다.
 - Gemini 어댑터는 CLI 가 설치돼 있지 않아 확인하지 못했다.
 - 에이전트가 하네스를 스스로 고치는 완전 자동 진화는 없다. 제안까지만 자동이고 반영은 사람의 승인이 필요하다(의도한 설계).
@@ -121,7 +131,7 @@ Studio 를 고치면서 볼 때는 서버를 띄운 채 `cd studio && npm run de
 - 메모리는 에이전트가 "기억하기"를 할 때만 쌓인다. 대화 전체를 자동 요약하지는 않는다. 대화 기록이 길어지면 오래된 것부터 버린다.
 - 스킬이 아주 많아졌을 때의 검색·중복 정리·품질 검증은 없다. 목록 전체를 프롬프트에 싣는다.
 - 대화형 개발의 결과를 실제 프로젝트에 반영(병합)하는 기능은 없다. 작업 폴더에서 직접 가져가야 한다.
-- 엔진 답을 한 번에 받는다(글자 단위 스트리밍 없음). 지시 하나에 엔진과 최대 12번 주고받는다.
+- 엔진 답을 한 번에 받는다(글자 단위 스트리밍 없음). 지시 하나 또는 SOP 단계 하나에 엔진과 최대 12번 주고받는다. 한도를 넘기면 완료로 처리하지 않고 오류로 중단한다.
 - gVisor 같은 커널 수준 격리와 컨테이너 풀(웜 풀)은 없다. 일반 Docker 컨테이너를 명령마다 띄운다.
 - Node.js 외 스택 프리셋(TypeScript, Rust, Spring Boot, Python)은 설정 형식만 검증했고, 해당 도구와 이미지로 실제 실행해 보지는 않았다.
 - MCP 연동, CLI, 레거시 지식 그래프, 배포 자동화, 설치 파일(인스톨러) 패키징은 범위 밖이다.

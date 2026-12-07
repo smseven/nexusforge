@@ -7,6 +7,7 @@ import { deriveRun, edgeId } from '@/lib/runState';
 import type { Bootstrap, HarnessConfig, RunEvent, SandboxStatus, SkillMeta } from '@/lib/types';
 
 import { Chat } from './Chat';
+import { ElapsedTime } from './ElapsedTime';
 import { Files } from './Files';
 import { Graph, type Pulse } from './Graph';
 import { HarnessGenerator, type AppliedHarness } from './HarnessGenerator';
@@ -20,6 +21,8 @@ type Tab = 'chat' | 'files' | 'timeline' | 'harness' | 'skills' | 'memory';
 const DEFAULT_GOAL: Record<string, string> = {
   'fullstack-feature': '게시글 URL 슬러그 생성 기능 추가',
   'legacy-modernize': '가격 계산 모듈 현대화',
+  'app-delivery':
+    'PRD: 0에서 시작하는 오프라인 브라우저 카운터 앱. 접근 가능한 증가 버튼으로 1씩 올린다. Design stack: HTML/CSS와 브라우저 ES 모듈, 외부 패키지 없음. 테스트는 node:test.',
 };
 
 function HarnessSummary({ config, source }: { config: HarnessConfig; source: string }) {
@@ -143,6 +146,7 @@ export function Studio() {
   const [chat, setChat] = useState<{ id: string; workspace: string; harness: string } | null>(null);
   const [chatEvents, setChatEvents] = useState<RunEvent[]>([]);
   const [sending, setSending] = useState(false);
+  const [sopEngine, setSopEngine] = useState('');
   const chatStream = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -154,6 +158,7 @@ export function Studio() {
         setSopId(first);
         setGoal(DEFAULT_GOAL[first] ?? '');
         setEngineId(b.engines.find((e) => e.available)?.id ?? b.engines[0]?.id ?? '');
+        setSopEngine(b.engines.find((e) => e.available)?.id ?? '');
         if (!b.sops.some((s) => s.interactive) || b.engines.length === 0) {
           setMode('sop');
           setTab('timeline');
@@ -259,7 +264,7 @@ export function Studio() {
     resetSop();
     setTab('timeline');
     try {
-      const { runId } = await api.startRun(sop.id, goal, applied?.toml);
+      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined);
       setRunId(runId);
       sopStream.current = subscribe(
         runId,
@@ -375,6 +380,7 @@ export function Studio() {
       ]
     : [
         { id: 'timeline', label: '타임라인', count: events.length || undefined },
+        { id: 'files', label: '산출물' },
         { id: 'harness', label: '하네스' },
         { id: 'skills', label: '스킬', count: boot.skills.length },
       ];
@@ -434,6 +440,10 @@ export function Studio() {
           </>
         ) : (
           <>
+            <select className="select" value={sopEngine} onChange={(e) => { resetSop(); setSopEngine(e.target.value); }} disabled={running} aria-label="SOP AI 엔진 선택">
+              <option value="">시뮬레이션 에이전트</option>
+              {boot.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available}>{e.name}{e.available ? '' : ' (미설치)'}</option>)}
+            </select>
             <select className="select" value={sopId} onChange={(e) => changeSop(e.target.value)} disabled={running} aria-label="SOP 선택">
               {boot.sops
                 .filter((s) => !s.interactive)
@@ -486,6 +496,7 @@ export function Studio() {
       </header>
 
       <div className="stepper">
+        <ElapsedTime events={events} interactive={isChat} />
         {isChat ? (
           <>
             <span className="badge-real" title="선택한 AI 엔진을 구독 계정으로 호출합니다. 엔진에는 도구가 없고, 모든 행동은 하네스를 거쳐 격리 작업 폴더에서 수행됩니다.">
@@ -497,8 +508,8 @@ export function Studio() {
           </>
         ) : (
           <>
-            <span className="badge-sim" title="LLM 을 호출하지 않고 대본대로 행동합니다. 가드레일·훅·완료 조건 판정은 실제로 실행됩니다.">
-              시뮬레이션 에이전트 · 실제 하네스
+            <span className={sopEngine ? 'badge-real' : 'badge-sim'} title={sopEngine ? '각 역할이 실제 AI 엔진을 호출하고 모든 행동은 하네스를 거칩니다.' : 'LLM 을 호출하지 않고 대본대로 행동합니다. 하네스 판정은 실제입니다.'}>
+              {sopEngine ? '실제 AI 역할자 · 실제 하네스' : '시뮬레이션 에이전트 · 실제 하네스'}
             </span>
             {sandboxBadge}
             <ol>
@@ -561,7 +572,7 @@ export function Studio() {
               onStop={() => chat && api.stopChat(chat.id).catch((e: Error) => setError(e.message))}
             />
           )}
-          {tab === 'files' && isChat && <Files runId={chat?.id ?? null} version={fileVersion} />}
+          {tab === 'files' && <Files runId={isChat ? chat?.id ?? null : runId} version={fileVersion} />}
           {tab === 'timeline' && (
             <>
               {selectedRole && (
