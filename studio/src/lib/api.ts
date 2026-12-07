@@ -27,8 +27,8 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
-  startRun: (sopId: string, goal: string, harnessToml?: string) =>
-    request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml }),
+  startRun: (sopId: string, goal: string, harnessToml?: string, engine?: string) =>
+    request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine }),
   approve: (runId: string, stepId: string, approved: boolean) =>
     request<{ ok: boolean }>(`/api/runs/${runId}/approval`, { stepId, approved }),
   startChat: (engine: string, harnessToml?: string) =>

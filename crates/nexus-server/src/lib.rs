@@ -21,7 +21,7 @@ use nexus_core::generator::{self, GenerateRequest};
 use nexus_core::guardrails;
 use nexus_core::insights::{self, ProposalStore};
 use nexus_core::memory::MemoryStore;
-use nexus_core::provider::SimulatedProvider;
+use nexus_core::provider::{AgentProvider, LlmProvider, SimulatedProvider};
 use nexus_core::sandbox;
 use nexus_core::skills::SkillRegistry;
 use nexus_core::sop::load_sops;
@@ -98,6 +98,8 @@ struct StartRun {
     /// 이 실행에만 적용할 하네스 설정(TOML). 하네스 생성기의 결과를 그대로 넘긴다. 없으면 프로젝트의 harness.toml.
     #[serde(default)]
     harness_toml: Option<String>,
+    #[serde(default)]
+    engine: Option<String>,
 }
 
 async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Result<Json<Value>, ApiError> {
@@ -119,11 +121,21 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         Some(text) => ("generated".to_string(), HarnessConfig::parse(text).map_err(bad)?),
         None => ("project".to_string(), HarnessConfig::load(&root).map_err(bad)?),
     };
+    let provider: Arc<dyn AgentProvider> = if let Some(id) = req.engine.as_deref() {
+        let spec = load_engines(&root).map_err(bad)?.into_iter().find(|e| e.id == id)
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "등록되지 않은 AI 엔진입니다"))?;
+        if !is_available(&spec) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "선택한 AI 엔진 CLI를 찾을 수 없습니다"));
+        }
+        let cwd = state.cfg.data.join("engine-cwd");
+        std::fs::create_dir_all(&cwd).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Arc::new(LlmProvider(Arc::new(CliModel { spec, cwd })))
+    } else { Arc::new(SimulatedProvider::new(&root)) };
     let engine = Engine {
         harness_name,
         config,
         skills: SkillRegistry::load(&root).map_err(bad)?,
-        provider: Arc::new(SimulatedProvider::new(root)),
+        provider,
         pace_ms: state.cfg.pace_ms,
     };
     let run = Run::new(&sop.id, &state.cfg.data).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;

@@ -59,7 +59,7 @@ export function Files({ runId, version }: { runId: string | null; version: numbe
     return (
       <div className="empty">
         <b>아직 작업 폴더가 없습니다</b>
-        <span>대화를 시작하면 이 대화만의 격리된 작업 폴더가 만들어지고, 에이전트가 쓴 파일이 여기에 나타납니다.</span>
+        <span>SOP 또는 대화를 시작하면 전용 작업 폴더가 만들어지고, 역할자가 작성한 산출물이 여기에 나타납니다.</span>
       </div>
     );
   }

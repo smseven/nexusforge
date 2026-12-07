@@ -115,9 +115,40 @@ pub struct ChatSession {
     busy: AtomicBool,
     cancel: AtomicBool,
     turns: AtomicU32,
+    sop_mode: bool,
 }
 
 impl ChatSession {
+    /// SOP의 역할과 step id를 유지하면서 기존 읽기·쓰기·실행 하네스를 재사용한다.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_sop_step(
+        run: Arc<Run>, sop: &Sop, step: &Step, goal: &str,
+        model: Arc<dyn ChatModel>, config: HarnessConfig, skills: SkillRegistry,
+    ) -> Result<(), String> {
+        let role = sop.role(&step.role).ok_or("SOP 역할이 없습니다")?;
+        let harness = sop.roles.iter().find(|r| r.kind == RoleKind::Harness).ok_or("하네스 역할이 없습니다")?;
+        let context: Vec<String> = run.events().iter().filter_map(|event| match &event.body {
+            EventBody::AgentMessage { role, text, .. } => Some(format!("{role}: {text}")),
+            EventBody::ApprovalResolved { approved, .. } => Some(format!("Human approval: {approved}")),
+            _ => None,
+        }).collect();
+        let data = run.dir().parent().and_then(Path::parent).ok_or("데이터 경로가 없습니다")?;
+        let session = Self {
+            memory: MemoryStore::new(data), run: run.clone(), model, config, skills,
+            loaded_skills: Mutex::new(step.skills.clone()),
+            human: String::new(), agent: role.id.clone(), harness: harness.id.clone(),
+            transcript: Mutex::new(Vec::new()), busy: AtomicBool::new(true),
+            cancel: AtomicBool::new(false), turns: AtomicU32::new(0),
+            sop_mode: true,
+        };
+        session.remember(format!(
+            "PROJECT REQUIREMENTS AND DESIGN STACK:\n{goal}\nSOP: {}\nYour role: {} — {}\nRole responsibilities: {}\nCurrent step: {}\nStep acceptance criteria: {}\nEarlier role handoffs:\n{}\nComplete ONLY this step. Read earlier artifacts from the workspace before changing them. Write durable artifacts for downstream roles. Never claim completion without checking your work.",
+            sop.name, role.name, role.title, role.description.as_deref().unwrap_or(""),
+            step.title, step.goal.as_deref().unwrap_or(&step.title), context.join("\n"),
+        ));
+        session.work(&step.id).await
+    }
+
     /// `sop` 는 사람·에이전트·하네스 역할을 하나씩 가진 대화형 SOP 여야 한다.
     pub fn new(
         sop: &Sop,
@@ -147,6 +178,7 @@ impl ChatSession {
             busy: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             turns: AtomicU32::new(0),
+            sop_mode: false,
         }))
     }
 
@@ -175,7 +207,8 @@ impl ChatSession {
         t.push(entry);
         // 오래된 기록부터 버려 프롬프트 길이를 일정하게 유지한다.
         while t.len() > 2 && t.iter().map(|e| e.chars().count()).sum::<usize>() > TRANSCRIPT_BUDGET {
-            t.remove(0);
+            // SOP의 PRD·역할·인수 조건은 결과가 길어져도 끝까지 유지한다.
+            t.remove(if self.sop_mode { 1 } else { 0 });
         }
     }
 
@@ -335,11 +368,15 @@ Now reply with the next JSON object."#,
                 ok: answer.is_ok(),
             });
             let answer = answer.map_err(|e| format!("{e:#}"))?;
-            let reply = parse_reply(&answer);
+            let reply = if self.sop_mode {
+                extract_json(&answer).and_then(|json| serde_json::from_str::<Reply>(json).ok())
+                    .ok_or("SOP 엔진이 유효한 행동 JSON을 반환하지 않았습니다")?
+            } else { parse_reply(&answer) };
             self.remember(format!("ASSISTANT: {}", clip(&answer, 6_000)));
 
             let mut results: Vec<String> = Vec::new();
             let mut written: Vec<String> = Vec::new();
+            let mut action_failed = false;
             for action in reply.actions {
                 match action {
                     Action::Say { text } => {
@@ -348,6 +385,7 @@ Now reply with the next JSON object."#,
                     Action::Read { path } => {
                         if let Some(v) = guardrails::check_path(cfg, &path) {
                             results.push(format!("read {path} -> BLOCKED ({}): {}", v.rule, v.detail));
+                            action_failed = true;
                             run.emit(EventBody::GuardrailBlocked {
                                 step_id: sid.to_string(),
                                 role: agent.clone(),
@@ -367,12 +405,13 @@ Now reply with the next JSON object."#,
                                 });
                                 results.push(format!("read {path} ->\n{}", clip(&content, READ_LIMIT)));
                             }
-                            Err(e) => results.push(format!("read {path} -> ERROR: {e}")),
+                            Err(e) => { action_failed = true; results.push(format!("read {path} -> ERROR: {e}")); },
                         }
                     }
                     Action::Write { path, content } => {
                         if let Some(v) = guardrails::check_write(cfg, &path, &content) {
                             results.push(format!("write {path} -> BLOCKED ({}): {}", v.rule, v.detail));
+                            action_failed = true;
                             run.emit(EventBody::GuardrailBlocked {
                                 step_id: sid.to_string(),
                                 role: agent.clone(),
@@ -401,7 +440,7 @@ Now reply with the next JSON object."#,
                                     written.push(path);
                                 }
                             }
-                            Err(e) => results.push(format!("write {path} -> ERROR: {e}")),
+                            Err(e) => { action_failed = true; results.push(format!("write {path} -> ERROR: {e}")); },
                         }
                     }
                     Action::Skill { name } => match self.skills.get(&name) {
@@ -432,6 +471,7 @@ Now reply with the next JSON object."#,
                     Action::Run { command } => {
                         if let Some(v) = guardrails::check_command(cfg, &command) {
                             results.push(format!("run `{command}` -> BLOCKED ({}): {}", v.rule, v.detail));
+                            action_failed = true;
                             run.emit(EventBody::GuardrailBlocked {
                                 step_id: sid.to_string(),
                                 role: agent.clone(),
@@ -442,6 +482,7 @@ Now reply with the next JSON object."#,
                             continue;
                         }
                         let out = crate::sandbox::exec(cfg, &command, &workspace).await;
+                        action_failed |= out.exit_code != Some(0);
                         let output = clip(out.output.trim_end(), 2_000);
                         results.push(format!("run `{command}` -> exit {:?}\n{output}", out.exit_code));
                         run.emit(EventBody::ToolCommand {
@@ -455,7 +496,7 @@ Now reply with the next JSON object."#,
                 }
             }
 
-            let mut must_continue = false;
+            let mut must_continue = action_failed;
             if !written.is_empty() {
                 run.emit(EventBody::Handoff {
                     step_id: sid.to_string(),
@@ -510,7 +551,7 @@ Now reply with the next JSON object."#,
                 self.remember(format!("RESULTS:\n{}", results.join("\n")));
             }
             // 끝났다고 했고 고칠 것이 없으면 종료. 결과를 받을 행동이 없었는데 계속하겠다는 경우도 종료한다.
-            if !must_continue && (reply.done || !had_results) {
+            if !must_continue && (reply.done || (!self.sop_mode && !had_results)) {
                 return Ok(());
             }
         }

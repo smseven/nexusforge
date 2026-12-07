@@ -241,6 +241,8 @@ select:focus-visible,
 }
 .stepper ol {
   flex: 1;
+  min-width: 0;
+  overflow-x: auto;
   display: flex;
   gap: 6px;
   list-style: none;
@@ -1742,3 +1744,6 @@ select:focus-visible,
 .proposal footer small {
   flex: 1;
 }
+/* 이벤트 타임스탬프에서 계산하는 개발 경과 시간 */
+.elapsed-time { display: inline-flex; flex: none; align-items: center; gap: 8px; white-space: nowrap; font-size: 12px; }
+.elapsed-time b { font-variant-numeric: tabular-nums; font-family: monospace; }

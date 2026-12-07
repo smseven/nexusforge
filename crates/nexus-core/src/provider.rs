@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -34,8 +35,21 @@ pub struct StepContext<'a> {
 #[async_trait]
 pub trait AgentProvider: Send + Sync {
     fn name(&self) -> &str;
+    fn model(&self) -> Option<Arc<dyn crate::engines::ChatModel>> { None }
     /// 한 번의 시도에서 에이전트가 하려는 행동 목록. 실행 여부는 하네스가 결정한다.
     async fn act(&self, ctx: &StepContext<'_>) -> Result<Vec<AgentAction>>;
+}
+
+/// 실제 CLI 모델. 행동 실행은 대화형 개발과 같은 하네스 루프가 담당한다.
+pub struct LlmProvider(pub Arc<dyn crate::engines::ChatModel>);
+
+#[async_trait]
+impl AgentProvider for LlmProvider {
+    fn name(&self) -> &str { self.0.name() }
+    fn model(&self) -> Option<Arc<dyn crate::engines::ChatModel>> { Some(self.0.clone()) }
+    async fn act(&self, _: &StepContext<'_>) -> Result<Vec<AgentAction>> {
+        anyhow::bail!("실제 AI는 하네스 대화 루프를 통해 실행해야 합니다")
+    }
 }
 
 #[derive(Deserialize)]

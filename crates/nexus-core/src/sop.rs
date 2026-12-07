@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use crate::model::{Gate, RoleKind, Sop};
 
 pub fn parse_sop(text: &str) -> Result<Sop> {
-    let sop: Sop = serde_yaml_ng::from_str(text)?;
+    let sop: Sop = serde_yaml_ng::from_str(text.trim_start_matches('\u{feff}'))?;
     validate(&sop)?;
     Ok(sop)
 }
