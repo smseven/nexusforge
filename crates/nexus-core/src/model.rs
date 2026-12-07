@@ -189,6 +189,12 @@ pub enum EventBody {
     RunCompleted {},
     #[serde(rename = "run.failed")]
     RunFailed { reason: String },
+    /// 사용자가 실행을 멈췄다. `step_id` 는 끝내지 못한 단계(재개하면 여기부터 다시 한다).
+    #[serde(rename = "run.stopped", rename_all = "camelCase")]
+    RunStopped { step_id: String, role: String },
+    /// 멈춘 실행을 `step_id` 단계부터 다시 시작했다.
+    #[serde(rename = "run.resumed", rename_all = "camelCase")]
+    RunResumed { step_id: String, role: String },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -207,4 +213,6 @@ pub enum RunStatus {
     Running,
     Completed,
     Failed,
+    /// 사용자가 멈췄다. 같은 서버 프로세스 안에서 재개할 수 있다.
+    Stopped,
 }

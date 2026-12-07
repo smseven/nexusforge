@@ -49,6 +49,15 @@ struct AppState {
     cfg: AppConfig,
     runs: Mutex<HashMap<String, Arc<Run>>>,
     chats: Mutex<HashMap<String, Arc<ChatSession>>>,
+    /// SOP 실행을 재개할 때 다시 쓰는 엔진·SOP·목표. 시작할 때 고정한 것을 그대로 쓴다.
+    sop_runs: Mutex<HashMap<String, SopRun>>,
+}
+
+#[derive(Clone)]
+struct SopRun {
+    engine: Arc<Engine>,
+    sop: nexus_core::model::Sop,
+    goal: String,
 }
 
 type Shared = Arc<AppState>;
@@ -131,18 +140,44 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         std::fs::create_dir_all(&cwd).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         Arc::new(LlmProvider(Arc::new(CliModel { spec, cwd })))
     } else { Arc::new(SimulatedProvider::new(&root)) };
-    let engine = Engine {
+    let engine = Arc::new(Engine {
         harness_name,
         config,
         skills: SkillRegistry::load(&root).map_err(bad)?,
         provider,
         pace_ms: state.cfg.pace_ms,
-    };
+    });
     let run = Run::new(&sop.id, &state.cfg.data).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.runs.lock().unwrap().insert(run.id.clone(), run.clone());
+    state.sop_runs.lock().unwrap().insert(run.id.clone(), SopRun { engine: engine.clone(), sop: sop.clone(), goal: goal.clone() });
     let id = run.id.clone();
     tokio::spawn(async move { engine.execute(run, sop, goal).await });
     Ok(Json(json!({ "runId": id })))
+}
+
+fn find_sop_run(state: &Shared, id: &str) -> Result<(Arc<Run>, SopRun), ApiError> {
+    let run = find_run(state, id)?;
+    let ctx = state.sop_runs.lock().unwrap().get(id).cloned()
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "SOP 실행이 아닙니다"))?;
+    Ok((run, ctx))
+}
+
+/// 진행 중인 SOP 실행을 멈춘다. 엔진은 다음 안전한 지점에서 멈추고 `run.stopped` 를 남긴다.
+async fn stop_run(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let (run, _) = find_sop_run(&state, &id)?;
+    if run.request_stop() {
+        Ok(Json(json!({ "ok": true })))
+    } else {
+        Err(api_error(StatusCode::CONFLICT, "진행 중인 실행이 아니거나 이미 중단을 요청했습니다"))
+    }
+}
+
+/// 멈춘 SOP 실행을 끝내지 못한 단계부터 다시 시작한다. 같은 작업 폴더와 이벤트 기록을 이어 쓴다.
+async fn resume_run(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let (run, ctx) = find_sop_run(&state, &id)?;
+    let from = run.prepare_resume(&ctx.sop).map_err(|e| api_error(StatusCode::CONFLICT, e))?;
+    tokio::spawn(async move { ctx.engine.resume(run, ctx.sop, ctx.goal, from).await });
+    Ok(Json(json!({ "ok": true })))
 }
 
 fn find_run(state: &Shared, id: &str) -> Result<Arc<Run>, ApiError> {
@@ -463,7 +498,7 @@ async fn sandbox_pull(State(state): State<Shared>, Json(req): Json<SandboxReques
 
 pub fn router(cfg: AppConfig) -> Router {
     let studio = cfg.studio.clone();
-    let state: Shared = Arc::new(AppState { cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()) });
+    let state: Shared = Arc::new(AppState { cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()), sop_runs: Mutex::new(HashMap::new()) });
     Router::new()
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/harness/detect", post(harness_detect))
@@ -472,6 +507,8 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/runs", post(start_run))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/approval", post(approve))
+        .route("/api/runs/{id}/stop", post(stop_run))
+        .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/runs/{id}/files", get(run_files))
         .route("/api/runs/{id}/file", get(run_file))
         .route("/api/memory", get(memory_list))

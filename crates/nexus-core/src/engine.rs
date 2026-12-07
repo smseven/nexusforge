@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::checkpoint;
 use crate::config::HarnessConfig;
@@ -29,7 +29,12 @@ pub struct Run {
     inner: Mutex<RunInner>,
     tx: broadcast::Sender<RunEvent>,
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// 사용자의 중단 요청. 엔진은 안전한 지점(단계 사이, 승인 대기, 엔진 호출 대기)에서 이를 보고 멈춘다.
+    stop: watch::Sender<bool>,
 }
+
+/// 중단 요청 때문에 단계를 끝내지 못했을 때 쓰는 사유. 실패와 구분하는 데는 `Run::stop_requested` 를 쓴다.
+pub const STOPPED_BY_USER: &str = "사용자가 중단했습니다";
 
 impl Run {
     pub fn new(sop_id: &str, data_root: &Path) -> std::io::Result<Arc<Self>> {
@@ -44,6 +49,7 @@ impl Run {
             inner: Mutex::new(RunInner { events: Vec::new(), status: RunStatus::Running }),
             tx,
             approvals: Mutex::new(HashMap::new()),
+            stop: watch::Sender::new(false),
         }))
     }
 
@@ -79,6 +85,8 @@ impl Run {
         match &body {
             EventBody::RunCompleted {} => inner.status = RunStatus::Completed,
             EventBody::RunFailed { .. } => inner.status = RunStatus::Failed,
+            EventBody::RunStopped { .. } => inner.status = RunStatus::Stopped,
+            EventBody::RunStarted { .. } | EventBody::RunResumed { .. } => inner.status = RunStatus::Running,
             _ => {}
         }
         let event = RunEvent {
@@ -102,6 +110,39 @@ impl Run {
         rx
     }
 
+    /// 진행 중인 실행에 중단을 요청한다. 진행 중이 아니거나 이미 요청했으면 false.
+    pub fn request_stop(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.status == RunStatus::Running && self.stop.send_if_modified(|v| !std::mem::replace(v, true))
+    }
+
+    pub fn stop_requested(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    /// 중단이 요청될 때까지 기다린다. `select!` 로 오래 걸리는 대기와 함께 쓴다.
+    pub async fn stopped(&self) {
+        let mut rx = self.stop.subscribe();
+        let _ = rx.wait_for(|v| *v).await;
+    }
+
+    /// 멈춘 실행을 재개할 준비를 한다. 끝내지 못한 첫 단계의 위치를 돌려준다.
+    /// 상태를 바로 진행 중으로 바꿔 같은 실행이 두 번 재개되지 않게 한다.
+    pub fn prepare_resume(&self, sop: &Sop) -> Result<usize, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.status != RunStatus::Stopped {
+            return Err("멈춘 실행만 재개할 수 있습니다".into());
+        }
+        let index = resume_index(sop, &inner.events).ok_or("남은 단계가 없습니다")?;
+        inner.status = RunStatus::Running;
+        self.stop.send_replace(false);
+        Ok(index)
+    }
+
+    fn cancel_approval(&self, step_id: &str) {
+        self.approvals.lock().unwrap().remove(step_id);
+    }
+
     /// 대기 중인 승인 요청에 답한다. 대기 중인 요청이 없으면 false.
     pub fn resolve_approval(&self, step_id: &str, approved: bool) -> bool {
         match self.approvals.lock().unwrap().remove(step_id) {
@@ -119,6 +160,13 @@ pub struct Engine {
     pub provider: Arc<dyn AgentProvider>,
     /// 이벤트 사이 간격. 시뮬레이션을 눈으로 따라갈 수 있게 한다. 테스트에서는 0.
     pub pace_ms: u64,
+}
+
+/// 아직 끝내지 못한 첫 단계의 위치. 모든 단계를 끝냈으면 None.
+fn resume_index(sop: &Sop, events: &[RunEvent]) -> Option<usize> {
+    sop.steps.iter().position(|step| {
+        !events.iter().any(|e| matches!(&e.body, EventBody::StepCompleted { step_id, .. } if step_id == &step.id))
+    })
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -143,19 +191,42 @@ impl Engine {
             provider: self.provider.name().to_string(),
             harness: self.harness_name.clone(),
         });
-        match self.run_steps(&run, &sop, &goal).await {
+        self.finish(&run, &sop, &goal, 0).await;
+    }
+
+    /// `Run::prepare_resume` 가 돌려준 단계부터 실행을 이어 간다. 작업 폴더와 이벤트 기록은 그대로 이어 쓴다.
+    pub async fn resume(&self, run: Arc<Run>, sop: Sop, goal: String, from: usize) {
+        let Some(step) = sop.steps.get(from) else { return };
+        run.emit(EventBody::RunResumed { step_id: step.id.clone(), role: step.role.clone() });
+        self.finish(&run, &sop, &goal, from).await;
+    }
+
+    async fn finish(&self, run: &Arc<Run>, sop: &Sop, goal: &str, from: usize) {
+        match self.run_steps(run, sop, goal, from).await {
             Ok(()) => run.emit(EventBody::RunCompleted {}),
+            Err(_) if run.stop_requested() => {
+                let step = resume_index(sop, &run.events()).and_then(|i| sop.steps.get(i));
+                let (step_id, role) = step.map(|s| (s.id.clone(), s.role.clone())).unwrap_or_default();
+                run.emit(EventBody::RunStopped { step_id, role });
+            }
             Err(reason) => run.emit(EventBody::RunFailed { reason }),
         }
     }
 
-    async fn run_steps(&self, run: &Arc<Run>, sop: &Sop, goal: &str) -> Result<(), String> {
+    async fn run_steps(&self, run: &Arc<Run>, sop: &Sop, goal: &str, from: usize) -> Result<(), String> {
         let workspace = run.workspace();
         let max_retries = self.config.exit_criteria.max_self_heal_retries.max(1);
         let mut hooks_ok = true;
-        let mut worst_attempts = 1u32;
+        // 재개했다면 이미 끝낸 단계의 자가 수정 횟수도 완료 조건에 반영한다.
+        let mut worst_attempts = run.events().iter().filter_map(|e| match &e.body {
+            EventBody::SelfHealRetry { attempt, .. } => Some(*attempt),
+            _ => None,
+        }).max().unwrap_or(1);
 
-        for step in &sop.steps {
+        for step in sop.steps.iter().skip(from) {
+            if run.stop_requested() {
+                return Err(STOPPED_BY_USER.into());
+            }
             let role = sop.role(&step.role).ok_or_else(|| format!("역할 '{}' 없음", step.role))?;
             let sid = step.id.clone();
             let rid = role.id.clone();
@@ -183,7 +254,13 @@ impl Engine {
                         role: rid.clone(),
                         summary: step.goal.clone().unwrap_or_else(|| step.title.clone()),
                     });
-                    let approved = rx.await.unwrap_or(false);
+                    let approved = tokio::select! {
+                        answer = rx => answer.unwrap_or(false),
+                        _ = run.stopped() => {
+                            run.cancel_approval(&sid);
+                            return Err(STOPPED_BY_USER.into());
+                        }
+                    };
                     run.emit(EventBody::ApprovalResolved { step_id: sid.clone(), role: rid.clone(), approved });
                     if !approved {
                         return Err(format!("'{}' 단계에서 반려되었습니다", step.title));
@@ -288,6 +365,9 @@ impl Engine {
         let mut attempt = 1u32;
         let mut feedback: Vec<DiagnosticItem> = Vec::new();
         loop {
+            if run.stop_requested() {
+                return Err(STOPPED_BY_USER.into());
+            }
             let ctx = StepContext { sop, step, role, goal, skills, attempt, feedback: &feedback };
             let actions = self.provider.act(&ctx).await.map_err(|e| format!("에이전트 오류: {e}"))?;
             let mut written: Vec<String> = Vec::new();

@@ -175,9 +175,21 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
           <b>SOP 의 모든 단계를 마쳤습니다</b>
         </Row>
       );
+    case 'run.stopped':
+      return (
+        <Row tone="warn" tag="멈춤">
+          <b>사용자가 실행을 멈췄습니다</b>
+        </Row>
+      );
+    case 'run.resumed':
+      return (
+        <Row tone="ok" tag="재개">
+          <b>멈춘 단계부터 다시 실행합니다</b>
+        </Row>
+      );
     case 'run.failed':
       return (
-        <Row tone="bad" tag="중단">
+        <Row tone="bad" tag="실패">
           <b>{e.reason}</b>
         </Row>
       );

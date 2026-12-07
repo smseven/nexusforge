@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,6 +10,8 @@ use nexus_core::{config::HarnessConfig, engine::{Engine, Run}, engines::ChatMode
 struct Model {
     replies: Mutex<VecDeque<String>>,
     prompts: Mutex<Vec<String>>,
+    /// 첫 호출은 응답하지 않는다(엔진 응답 대기 중 중단을 시험한다).
+    hang_first: AtomicBool,
 }
 
 #[async_trait]
@@ -16,12 +19,15 @@ impl ChatModel for Model {
     fn name(&self) -> &str { "test-model" }
     async fn complete(&self, prompt: &str) -> anyhow::Result<String> {
         self.prompts.lock().unwrap().push(prompt.to_string());
+        if self.hang_first.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.replies.lock().unwrap().pop_front().ok_or_else(|| anyhow::anyhow!("no reply"))
     }
 }
 
 fn setup(replies: &[&str]) -> (Engine, Arc<Model>, Arc<Run>) {
-    let model = Arc::new(Model { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(Vec::new()) });
+    let model = Arc::new(Model { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(Vec::new()), hang_first: AtomicBool::new(false) });
     let config = HarnessConfig::parse(r#"
 [sandbox]
 runtime = "host"
@@ -57,12 +63,20 @@ steps:
 "#).unwrap()
 }
 
-async fn wait_approval(run: &Run) {
+async fn wait_until(run: &Run, done: impl Fn(&[nexus_core::model::RunEvent]) -> bool) {
     tokio::time::timeout(Duration::from_secs(20), async {
-        while !run.events().iter().any(|e| matches!(e.body, EventBody::ApprovalRequested { .. })) {
+        while !done(&run.events()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap();
+}
+
+fn count(events: &[nexus_core::model::RunEvent], f: impl Fn(&EventBody) -> bool) -> usize {
+    events.iter().filter(|e| f(&e.body)).count()
+}
+
+async fn wait_approval(run: &Run) {
+    wait_until(run, |ev| count(ev, |b| matches!(b, EventBody::ApprovalRequested { .. })) > 0).await;
 }
 
 #[tokio::test]
@@ -122,4 +136,57 @@ async fn long_action_results_keep_the_prd_and_role_instructions() {
     assert_eq!(prompts.len(), 6);
     assert!(prompts.last().unwrap().contains("PINNED_PRD_AND_DESIGN_STACK"));
     assert!(prompts.last().unwrap().contains("Your role: Planner"));
+}
+
+#[tokio::test]
+async fn stop_during_approval_then_resume_asks_again_without_redoing_finished_steps() {
+    let (engine, model, run) = setup(&[
+        r#"{"actions":[{"type":"write","path":"plan.md","content":"contract"}],"done":true}"#,
+        r#"{"actions":[{"type":"write","path":"app.mjs","content":"export const value = 1;"}],"done":true}"#,
+    ]);
+    let engine = Arc::new(engine);
+    let task = tokio::spawn({ let (engine, run) = (engine.clone(), run.clone()); async move { engine.execute(run, sop(), "goal".into()).await } });
+    wait_approval(&run).await;
+    assert!(run.prepare_resume(&sop()).is_err(), "a running run cannot be resumed");
+    assert!(run.request_stop());
+    assert!(!run.request_stop(), "second stop request is refused");
+    tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+    assert_eq!(run.status(), RunStatus::Stopped);
+    assert!(!run.resolve_approval("approve", true), "the pending approval is withdrawn");
+    assert!(matches!(&run.events().last().unwrap().body, EventBody::RunStopped { step_id, .. } if step_id == "approve"));
+
+    let from = run.prepare_resume(&sop()).unwrap();
+    assert!(run.prepare_resume(&sop()).is_err(), "cannot resume twice");
+    let task = tokio::spawn({ let run = run.clone(); async move { engine.resume(run, sop(), "goal".into(), from).await } });
+    wait_until(&run, |ev| count(ev, |b| matches!(b, EventBody::ApprovalRequested { .. })) == 2).await;
+    assert!(run.resolve_approval("approve", true));
+    tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+    assert_eq!(run.status(), RunStatus::Completed);
+    let events = run.events();
+    assert_eq!(count(&events, |b| matches!(b, EventBody::StepStarted { step_id, .. } if step_id == "plan")), 1);
+    assert_eq!(count(&events, |b| matches!(b, EventBody::RunResumed { step_id, .. } if step_id == "approve")), 1);
+    assert_eq!(model.prompts.lock().unwrap().len(), 2);
+    assert!(run.workspace().join("app.mjs").exists());
+}
+
+#[tokio::test]
+async fn stop_interrupts_a_waiting_engine_call_and_resume_redoes_that_step() {
+    let (engine, model, run) = setup(&[r#"{"actions":[{"type":"say","text":"planned"}],"done":true}"#]);
+    model.hang_first.store(true, Ordering::SeqCst);
+    let mut sop = sop();
+    sop.steps.retain(|s| s.id == "plan" || s.id == "exit");
+    let engine = Arc::new(engine);
+    let task = tokio::spawn({ let (engine, run, sop) = (engine.clone(), run.clone(), sop.clone()); async move { engine.execute(run, sop, "goal".into()).await } });
+    wait_until(&run, |_| model.prompts.lock().unwrap().len() == 1).await;
+    assert!(run.request_stop());
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("stop must not wait for the engine").unwrap();
+    assert_eq!(run.status(), RunStatus::Stopped);
+    assert!(matches!(&run.events().last().unwrap().body, EventBody::RunStopped { step_id, .. } if step_id == "plan"));
+
+    let from = run.prepare_resume(&sop).unwrap();
+    engine.resume(run.clone(), sop, "goal".into(), from).await;
+    assert_eq!(run.status(), RunStatus::Completed);
+    let prompts = model.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("Run stopped by the user during step 'plan'"));
 }

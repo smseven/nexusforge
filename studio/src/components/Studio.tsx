@@ -147,6 +147,8 @@ export function Studio() {
   const [chatEvents, setChatEvents] = useState<RunEvent[]>([]);
   const [sending, setSending] = useState(false);
   const [sopEngine, setSopEngine] = useState('');
+  // 중단을 요청했지만 엔진이 아직 안전한 지점에 닿지 않은 상태
+  const [stopRequested, setStopRequested] = useState(false);
   const chatStream = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -250,6 +252,29 @@ export function Studio() {
     setPulses([]);
     setRunId(null);
     setError(null);
+    setStopRequested(false);
+  };
+
+  const stopSop = async () => {
+    if (!runId) return;
+    setError(null);
+    try {
+      await api.stopRun(runId);
+      setStopRequested(true);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const resumeSop = async () => {
+    if (!runId) return;
+    setError(null);
+    try {
+      await api.resumeRun(runId);
+      setStopRequested(false);
+    } catch (e) {
+      setError((e as Error).message);
+    }
   };
 
   const changeSop = (id: string) => {
@@ -489,9 +514,23 @@ export function Studio() {
             새 대화
           </button>
         ) : (
-          <button className="btn btn-primary run-btn" onClick={startSop} disabled={running || !goal.trim() || sandboxDown} title={sandboxDown ? sandbox.detail : undefined}>
-            {running ? '실행 중…' : events.length > 0 ? '다시 실행' : '실행'}
-          </button>
+          <>
+            {running && (
+              <button className="btn run-btn" onClick={stopSop} disabled={stopRequested}
+                title="진행 중인 엔진 호출이나 승인 대기를 끊고 멈춥니다. 끝내지 못한 단계는 재개할 때 다시 합니다.">
+                {stopRequested ? '멈추는 중…' : '중단'}
+              </button>
+            )}
+            {run.status === 'stopped' && (
+              <button className="btn btn-primary run-btn" onClick={resumeSop} disabled={sandboxDown}
+                title="같은 작업 폴더에서 끝내지 못한 단계부터 이어서 실행합니다.">
+                재개
+              </button>
+            )}
+            <button className={`btn run-btn${run.status === 'stopped' ? '' : ' btn-primary'}`} onClick={startSop} disabled={running || !goal.trim() || sandboxDown} title={sandboxDown ? sandbox.detail : undefined}>
+              {running ? '실행 중…' : events.length > 0 ? '새로 실행' : '실행'}
+            </button>
+          </>
         )}
       </header>
 
@@ -524,7 +563,8 @@ export function Studio() {
               {run.status === 'idle' && '대기'}
               {run.status === 'running' && (run.approval ? '승인 대기' : `진행 ${done}/${sop.steps.length}`)}
               {run.status === 'completed' && '완료'}
-              {run.status === 'failed' && '중단'}
+              {run.status === 'failed' && '실패'}
+              {run.status === 'stopped' && '멈춤'}
             </span>
           </>
         )}
@@ -549,6 +589,11 @@ export function Studio() {
           </div>
           {(error || (!isChat && run.failReason)) && <div className="banner banner-bad">{error ?? run.failReason}</div>}
           {!isChat && run.status === 'completed' && <div className="banner banner-ok">완료 조건을 충족해 실행을 마쳤습니다</div>}
+          {!isChat && !error && run.status === 'stopped' && (
+            <div className="banner banner-warn">
+              실행을 멈췄습니다{run.stoppedAt ? ` · 재개하면 '${sop.steps.find((s) => s.id === run.stoppedAt)?.title ?? run.stoppedAt}' 단계부터 다시 합니다` : ''}
+            </div>
+          )}
         </section>
 
         <aside className="side">
