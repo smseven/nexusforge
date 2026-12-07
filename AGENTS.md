@@ -19,7 +19,8 @@
 
 - Rust: `cargo test --workspace`, `cargo clippy --workspace`. Docker 테스트는 Docker 가 꺼져 있으면 `SKIPPED` 를 출력하고 건너뛰므로, 샌드박스를 고쳤으면 Docker 를 켜고 `-- --nocapture` 로 건너뛰지 않았는지 확인한다.
 - Studio: `cd studio && npx tsc --noEmit && npm run build`
-- 화면을 바꿨으면 서버를 띄워 SOP 를 끝까지 실행해 보고(승인 포함), 대화형 개발로 지시 하나를 끝까지 보내 본다.
+- 화면을 바꿨으면 서버를 띄워 SOP 를 끝까지 실행해 보고(승인 포함), 대화형 개발로 지시 하나를 끝까지 보내 본다. `node scripts/verify-studio.mjs` 가 이 과정을 브라우저로 자동 확인한다.
+- SOP 실행이나 대화 루프(`chat.rs`, `engine.rs`, `provider.rs`)를 바꿨으면 서버를 띄워 `node scripts/verify-live.mjs` 로 실제 엔진 검증을 다시 돌린다. Docker 를 쓸 수 없는 PC 에서만 `--host` 를 붙이고, 그 사실을 보고에 적는다.
 - Claude Code 안에서 서버를 띄워 `claude` 엔진을 시험할 때는 `CLAUDECODE` 환경 변수를 지우고 띄운다(`env -u CLAUDECODE ...`).
 
 ## 이 PC 의 빌드 환경
