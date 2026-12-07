@@ -1,0 +1,630 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import { api, subscribe } from '@/lib/api';
+import { deriveRun, edgeId } from '@/lib/runState';
+import type { Bootstrap, HarnessConfig, RunEvent, SandboxStatus, SkillMeta } from '@/lib/types';
+
+import { Chat } from './Chat';
+import { Files } from './Files';
+import { Graph, type Pulse } from './Graph';
+import { HarnessGenerator, type AppliedHarness } from './HarnessGenerator';
+import { Insights } from './Insights';
+import { Memory } from './Memory';
+import { Timeline } from './Timeline';
+
+type Mode = 'chat' | 'sop';
+type Tab = 'chat' | 'files' | 'timeline' | 'harness' | 'skills' | 'memory';
+
+const DEFAULT_GOAL: Record<string, string> = {
+  'fullstack-feature': '게시글 URL 슬러그 생성 기능 추가',
+  'legacy-modernize': '가격 계산 모듈 현대화',
+};
+
+function HarnessSummary({ config, source }: { config: HarnessConfig; source: string }) {
+  const hooks = Object.entries(config.hooks.post_edit);
+  const exit = config.exit_criteria;
+  return (
+    <div className="panel-scroll">
+      <p className="panel-note">{source}</p>
+      <h4>샌드박스</h4>
+      <dl className="rules">
+        <dt>실행 위치</dt>
+        <dd>
+          {config.sandbox.runtime === 'docker' ? (
+            <code className="rule ok">Docker 컨테이너</code>
+          ) : (
+            <code className="rule bad">이 PC 에서 직접 (격리 없음)</code>
+          )}
+        </dd>
+        {config.sandbox.runtime === 'docker' && (
+          <>
+            <dt>이미지</dt>
+            <dd><code className="rule">{config.sandbox.image}</code></dd>
+            <dt>네트워크</dt>
+            <dd>{config.sandbox.network === 'none' ? '차단' : config.sandbox.network}</dd>
+            <dt>자원</dt>
+            <dd>메모리 {config.sandbox.memory_mb}MB · CPU {config.sandbox.cpus}</dd>
+            <dt>보이는 범위</dt>
+            <dd>작업 폴더만 마운트, 그 밖은 읽기 전용</dd>
+          </>
+        )}
+      </dl>
+      <h4>가드레일</h4>
+      <dl className="rules">
+        <dt>차단 명령</dt>
+        <dd>{config.guardrails.blocked_commands.map((c) => <code key={c} className="rule bad">{c}</code>)}</dd>
+        <dt>허용 명령</dt>
+        <dd>
+          {config.sandbox.allowed_commands.length === 0
+            ? '제한 없음'
+            : config.sandbox.allowed_commands.map((c) => <code key={c} className="rule ok">{c}</code>)}
+        </dd>
+        <dt>보호 경로</dt>
+        <dd>{config.guardrails.blocked_paths.map((c) => <code key={c} className="rule bad">{c}</code>)}</dd>
+        <dt>시크릿 스캔</dt>
+        <dd>{config.guardrails.scan_secrets ? '켜짐' : '꺼짐'}</dd>
+      </dl>
+      <h4>검증 훅</h4>
+      <dl className="rules">
+        {hooks.map(([lang, commands]) => (
+          <div key={lang} className="rule-group">
+            <dt>수정 후 · {lang}</dt>
+            <dd>{commands.map((c) => <code key={c} className="rule">{c}</code>)}</dd>
+          </div>
+        ))}
+        <dt>완료 직전</dt>
+        <dd>{config.hooks.pre_exit.map((c) => <code key={c} className="rule">{c}</code>)}</dd>
+        <dt>명령 제한 시간</dt>
+        <dd>{config.sandbox.timeout_ms / 1000}초</dd>
+      </dl>
+      <h4>완료 조건</h4>
+      <dl className="rules">
+        <dt>검증 훅 통과</dt>
+        <dd>{exit.require_hooks_pass ? '필수' : '선택'}</dd>
+        <dt>커버리지</dt>
+        <dd>{exit.min_test_coverage == null ? '기준 없음' : `${exit.min_test_coverage}% 이상`}</dd>
+        <dt>자가 수정 한도</dt>
+        <dd>{exit.max_self_heal_retries}회, 넘으면 서킷 브레이커</dd>
+      </dl>
+    </div>
+  );
+}
+
+function SkillList({ skills, used, loaded }: { skills: SkillMeta[]; used: Set<string>; loaded: string[] }) {
+  return (
+    <div className="panel-scroll">
+      <p className="panel-note">
+        스킬은 목록만 먼저 알려 두고, 본문은 에이전트가 필요하다고 판단할 때(SOP 에서는 단계가 요구할 때)만 로드합니다. skills 폴더에 SKILL.md 를 추가하면 여기에 나타납니다.
+      </p>
+      {skills.map((s) => (
+        <div key={s.name} className={`skill${loaded.includes(s.name) ? ' is-loaded' : ''}`}>
+          <div className="skill-head">
+            <code>{s.name}</code>
+            {s.stack && <span className="chip">{s.stack}</span>}
+            {loaded.includes(s.name) ? (
+              <span className="chip chip-ok">로드됨</span>
+            ) : used.has(s.name) ? (
+              <span className="chip chip-skill">이 SOP 에서 사용</span>
+            ) : null}
+            <small>약 {s.tokens} 토큰</small>
+          </div>
+          <p>{s.description}</p>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function Studio() {
+  const [boot, setBoot] = useState<Bootstrap | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [mode, setMode] = useState<Mode>('chat');
+  const [tab, setTab] = useState<Tab>('chat');
+  const [selected, setSelected] = useState<string | null>(null);
+  const [applied, setApplied] = useState<AppliedHarness | null>(null);
+  const [generatorOpen, setGeneratorOpen] = useState(false);
+  const [insightsOpen, setInsightsOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [pulses, setPulses] = useState<Pulse[]>([]);
+  const [sandbox, setSandbox] = useState<SandboxStatus | null>(null);
+  const [pulling, setPulling] = useState(false);
+
+  // SOP 실행
+  const [sopId, setSopId] = useState('');
+  const [goal, setGoal] = useState('');
+  const [sopEvents, setSopEvents] = useState<RunEvent[]>([]);
+  const [runId, setRunId] = useState<string | null>(null);
+  const sopStream = useRef<(() => void) | null>(null);
+
+  // 대화형 개발
+  const [engineId, setEngineId] = useState('');
+  const [chat, setChat] = useState<{ id: string; workspace: string; harness: string } | null>(null);
+  const [chatEvents, setChatEvents] = useState<RunEvent[]>([]);
+  const [sending, setSending] = useState(false);
+  const chatStream = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    api
+      .bootstrap()
+      .then((b) => {
+        setBoot(b);
+        const first = b.sops.find((s) => !s.interactive)?.id ?? '';
+        setSopId(first);
+        setGoal(DEFAULT_GOAL[first] ?? '');
+        setEngineId(b.engines.find((e) => e.available)?.id ?? b.engines[0]?.id ?? '');
+        if (!b.sops.some((s) => s.interactive) || b.engines.length === 0) {
+          setMode('sop');
+          setTab('timeline');
+        }
+      })
+      .catch((e: Error) => setBootError(e.message));
+    return () => {
+      sopStream.current?.();
+      chatStream.current?.();
+    };
+  }, []);
+
+  // 적용할 하네스가 바뀌면 샌드박스 준비 상태를 다시 확인한다.
+  const appliedToml = applied?.toml;
+  useEffect(() => {
+    let stale = false;
+    setSandbox(null);
+    api
+      .sandboxStatus(appliedToml)
+      .then((st) => !stale && setSandbox(st))
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [appliedToml]);
+
+  const pullImage = async () => {
+    setPulling(true);
+    setError(null);
+    try {
+      setSandbox(await api.sandboxPull(appliedToml));
+    } catch (e) {
+      setError(`이미지를 받지 못했습니다: ${(e as Error).message}`);
+    } finally {
+      setPulling(false);
+    }
+  };
+
+  const interactiveSop = boot?.sops.find((s) => s.interactive) ?? null;
+  const sop = mode === 'chat' ? interactiveSop : (boot?.sops.find((s) => s.id === sopId) ?? null);
+  const events = mode === 'chat' ? chatEvents : sopEvents;
+  const run = useMemo(() => (sop ? deriveRun(sop, events) : null), [sop, events]);
+  const usedEdges = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of events) if (e.type === 'handoff') set.add(edgeId(e.from, e.to, e.kind));
+    return set;
+  }, [events]);
+  // 작업 폴더가 바뀌었을 수 있는 이벤트 수. 파일 탭이 이 값을 보고 목록을 다시 읽는다.
+  const fileVersion = useMemo(
+    () => events.filter((e) => e.type === 'tool.write' || e.type === 'tool.command' || e.type === 'step.completed').length,
+    [events],
+  );
+
+  const memoryVersion = useMemo(() => chatEvents.filter((e) => e.type === 'memory.saved').length, [chatEvents]);
+
+  // 승인으로 스킬이나 하네스가 바뀌면 목록을 다시 읽는다.
+  const reloadBoot = useCallback(() => {
+    api
+      .bootstrap()
+      .then(setBoot)
+      .catch((e: Error) => setError(e.message));
+  }, []);
+
+  const pulse = useCallback((event: RunEvent) => {
+    if (event.type !== 'handoff') return;
+    const p: Pulse = {
+      id: event.seq,
+      edgeId: edgeId(event.from, event.to, event.kind),
+      kind: event.kind,
+      label: event.artifact,
+    };
+    setPulses((list) => [...list, p]);
+    setTimeout(() => setPulses((list) => list.filter((x) => x.id !== p.id)), 1250);
+  }, []);
+
+  const switchMode = (next: Mode) => {
+    if (next === mode) return;
+    setMode(next);
+    setTab(next === 'chat' ? 'chat' : 'timeline');
+    setSelected(null);
+    setPulses([]);
+    setError(null);
+  };
+
+  const resetSop = () => {
+    sopStream.current?.();
+    sopStream.current = null;
+    setSopEvents([]);
+    setPulses([]);
+    setRunId(null);
+    setError(null);
+  };
+
+  const changeSop = (id: string) => {
+    resetSop();
+    setSopId(id);
+    setGoal(DEFAULT_GOAL[id] ?? '');
+    setSelected(null);
+  };
+
+  const startSop = async () => {
+    if (!sop) return;
+    resetSop();
+    setTab('timeline');
+    try {
+      const { runId } = await api.startRun(sop.id, goal, applied?.toml);
+      setRunId(runId);
+      sopStream.current = subscribe(
+        runId,
+        (event) => {
+          setSopEvents((list) => [...list, event]);
+          pulse(event);
+        },
+        () => setError('서버와의 연결이 끊겼습니다. 실행 기록은 여기까지입니다.'),
+      );
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const newChat = () => {
+    if (chat) api.stopChat(chat.id).catch(() => {});
+    chatStream.current?.();
+    chatStream.current = null;
+    setChat(null);
+    setChatEvents([]);
+    setPulses([]);
+    setError(null);
+    setSelected(null);
+  };
+
+  const sendChat = async (text: string) => {
+    setError(null);
+    setSending(true);
+    try {
+      let session = chat;
+      if (!session) {
+        const created = await api.startChat(engineId, applied?.toml);
+        session = { id: created.sessionId, workspace: created.workspace, harness: created.harness };
+        setChat(session);
+        chatStream.current = subscribe(
+          session.id,
+          (event) => {
+            setChatEvents((list) => [...list, event]);
+            pulse(event);
+          },
+          () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
+        );
+      }
+      await api.sendMessage(session.id, text);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const approve = useCallback(
+    (approved: boolean) => {
+      if (!runId || !run?.approval) return;
+      api.approve(runId, run.approval.stepId, approved).catch((e: Error) => setError(e.message));
+    },
+    [runId, run?.approval],
+  );
+
+  if (bootError) {
+    return (
+      <div className="fatal">
+        <b>NexusForge 서버에 연결하지 못했습니다</b>
+        <span>{bootError}</span>
+        <button className="btn btn-primary" onClick={() => location.reload()}>
+          다시 시도
+        </button>
+      </div>
+    );
+  }
+  if (!boot || !sop || !run) {
+    return <div className="fatal">불러오는 중…</div>;
+  }
+
+  const isChat = mode === 'chat';
+  const running = run.status === 'running';
+  const chatBusy = isChat && (running || sending);
+  const engine = boot.engines.find((e) => e.id === engineId) ?? null;
+  const usedSkills = new Set(sop.steps.flatMap((s) => s.skills));
+  const selectedRole = sop.roles.find((r) => r.id === selected) ?? null;
+  const done = sop.steps.filter((s) => run.steps[s.id] === 'done').length;
+  const turns = chatEvents.filter((e) => e.type === 'chat.user').length;
+  const sandboxDown = sandbox !== null && !sandbox.ready;
+  const chatBlocked = !engine
+    ? 'engines.toml 에 등록된 AI 엔진이 없습니다.'
+    : !engine.available
+      ? `${engine.name} CLI 가 설치돼 있지 않습니다. ${engine.loginHint ?? ''}`
+      : sandboxDown
+        ? `샌드박스를 쓸 수 없습니다. ${sandbox.detail}`
+        : null;
+  const sandboxBadge = sandbox && (
+    <span className={`badge-sandbox ${!sandbox.ready ? 'is-down' : sandbox.runtime === 'docker' ? 'is-docker' : 'is-host'}`} title={sandbox.detail}>
+      {!sandbox.ready
+        ? 'Docker 샌드박스 사용 불가'
+        : sandbox.runtime === 'docker'
+          ? `Docker 샌드박스 · ${sandbox.image} · 네트워크 ${sandbox.network === 'none' ? '차단' : sandbox.network}`
+          : '호스트 실행 · 격리 없음'}
+      {sandbox.problem === 'image' && (
+        <button onClick={pullImage} disabled={pulling}>
+          {pulling ? '받는 중…' : '이미지 받기'}
+        </button>
+      )}
+    </span>
+  );
+  const tabs: { id: Tab; label: string; count?: number }[] = isChat
+    ? [
+        { id: 'chat', label: '대화', count: turns || undefined },
+        { id: 'files', label: '파일' },
+        { id: 'timeline', label: '타임라인', count: events.length || undefined },
+        { id: 'skills', label: '스킬', count: boot.skills.length },
+        { id: 'memory', label: '메모리' },
+        { id: 'harness', label: '하네스' },
+      ]
+    : [
+        { id: 'timeline', label: '타임라인', count: events.length || undefined },
+        { id: 'harness', label: '하네스' },
+        { id: 'skills', label: '스킬', count: boot.skills.length },
+      ];
+  // 대화가 시작된 뒤에는 그 대화에 묶인 엔진과 하네스를 바꿀 수 없다.
+  const locked = isChat ? chat !== null : running;
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <svg viewBox="0 0 28 28" width="26" height="26" aria-hidden>
+            <defs>
+              <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stopColor="#ffb36b" />
+                <stop offset="1" stopColor="#ff6a3d" />
+              </linearGradient>
+            </defs>
+            <path d="M14 2 25 8v12l-11 6L3 20V8z" fill="none" stroke="url(#lg)" strokeWidth="1.8" />
+            <circle cx="14" cy="14" r="3" fill="url(#lg)" />
+            <path d="M14 11V5M16.6 15.5l5.2 3M11.4 15.5l-5.2 3" stroke="url(#lg)" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+          <div>
+            <b>NexusForge</b>
+            <span>Studio</span>
+          </div>
+        </div>
+
+        <div className="mode" role="tablist" aria-label="모드">
+          <button role="tab" aria-selected={isChat} className={isChat ? 'is-on' : ''} onClick={() => switchMode('chat')} disabled={!interactiveSop}>
+            대화형 개발
+          </button>
+          <button role="tab" aria-selected={!isChat} className={!isChat ? 'is-on' : ''} onClick={() => switchMode('sop')}>
+            SOP 실행
+          </button>
+        </div>
+
+        {isChat ? (
+          <>
+            <select className="select" value={engineId} onChange={(e) => setEngineId(e.target.value)} disabled={locked} aria-label="AI 엔진 선택">
+              {boot.engines.map((e) => (
+                <option key={e.id} value={e.id}>
+                  {e.name}
+                  {e.available ? '' : ' (미설치)'}
+                </option>
+              ))}
+            </select>
+            <div className="workspace" title={chat?.workspace}>
+              {chat ? (
+                <>
+                  <span>격리 작업 폴더</span>
+                  <code>{chat.workspace}</code>
+                </>
+              ) : (
+                <span>첫 지시를 보내면 이 대화만의 격리 작업 폴더가 만들어집니다</span>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <select className="select" value={sopId} onChange={(e) => changeSop(e.target.value)} disabled={running} aria-label="SOP 선택">
+              {boot.sops
+                .filter((s) => !s.interactive)
+                .map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+            </select>
+            <input
+              className="goal"
+              value={goal}
+              onChange={(e) => setGoal(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && !running && goal.trim() && startSop()}
+              placeholder="무엇을 만들까요? 목표를 한 문장으로 적어 주세요"
+              disabled={running}
+              aria-label="목표"
+            />
+          </>
+        )}
+
+        <button
+          className={`btn harness-btn${applied ? ' is-applied' : ''}`}
+          onClick={() => setGeneratorOpen(true)}
+          disabled={locked}
+          title={isChat && chat ? '하네스는 대화를 시작할 때 정해집니다. 바꾸려면 새 대화를 시작하세요.' : undefined}
+        >
+          <span>하네스 생성기</span>
+          {applied && <small>{applied.label}</small>}
+        </button>
+        {applied && !locked && (
+          <button className="btn btn-ghost" onClick={() => setApplied(null)} title="프로젝트 harness.toml 로 되돌리기">
+            해제
+          </button>
+        )}
+
+        <button className="btn" onClick={() => setInsightsOpen(true)} title="실행 기록의 실패 패턴에서 스킬·하네스 개선안을 제안받습니다">
+          개선 제안
+        </button>
+
+        {isChat ? (
+          <button className="btn run-btn" onClick={newChat} disabled={!chat}>
+            새 대화
+          </button>
+        ) : (
+          <button className="btn btn-primary run-btn" onClick={startSop} disabled={running || !goal.trim() || sandboxDown} title={sandboxDown ? sandbox.detail : undefined}>
+            {running ? '실행 중…' : events.length > 0 ? '다시 실행' : '실행'}
+          </button>
+        )}
+      </header>
+
+      <div className="stepper">
+        {isChat ? (
+          <>
+            <span className="badge-real" title="선택한 AI 엔진을 구독 계정으로 호출합니다. 엔진에는 도구가 없고, 모든 행동은 하네스를 거쳐 격리 작업 폴더에서 수행됩니다.">
+              실제 AI 엔진 · 실제 하네스
+            </span>
+            {sandboxBadge}
+            <p className="mode-note">{engine?.description ?? sop.description}</p>
+            <span className={`run-status rs-${chatBusy ? 'running' : 'idle'}`}>{chatBusy ? '작업 중' : turns > 0 ? `지시 ${turns}건` : '대기'}</span>
+          </>
+        ) : (
+          <>
+            <span className="badge-sim" title="LLM 을 호출하지 않고 대본대로 행동합니다. 가드레일·훅·완료 조건 판정은 실제로 실행됩니다.">
+              시뮬레이션 에이전트 · 실제 하네스
+            </span>
+            {sandboxBadge}
+            <ol>
+              {sop.steps.map((s, i) => (
+                <li key={s.id} className={`st-${run.steps[s.id]}`} title={sop.roles.find((r) => r.id === s.role)?.name}>
+                  <i>{i + 1}</i>
+                  <span>{s.title}</span>
+                </li>
+              ))}
+            </ol>
+            <span className={`run-status rs-${run.status}`}>
+              {run.status === 'idle' && '대기'}
+              {run.status === 'running' && (run.approval ? '승인 대기' : `진행 ${done}/${sop.steps.length}`)}
+              {run.status === 'completed' && '완료'}
+              {run.status === 'failed' && '중단'}
+            </span>
+          </>
+        )}
+      </div>
+
+      <main className={`main${isChat ? ' main-chat' : ''}`}>
+        <section className="canvas">
+          <Graph
+            key={sop.id}
+            sop={sop}
+            run={run}
+            pulses={pulses}
+            usedEdges={usedEdges}
+            selected={selected}
+            onSelect={setSelected}
+            onApprove={approve}
+          />
+          <div className="legend">
+            <span><i className="lg-artifact" />{isChat ? '지시 · 응답' : '산출물 전달'}</span>
+            <span><i className="lg-verify" />검증 요청</span>
+            <span><i className="lg-feedback" />진단 반환</span>
+          </div>
+          {(error || (!isChat && run.failReason)) && <div className="banner banner-bad">{error ?? run.failReason}</div>}
+          {!isChat && run.status === 'completed' && <div className="banner banner-ok">완료 조건을 충족해 실행을 마쳤습니다</div>}
+        </section>
+
+        <aside className="side">
+          <nav className="tabs">
+            {tabs.map((t) => (
+              <button key={t.id} className={tab === t.id ? 'is-on' : ''} onClick={() => setTab(t.id)}>
+                {t.label}
+                {t.count !== undefined && <small>{t.count}</small>}
+              </button>
+            ))}
+          </nav>
+
+          {tab === 'chat' && isChat && (
+            <Chat
+              sop={sop}
+              events={chatEvents}
+              busy={chatBusy}
+              engineName={engine?.name ?? 'AI 엔진'}
+              blocked={chatBlocked}
+              onSend={sendChat}
+              onStop={() => chat && api.stopChat(chat.id).catch((e: Error) => setError(e.message))}
+            />
+          )}
+          {tab === 'files' && isChat && <Files runId={chat?.id ?? null} version={fileVersion} />}
+          {tab === 'timeline' && (
+            <>
+              {selectedRole && (
+                <div className="role-card">
+                  <div>
+                    <b>{selectedRole.name}</b>
+                    <span>{selectedRole.description ?? selectedRole.title}</span>
+                  </div>
+                  <button className="btn btn-ghost" onClick={() => setSelected(null)}>
+                    전체 보기
+                  </button>
+                </div>
+              )}
+              {run.approval && (
+                <div className="approval">
+                  <b>승인이 필요합니다</b>
+                  <span>{run.approval.summary}</span>
+                  <div>
+                    <button className="btn btn-primary" onClick={() => approve(true)}>
+                      승인
+                    </button>
+                    <button className="btn" onClick={() => approve(false)}>
+                      반려
+                    </button>
+                  </div>
+                </div>
+              )}
+              <Timeline sop={sop} events={events} filterRole={selected} />
+            </>
+          )}
+          {tab === 'harness' && (
+            <HarnessSummary
+              config={applied?.config ?? boot.harness}
+              source={
+                applied
+                  ? `하네스 생성기로 만든 설정(${applied.label})입니다. ${isChat ? '새 대화' : '다음 실행'}부터 이 규칙이 적용됩니다.`
+                  : '프로젝트의 harness.toml 입니다. 에이전트의 모든 명령과 파일 쓰기가 이 규칙을 통과해야 실행됩니다.'
+              }
+            />
+          )}
+          {tab === 'skills' && <SkillList skills={boot.skills} used={usedSkills} loaded={run.loadedSkills} />}
+          {tab === 'memory' && isChat && <Memory version={memoryVersion} />}
+        </aside>
+      </main>
+
+      {insightsOpen && (
+        <Insights
+          engines={boot.engines}
+          defaultEngine={engineId}
+          onClose={() => setInsightsOpen(false)}
+          onApplied={reloadBoot}
+        />
+      )}
+      {generatorOpen && (
+        <HarnessGenerator
+          presets={boot.harnessPresets}
+          onClose={() => setGeneratorOpen(false)}
+          onApply={(h) => {
+            setApplied(h);
+            setGeneratorOpen(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}

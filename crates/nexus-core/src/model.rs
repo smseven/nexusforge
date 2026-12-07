@@ -1,0 +1,210 @@
+//! 도메인 모델과 실행 이벤트 계약.
+//! Studio(웹/데스크톱)는 이 JSON 형태만 바라본다.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoleKind {
+    Orchestrator,
+    Agent,
+    Human,
+    Harness,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Position {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Role {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub kind: RoleKind,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub position: Option<Position>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Handoff {
+    pub to: String,
+    pub artifact: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Gate {
+    /// 사람 승인 대기 (Human-in-the-Loop)
+    Approval,
+    /// 완료 조건(Exit Criteria) 검사
+    Exit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Step {
+    pub id: String,
+    pub role: String,
+    pub title: String,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    /// 이 단계의 파일 변경을 검증할 harness 역할 id
+    #[serde(default)]
+    pub verify: Option<String>,
+    #[serde(default)]
+    pub gate: Option<Gate>,
+    #[serde(default)]
+    pub handoff: Vec<Handoff>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sop {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// 대화형 개발 모드에서 쓰는 SOP. 단계는 그래프의 엣지를 그리는 데만 쓰인다.
+    #[serde(default)]
+    pub interactive: bool,
+    pub roles: Vec<Role>,
+    pub steps: Vec<Step>,
+}
+
+impl Sop {
+    pub fn role(&self, id: &str) -> Option<&Role> {
+        self.roles.iter().find(|r| r.id == id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+/// 설계서(TDD 4.2)의 DiagnosticItem 과 같은 필드.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticItem {
+    pub file_path: String,
+    pub line: u32,
+    pub severity: Severity,
+    pub message: String,
+    pub rule_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookCommandResult {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub timed_out: bool,
+}
+
+/// 설계서(TDD 4.2)의 HookExecutionResult 와 같은 필드에 실행한 명령 목록을 더했다.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookExecutionResult {
+    pub step_id: String,
+    pub passed: bool,
+    pub duration_ms: u64,
+    pub diagnostics: Vec<DiagnosticItem>,
+    pub exit_criteria_met: bool,
+    pub checkpoint_hash: String,
+    pub commands: Vec<HookCommandResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExitItem {
+    pub label: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HandoffKind {
+    Artifact,
+    Verify,
+    Feedback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookPhase {
+    PostEdit,
+    PreExit,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type")]
+pub enum EventBody {
+    #[serde(rename = "run.started", rename_all = "camelCase")]
+    RunStarted { sop_id: String, goal: String, provider: String, harness: String },
+    #[serde(rename = "step.started", rename_all = "camelCase")]
+    StepStarted { step_id: String, role: String, title: String },
+    #[serde(rename = "skill.loaded", rename_all = "camelCase")]
+    SkillLoaded { step_id: String, role: String, skill: String, tokens: usize },
+    #[serde(rename = "agent.message", rename_all = "camelCase")]
+    AgentMessage { step_id: String, role: String, text: String },
+    #[serde(rename = "tool.command", rename_all = "camelCase")]
+    ToolCommand { step_id: String, role: String, command: String, exit_code: Option<i32>, output: String },
+    #[serde(rename = "tool.write", rename_all = "camelCase")]
+    ToolWrite { step_id: String, role: String, path: String, bytes: usize },
+    #[serde(rename = "guardrail.blocked", rename_all = "camelCase")]
+    GuardrailBlocked { step_id: String, role: String, rule: String, target: String, detail: String },
+    #[serde(rename = "hook.result", rename_all = "camelCase")]
+    HookResult { step_id: String, role: String, phase: HookPhase, result: HookExecutionResult },
+    #[serde(rename = "selfheal.retry", rename_all = "camelCase")]
+    SelfHealRetry { step_id: String, role: String, attempt: u32, max: u32 },
+    #[serde(rename = "circuit.open", rename_all = "camelCase")]
+    CircuitOpen { step_id: String, role: String, attempts: u32 },
+    #[serde(rename = "handoff", rename_all = "camelCase")]
+    Handoff { step_id: String, from: String, to: String, artifact: String, kind: HandoffKind },
+    #[serde(rename = "approval.requested", rename_all = "camelCase")]
+    ApprovalRequested { step_id: String, role: String, summary: String },
+    #[serde(rename = "approval.resolved", rename_all = "camelCase")]
+    ApprovalResolved { step_id: String, role: String, approved: bool },
+    #[serde(rename = "checkpoint.saved", rename_all = "camelCase")]
+    CheckpointSaved { step_id: String, role: String, hash: String, files: usize },
+    #[serde(rename = "exit.checked", rename_all = "camelCase")]
+    ExitChecked { step_id: String, role: String, met: bool, items: Vec<ExitItem> },
+    #[serde(rename = "step.completed", rename_all = "camelCase")]
+    StepCompleted { step_id: String, role: String },
+    #[serde(rename = "chat.user", rename_all = "camelCase")]
+    ChatUser { step_id: String, role: String, text: String },
+    #[serde(rename = "tool.read", rename_all = "camelCase")]
+    ToolRead { step_id: String, role: String, path: String, bytes: usize },
+    #[serde(rename = "engine.call", rename_all = "camelCase")]
+    EngineCall { step_id: String, role: String, engine: String, duration_ms: u64, ok: bool },
+    #[serde(rename = "memory.saved", rename_all = "camelCase")]
+    MemorySaved { step_id: String, role: String, text: String },
+    #[serde(rename = "turn.failed", rename_all = "camelCase")]
+    TurnFailed { step_id: String, role: String, reason: String },
+    #[serde(rename = "run.completed")]
+    RunCompleted {},
+    #[serde(rename = "run.failed")]
+    RunFailed { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunEvent {
+    pub seq: u64,
+    pub ts: u64,
+    #[serde(rename = "runId")]
+    pub run_id: String,
+    #[serde(flatten)]
+    pub body: EventBody,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunStatus {
+    Running,
+    Completed,
+    Failed,
+}

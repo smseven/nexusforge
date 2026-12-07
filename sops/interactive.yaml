@@ -1,0 +1,35 @@
+id: interactive
+name: 대화형 개발
+description: 대화창으로 지시하면 AI 엔진이 격리된 작업 폴더에서 일하고, 모든 행동을 하네스가 검증한다
+interactive: true
+roles:
+  - id: user
+    name: 사용자
+    title: 대화창으로 지시
+    kind: human
+    description: 무엇을 만들지 말로 지시하고 결과를 확인한다.
+    position: { x: 40, y: 180 }
+  - id: agent
+    name: 개발 에이전트
+    title: 선택한 AI 엔진
+    kind: agent
+    description: 지시를 읽기·쓰기·실행 행동으로 옮긴다. 엔진 자체에는 도구가 없고 하네스를 통해서만 행동한다.
+    position: { x: 440, y: 180 }
+  - id: harness
+    name: Harness Engine
+    title: 가드레일 · 훅 · 격리 작업 폴더
+    kind: harness
+    description: 에이전트의 모든 행동을 검사하고, 통과한 것만 격리된 작업 폴더에서 수행한다.
+    position: { x: 840, y: 180 }
+steps:
+  - id: instruct
+    role: user
+    title: 지시
+    handoff:
+      - { to: agent, artifact: 지시 }
+  - id: work
+    role: agent
+    title: 작업
+    verify: harness
+    handoff:
+      - { to: user, artifact: 응답 }

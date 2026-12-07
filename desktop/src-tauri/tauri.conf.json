@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NexusForge",
+  "version": "0.1.0",
+  "identifier": "com.nexusforge.studio",
+  "build": {
+    "frontendDist": "./dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "resources": {
+      "../../sops": "sops",
+      "../../skills": "skills",
+      "../../templates": "templates",
+      "../../harness.toml": "harness.toml",
+      "../../engines.toml": "engines.toml",
+      "../../studio/out": "studio"
+    }
+  }
+}

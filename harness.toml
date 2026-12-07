@@ -1,0 +1,37 @@
+# NexusForge 하네스 설정. 에이전트의 모든 명령·파일 쓰기는 이 규칙을 통과해야 실행된다.
+
+[sandbox]
+# docker: 작업 폴더만 마운트한 컨테이너에서 명령을 실행한다. host: 이 PC 에서 직접 실행(격리 없음).
+runtime = "docker"
+image = "node:24-alpine"
+# none 이면 컨테이너가 외부 네트워크에 접근할 수 없다.
+network = "none"
+memory_mb = 1024
+cpus = 2.0
+timeout_ms = 30000
+# 에이전트가 실행할 수 있는 명령 접두어. 여기에 없으면 차단된다.
+allowed_commands = ["node", "npm test", "git status", "git diff"]
+
+[guardrails]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "DROP TABLE"]
+blocked_paths = [".env", ".git"]
+scan_secrets = true
+
+# 파일 수정 직후 언어별로 실행하는 검증. {file} 은 수정된 파일 경로.
+[hooks.post_edit]
+javascript = ["node --check {file}"]
+# 아래는 해당 스택의 도구가 설치된 프로젝트에서 켠다.
+# typescript = ["npx tsc --noEmit"]
+# rust = ["cargo check --message-format=short"]
+# python = ["ruff check {file}"]
+# java = ["./gradlew compileJava"]
+
+[hooks]
+# 완료 조건 검사 직전에 실행. 출력에서 커버리지를 읽는다.
+pre_exit = ["node --test --experimental-test-coverage"]
+
+[exit_criteria]
+require_hooks_pass = true
+min_test_coverage = 80.0
+coverage_regex = 'all files\s*\|\s*([\d.]+)'
+max_self_heal_retries = 3

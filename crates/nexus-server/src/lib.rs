@@ -1,0 +1,492 @@
+//! NexusForge API 서버. Studio 정적 파일과 실행 API(SSE 포함)를 한 포트에서 제공한다.
+//! 웹 서버 바이너리와 데스크톱 앱이 같은 `serve` 를 쓴다.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::stream::{self, Stream, StreamExt};
+use nexus_core::chat::ChatSession;
+use nexus_core::checkpoint::list_files;
+use nexus_core::config::HarnessConfig;
+use nexus_core::engine::{Engine, Run};
+use nexus_core::engines::{is_available, load_engines, CliModel};
+use nexus_core::generator::{self, GenerateRequest};
+use nexus_core::guardrails;
+use nexus_core::insights::{self, ProposalStore};
+use nexus_core::memory::MemoryStore;
+use nexus_core::provider::SimulatedProvider;
+use nexus_core::sandbox;
+use nexus_core::skills::SkillRegistry;
+use nexus_core::sop::load_sops;
+use nexus_core::templates::load_templates;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio_stream::wrappers::BroadcastStream;
+use axum::http::{header, HeaderValue, Method};
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    /// SOP·스킬·harness.toml 이 있는 폴더
+    pub root: PathBuf,
+    /// 실행 기록(작업공간, 체크포인트, 감사 로그)이 쌓이는 폴더
+    pub data: PathBuf,
+    /// Studio 정적 빌드 폴더
+    pub studio: PathBuf,
+    /// 시뮬레이션 이벤트 간격(ms)
+    pub pace_ms: u64,
+}
+
+struct AppState {
+    cfg: AppConfig,
+    runs: Mutex<HashMap<String, Arc<Run>>>,
+    chats: Mutex<HashMap<String, Arc<ChatSession>>>,
+}
+
+type Shared = Arc<AppState>;
+type ApiError = (StatusCode, Json<Value>);
+
+fn api_error(status: StatusCode, message: impl ToString) -> ApiError {
+    (status, Json(json!({ "error": message.to_string() })))
+}
+
+/// SOP·스킬·하네스 설정을 매번 디스크에서 다시 읽는다. 파일을 추가하면 새로고침만으로 반영된다.
+async fn bootstrap(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let root = &state.cfg.root;
+    let fail = |e: anyhow::Error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    let sops = load_sops(root).map_err(fail)?;
+    let skills = SkillRegistry::load(root).map_err(fail)?;
+    let harness = HarnessConfig::load(root).map_err(fail)?;
+    let templates = load_templates(root).map_err(fail)?;
+    let engines: Vec<Value> = load_engines(root)
+        .map_err(fail)?
+        .iter()
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "name": e.name,
+                "description": e.description,
+                "loginHint": e.login_hint,
+                "available": is_available(e),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "engines": engines,
+        "version": env!("CARGO_PKG_VERSION"),
+        "provider": "simulated",
+        "sops": sops,
+        "skills": skills.meta(),
+        "harness": harness,
+        "harnessPresets": templates,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartRun {
+    sop_id: String,
+    goal: String,
+    /// 이 실행에만 적용할 하네스 설정(TOML). 하네스 생성기의 결과를 그대로 넘긴다. 없으면 프로젝트의 harness.toml.
+    #[serde(default)]
+    harness_toml: Option<String>,
+}
+
+async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Result<Json<Value>, ApiError> {
+    let root = state.cfg.root.clone();
+    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    let sop = load_sops(&root)
+        .map_err(bad)?
+        .into_iter()
+        .find(|s| s.id == req.sop_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("SOP '{}' 을(를) 찾을 수 없습니다", req.sop_id)))?;
+    if sop.interactive {
+        return Err(api_error(StatusCode::BAD_REQUEST, "대화형 SOP 는 대화창에서 시작하세요"));
+    }
+    let goal = req.goal.trim().to_string();
+    if goal.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "목표를 입력하세요"));
+    }
+    let (harness_name, config) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(text) => ("generated".to_string(), HarnessConfig::parse(text).map_err(bad)?),
+        None => ("project".to_string(), HarnessConfig::load(&root).map_err(bad)?),
+    };
+    let engine = Engine {
+        harness_name,
+        config,
+        skills: SkillRegistry::load(&root).map_err(bad)?,
+        provider: Arc::new(SimulatedProvider::new(root)),
+        pace_ms: state.cfg.pace_ms,
+    };
+    let run = Run::new(&sop.id, &state.cfg.data).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.runs.lock().unwrap().insert(run.id.clone(), run.clone());
+    let id = run.id.clone();
+    tokio::spawn(async move { engine.execute(run, sop, goal).await });
+    Ok(Json(json!({ "runId": id })))
+}
+
+fn find_run(state: &Shared, id: &str) -> Result<Arc<Run>, ApiError> {
+    state
+        .runs
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "실행을 찾을 수 없습니다"))
+}
+
+async fn run_events(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let run = find_run(&state, &id)?;
+    let (past, rx) = run.subscribe();
+    let last = past.last().map(|e| e.seq).unwrap_or(0);
+    let live = BroadcastStream::new(rx).filter_map(move |r| async move { r.ok().filter(|e| e.seq > last) });
+    let stream = stream::iter(past)
+        .chain(live)
+        .map(|e| Ok(Event::default().data(serde_json::to_string(&e).unwrap_or_default())));
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Approval {
+    step_id: String,
+    approved: bool,
+}
+
+async fn approve(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<Approval>,
+) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    if run.resolve_approval(&req.step_id, req.approved) {
+        Ok(Json(json!({ "ok": true })))
+    } else {
+        Err(api_error(StatusCode::CONFLICT, "대기 중인 승인 요청이 없습니다"))
+    }
+}
+
+#[derive(Deserialize)]
+struct DetectRequest {
+    path: String,
+}
+
+/// 프로젝트 폴더의 스택을 감지하고, 맞는 프리셋 id 를 함께 돌려준다.
+async fn harness_detect(State(state): State<Shared>, Json(req): Json<DetectRequest>) -> Result<Json<Value>, ApiError> {
+    let dir = PathBuf::from(req.path.trim());
+    if !dir.is_dir() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "폴더를 찾을 수 없습니다"));
+    }
+    let stacks = generator::detect_stacks(&dir);
+    let presets = load_templates(&state.cfg.root).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let matched: Vec<&str> = presets
+        .iter()
+        .filter(|p| p.stack.as_ref().is_some_and(|s| stacks.contains(s)))
+        .map(|p| p.id.as_str())
+        .collect();
+    Ok(Json(json!({
+        "stacks": stacks,
+        "presets": matched,
+        "hasHarness": dir.join("harness.toml").is_file(),
+    })))
+}
+
+async fn harness_generate(State(state): State<Shared>, Json(req): Json<GenerateRequest>) -> Result<Json<Value>, ApiError> {
+    let presets = load_templates(&state.cfg.root).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let generated = generator::generate(&req, &presets).map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!(generated)))
+}
+
+#[derive(Deserialize)]
+struct SaveRequest {
+    path: String,
+    toml: String,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+async fn harness_save(Json(req): Json<SaveRequest>) -> Result<Json<Value>, ApiError> {
+    let saved = generator::save(&PathBuf::from(req.path.trim()), &req.toml, req.overwrite)
+        .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "path": saved.to_string_lossy() })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartChat {
+    engine: String,
+    /// 이 대화에만 적용할 하네스 설정(TOML). 없으면 프로젝트의 harness.toml.
+    #[serde(default)]
+    harness_toml: Option<String>,
+}
+
+/// 대화 세션을 만든다. 세션마다 격리된 작업 폴더가 하나씩 생긴다.
+async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> Result<Json<Value>, ApiError> {
+    let root = state.cfg.root.clone();
+    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    let sop = load_sops(&root)
+        .map_err(bad)?
+        .into_iter()
+        .find(|s| s.interactive)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "대화형 SOP(interactive: true)가 없습니다"))?;
+    let spec = load_engines(&root)
+        .map_err(bad)?
+        .into_iter()
+        .find(|e| e.id == req.engine)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("엔진 '{}' 을(를) 찾을 수 없습니다", req.engine)))?;
+    if !is_available(&spec) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("'{}' CLI 가 설치돼 있지 않습니다. {}", spec.id, spec.login_hint.clone().unwrap_or_default()),
+        ));
+    }
+    let (harness_name, config) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(text) => ("generated", HarnessConfig::parse(text).map_err(bad)?),
+        None => ("project", HarnessConfig::load(&root).map_err(bad)?),
+    };
+    // 엔진 CLI 는 작업 폴더가 아닌 빈 폴더에서 실행해, 엔진이 작업 폴더를 직접 건드릴 여지를 없앤다.
+    let engine_cwd = state.cfg.data.join("engine-cwd");
+    std::fs::create_dir_all(&engine_cwd).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let engine_name = spec.name.clone();
+    let model = Arc::new(CliModel { spec, cwd: engine_cwd });
+    let skills = SkillRegistry::load(&root).map_err(bad)?;
+    let session = ChatSession::new(&sop, model, config, skills, &state.cfg.data).map_err(bad)?;
+    let id = session.run.id.clone();
+    state.runs.lock().unwrap().insert(id.clone(), session.run.clone());
+    state.chats.lock().unwrap().insert(id.clone(), session.clone());
+    Ok(Json(json!({
+        "sessionId": id,
+        "engine": engine_name,
+        "harness": harness_name,
+        "workspace": session.run.workspace().to_string_lossy(),
+    })))
+}
+
+fn find_chat(state: &Shared, id: &str) -> Result<Arc<ChatSession>, ApiError> {
+    state
+        .chats
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "대화를 찾을 수 없습니다"))
+}
+
+#[derive(Deserialize)]
+struct ChatMessage {
+    text: String,
+}
+
+async fn chat_message(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<ChatMessage>,
+) -> Result<Json<Value>, ApiError> {
+    let session = find_chat(&state, &id)?;
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "메시지를 입력하세요"));
+    }
+    if !session.try_begin() {
+        return Err(api_error(StatusCode::CONFLICT, "에이전트가 아직 작업 중입니다"));
+    }
+    tokio::spawn(session.run_turn(text));
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn chat_stop(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    find_chat(&state, &id)?.stop();
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 실행(또는 대화)의 작업 폴더 파일 목록
+async fn run_files(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    let workspace = run.workspace();
+    let files: Vec<Value> = list_files(&workspace)
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::metadata(workspace.join(&path)).map(|m| m.len()).unwrap_or(0);
+            json!({ "path": path, "bytes": bytes })
+        })
+        .collect();
+    Ok(Json(json!({ "workspace": workspace.to_string_lossy(), "files": files })))
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    path: String,
+}
+
+async fn run_file(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    // 보호 경로 규칙 없이 "작업 폴더 밖 금지"만 적용한다.
+    if let Some(v) = guardrails::check_path(&HarnessConfig::default(), &q.path) {
+        return Err(api_error(StatusCode::BAD_REQUEST, v.detail));
+    }
+    let bytes = std::fs::read(run.workspace().join(&q.path)).map_err(|_| api_error(StatusCode::NOT_FOUND, "파일이 없습니다"))?;
+    const LIMIT: usize = 200_000;
+    let truncated = bytes.len() > LIMIT;
+    let content = String::from_utf8_lossy(&bytes[..bytes.len().min(LIMIT)]).into_owned();
+    Ok(Json(json!({ "path": q.path, "content": content, "truncated": truncated })))
+}
+
+/// 장기 메모리 목록
+async fn memory_list(State(state): State<Shared>) -> Json<Value> {
+    Json(json!({ "entries": MemoryStore::new(&state.cfg.data).list() }))
+}
+
+async fn memory_delete(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let removed = MemoryStore::new(&state.cfg.data)
+        .remove(&id)
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if removed {
+        Ok(Json(json!({ "ok": true })))
+    } else {
+        Err(api_error(StatusCode::NOT_FOUND, "메모를 찾을 수 없습니다"))
+    }
+}
+
+/// 실행 기록에서 집계한 실패 패턴과 지금까지의 제안
+async fn insights_get(State(state): State<Shared>) -> Json<Value> {
+    let data = state.cfg.data.clone();
+    let stats = tokio::task::spawn_blocking(move || insights::analyze(&data)).await.unwrap_or_default();
+    Json(json!({ "stats": stats, "proposals": ProposalStore::new(&state.cfg.data).list() }))
+}
+
+#[derive(Deserialize)]
+struct ProposeRequest {
+    engine: String,
+}
+
+/// 엔진에게 개선 제안 초안을 받아 "승인 대기"로 저장한다. 프로젝트는 바꾸지 않는다.
+async fn insights_propose(State(state): State<Shared>, Json(req): Json<ProposeRequest>) -> Result<Json<Value>, ApiError> {
+    let root = state.cfg.root.clone();
+    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    let spec = load_engines(&root)
+        .map_err(bad)?
+        .into_iter()
+        .find(|e| e.id == req.engine)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("엔진 '{}' 을(를) 찾을 수 없습니다", req.engine)))?;
+    let data = state.cfg.data.clone();
+    let stats = tokio::task::spawn_blocking(move || insights::analyze(&data)).await.unwrap_or_default();
+    if stats.blocked.is_empty() && stats.hook_failures.is_empty() && stats.circuit_opens == 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "아직 분석할 실패 기록이 없습니다. 먼저 몇 번 실행해 보세요."));
+    }
+    let config = HarnessConfig::load(&root).map_err(bad)?;
+    let skills: Vec<String> = SkillRegistry::load(&root).map_err(bad)?.meta().into_iter().map(|m| m.name).collect();
+    let engine_cwd = state.cfg.data.join("engine-cwd");
+    std::fs::create_dir_all(&engine_cwd).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let model = CliModel { spec, cwd: engine_cwd };
+    let outcome = insights::draft(&model, &stats, &config, &skills)
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    let store = ProposalStore::new(&state.cfg.data);
+    for proposal in &outcome.proposals {
+        store.save(proposal).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    Ok(Json(json!({ "created": outcome.proposals.len(), "dropped": outcome.dropped, "proposals": store.list() })))
+}
+
+#[derive(Deserialize)]
+struct ResolveRequest {
+    approve: bool,
+}
+
+/// 사람의 승인·반려를 반영한다. 승인일 때만 스킬 파일이나 harness.toml 이 바뀐다.
+async fn insights_resolve(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<ResolveRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = ProposalStore::new(&state.cfg.data);
+    let proposal = insights::resolve(&store, &id, req.approve, &state.cfg.root)
+        .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "proposal": proposal, "proposals": store.list() })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SandboxRequest {
+    /// 확인할 하네스 설정(TOML). 없으면 프로젝트의 harness.toml.
+    harness_toml: Option<String>,
+}
+
+fn sandbox_config(state: &Shared, req: &SandboxRequest) -> Result<HarnessConfig, ApiError> {
+    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(text) => HarnessConfig::parse(text).map_err(bad),
+        None => HarnessConfig::load(&state.cfg.root).map_err(bad),
+    }
+}
+
+/// 샌드박스를 지금 쓸 수 있는지 알려 준다.
+async fn sandbox_status(State(state): State<Shared>, Json(req): Json<SandboxRequest>) -> Result<Json<Value>, ApiError> {
+    let config = sandbox_config(&state, &req)?;
+    Ok(Json(json!(sandbox::status(&config).await)))
+}
+
+/// 샌드박스 이미지를 받은 뒤 상태를 다시 알려 준다.
+async fn sandbox_pull(State(state): State<Shared>, Json(req): Json<SandboxRequest>) -> Result<Json<Value>, ApiError> {
+    let config = sandbox_config(&state, &req)?;
+    sandbox::pull_image(&config).await.map_err(|e| api_error(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!(sandbox::status(&config).await)))
+}
+
+pub fn router(cfg: AppConfig) -> Router {
+    let studio = cfg.studio.clone();
+    let state: Shared = Arc::new(AppState { cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()) });
+    Router::new()
+        .route("/api/bootstrap", get(bootstrap))
+        .route("/api/harness/detect", post(harness_detect))
+        .route("/api/harness/generate", post(harness_generate))
+        .route("/api/harness/save", post(harness_save))
+        .route("/api/runs", post(start_run))
+        .route("/api/runs/{id}/events", get(run_events))
+        .route("/api/runs/{id}/approval", post(approve))
+        .route("/api/runs/{id}/files", get(run_files))
+        .route("/api/runs/{id}/file", get(run_file))
+        .route("/api/memory", get(memory_list))
+        .route("/api/memory/{id}/delete", post(memory_delete))
+        .route("/api/insights", get(insights_get))
+        .route("/api/insights/propose", post(insights_propose))
+        .route("/api/insights/proposals/{id}", post(insights_resolve))
+        .route("/api/sandbox/status", post(sandbox_status))
+        .route("/api/sandbox/pull", post(sandbox_pull))
+        .route("/api/chat", post(start_chat))
+        .route("/api/chat/{id}/messages", post(chat_message))
+        .route("/api/chat/{id}/stop", post(chat_stop))
+        .with_state(state)
+        .fallback_service(ServeDir::new(&studio).fallback(ServeFile::new(studio.join("index.html"))))
+        // 다른 웹사이트가 이 로컬 API 를 부르지 못하게, 개발용 Studio(next dev) 출처만 허용한다.
+        .layer(
+            CorsLayer::new()
+                .allow_origin([
+                    HeaderValue::from_static("http://localhost:3000"),
+                    HeaderValue::from_static("http://127.0.0.1:3000"),
+                ])
+                .allow_methods([Method::GET, Method::POST])
+                .allow_headers([header::CONTENT_TYPE]),
+        )
+}
+
+pub async fn serve(listener: tokio::net::TcpListener, cfg: AppConfig) -> anyhow::Result<()> {
+    axum::serve(listener, router(cfg)).await?;
+    Ok(())
+}

@@ -1,0 +1,31 @@
+[template]
+name = "TypeScript / Next.js"
+stack = "typescript"
+description = "타입 검사와 Biome 린트, Vitest 커버리지 80%. 프로젝트에 typescript, biome, vitest 가 설치돼 있어야 한다."
+
+[sandbox]
+runtime = "docker"
+image = "node:24-alpine"
+network = "none"
+memory_mb = 1024
+cpus = 2.0
+timeout_ms = 60000
+allowed_commands = ["npm run", "npm test", "npx tsc", "npx biome", "npx vitest", "node", "git status", "git diff"]
+
+[guardrails]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "DROP TABLE", "npm publish"]
+blocked_paths = [".env", ".git"]
+scan_secrets = true
+
+[hooks]
+pre_exit = ["npx vitest run --coverage"]
+
+[hooks.post_edit]
+typescript = ["npx tsc --noEmit", "npx biome check {file}"]
+javascript = ["npx biome check {file}"]
+
+[exit_criteria]
+require_hooks_pass = true
+min_test_coverage = 80.0
+coverage_regex = 'All files\s*\|\s*([\d.]+)'
+max_self_heal_retries = 3

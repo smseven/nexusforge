@@ -1,0 +1,30 @@
+[template]
+name = "Node.js 기본"
+stack = "javascript"
+description = "의존성 없는 Node.js 모듈용. 문법 검사와 내장 테스트 러너, 커버리지 80%."
+
+[sandbox]
+runtime = "docker"
+image = "node:24-alpine"
+network = "none"
+memory_mb = 1024
+cpus = 2.0
+timeout_ms = 30000
+allowed_commands = ["node", "npm test", "git status", "git diff"]
+
+[guardrails]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "DROP TABLE"]
+blocked_paths = [".env", ".git"]
+scan_secrets = true
+
+[hooks]
+pre_exit = ["node --test --experimental-test-coverage"]
+
+[hooks.post_edit]
+javascript = ["node --check {file}"]
+
+[exit_criteria]
+require_hooks_pass = true
+min_test_coverage = 80.0
+coverage_regex = 'all files\s*\|\s*([\d.]+)'
+max_self_heal_retries = 3

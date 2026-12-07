@@ -1,0 +1,229 @@
+'use client';
+
+import { useEffect, useRef } from 'react';
+
+import type { RunEvent, Sop } from '@/lib/types';
+
+const RULE_LABEL: Record<string, string> = {
+  blocked_command: '차단 명령',
+  shell_operator: '셸 연산자',
+  not_allowlisted: '허용 목록 밖',
+  path_escape: '작업공간 이탈',
+  protected_path: '보호 경로',
+  secret_detected: '시크릿 감지',
+  empty_command: '빈 명령',
+};
+
+function Row({ tone, tag, children }: { tone: string; tag: string; children: React.ReactNode }) {
+  return (
+    <div className={`tl-row tl-${tone}`}>
+      <span className="tl-tag">{tag}</span>
+      <div className="tl-body">{children}</div>
+    </div>
+  );
+}
+
+export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) => string }) {
+  switch (e.type) {
+    case 'run.started':
+      return (
+        <Row tone="info" tag="시작">
+          <b>{e.goal}</b>
+          <small>
+            에이전트: {e.provider === 'simulated' ? '시뮬레이션(대본)' : e.provider} · 하네스:{' '}
+            {e.harness === 'project' ? '프로젝트 harness.toml' : '생성기 결과'}
+          </small>
+        </Row>
+      );
+    case 'skill.loaded':
+      return (
+        <Row tone="skill" tag="스킬">
+          <code>{e.skill}</code> 로드 <small>약 {e.tokens} 토큰</small>
+        </Row>
+      );
+    case 'agent.message':
+      return (
+        <Row tone="plain" tag="발화">
+          {e.text}
+        </Row>
+      );
+    case 'tool.write':
+      return (
+        <Row tone="plain" tag="쓰기">
+          <code>{e.path}</code> <small>{e.bytes} B</small>
+        </Row>
+      );
+    case 'tool.command':
+      return (
+        <Row tone={e.exitCode === 0 ? 'ok' : 'bad'} tag="실행">
+          <code>$ {e.command}</code> <small>종료 코드 {e.exitCode ?? '없음'}</small>
+          {e.output && (
+            <details>
+              <summary>출력 보기</summary>
+              <pre>{e.output}</pre>
+            </details>
+          )}
+        </Row>
+      );
+    case 'guardrail.blocked':
+      return (
+        <Row tone="bad" tag="차단">
+          <b>{RULE_LABEL[e.rule] ?? e.rule}</b> <code>{e.target}</code>
+          <small>{e.detail}</small>
+        </Row>
+      );
+    case 'hook.result':
+      return (
+        <Row tone={e.result.passed ? 'ok' : 'bad'} tag="검증">
+          <b>{e.result.passed ? '통과' : '실패'}</b>{' '}
+          <small>
+            {e.phase === 'pre_exit' ? '최종 검증' : '수정 후 검증'} · {e.result.duration_ms}ms
+            {e.result.checkpoint_hash && ` · ${e.result.checkpoint_hash}`}
+          </small>
+          {e.result.commands.map((c, i) => (
+            <code key={i} className="tl-cmd">
+              {c.exit_code === 0 ? '✓' : '✗'} {c.command}
+            </code>
+          ))}
+          {e.result.diagnostics.map((d, i) => (
+            <span key={i} className="tl-diag">
+              {d.file_path ? `${d.file_path}:${d.line}` : '출력'} — {d.message}
+            </span>
+          ))}
+        </Row>
+      );
+    case 'selfheal.retry':
+      return (
+        <Row tone="warn" tag="자가 수정">
+          진단을 받아 다시 시도합니다 <small>{e.attempt}/{e.max}회째</small>
+        </Row>
+      );
+    case 'circuit.open':
+      return (
+        <Row tone="bad" tag="서킷">
+          {e.attempts}회 연속 실패로 서킷 브레이커가 열렸습니다
+        </Row>
+      );
+    case 'handoff':
+      return (
+        <Row tone={e.kind === 'feedback' ? 'warn' : 'flow'} tag="전달">
+          {roleName(e.from)} → {roleName(e.to)} <small>{e.artifact}</small>
+        </Row>
+      );
+    case 'approval.requested':
+      return (
+        <Row tone="warn" tag="승인 요청">
+          {e.summary}
+        </Row>
+      );
+    case 'approval.resolved':
+      return (
+        <Row tone={e.approved ? 'ok' : 'bad'} tag="승인">
+          {e.approved ? '승인했습니다' : '반려했습니다'}
+        </Row>
+      );
+    case 'checkpoint.saved':
+      return (
+        <Row tone="dim" tag="체크포인트">
+          <code>{e.hash}</code> <small>파일 {e.files}개</small>
+        </Row>
+      );
+    case 'exit.checked':
+      return (
+        <Row tone={e.met ? 'ok' : 'bad'} tag="완료 조건">
+          <b>{e.met ? '충족' : '미충족'}</b>
+          {e.items.map((item, i) => (
+            <span key={i} className={`tl-check ${item.ok ? 'ok' : 'bad'}`}>
+              {item.ok ? '✓' : '✗'} {item.label} <small>{item.detail}</small>
+            </span>
+          ))}
+        </Row>
+      );
+    case 'chat.user':
+      return (
+        <Row tone="info" tag="지시">
+          {e.text}
+        </Row>
+      );
+    case 'tool.read':
+      return (
+        <Row tone="plain" tag="읽기">
+          <code>{e.path}</code> <small>{e.bytes} B</small>
+        </Row>
+      );
+    case 'memory.saved':
+      return (
+        <Row tone="skill" tag="기억">
+          {e.text}
+        </Row>
+      );
+    case 'engine.call':
+      return (
+        <Row tone={e.ok ? 'dim' : 'bad'} tag="엔진">
+          {e.engine} <small>{(e.durationMs / 1000).toFixed(1)}초{e.ok ? '' : ' · 실패'}</small>
+        </Row>
+      );
+    case 'turn.failed':
+      return (
+        <Row tone="bad" tag="중단">
+          <b className="pre">{e.reason}</b>
+        </Row>
+      );
+    case 'run.completed':
+      return (
+        <Row tone="ok" tag="완료">
+          <b>SOP 의 모든 단계를 마쳤습니다</b>
+        </Row>
+      );
+    case 'run.failed':
+      return (
+        <Row tone="bad" tag="중단">
+          <b>{e.reason}</b>
+        </Row>
+      );
+    default:
+      return null;
+  }
+}
+
+export function Timeline({ sop, events, filterRole }: { sop: Sop; events: RunEvent[]; filterRole: string | null }) {
+  const end = useRef<HTMLDivElement>(null);
+  const roleName = (id: string) => sop.roles.find((r) => r.id === id)?.name ?? id;
+
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' });
+  }, [events.length]);
+
+  const visible = events.filter((e) => {
+    if (e.type === 'step.completed') return false;
+    if (!filterRole) return true;
+    if (e.type === 'handoff') return e.from === filterRole || e.to === filterRole;
+    return !('role' in e) || e.role === filterRole;
+  });
+
+  if (events.length === 0) {
+    return (
+      <div className="empty">
+        <b>아직 실행 기록이 없습니다</b>
+        <span>위에서 목표를 적고 실행을 누르면, 역할 사이의 전달과 하네스의 판정이 여기에 순서대로 쌓입니다.</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="timeline">
+      {visible.map((e) =>
+        e.type === 'step.started' ? (
+          <div key={e.seq} className="tl-step">
+            <i>{sop.interactive ? e.stepId.replace(/^t/, '') : sop.steps.findIndex((s) => s.id === e.stepId) + 1}</i>
+            <b>{e.title}</b>
+            <span>{roleName(e.role)}</span>
+          </div>
+        ) : (
+          <EventRow key={e.seq} e={e} roleName={roleName} />
+        ),
+      )}
+      <div ref={end} />
+    </div>
+  );
+}

@@ -1,0 +1,589 @@
+//! 저장소의 실제 SOP·스킬·harness.toml 로 엔진을 끝까지 돌려 보는 통합 테스트.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nexus_core::config::HarnessConfig;
+use nexus_core::engine::{Engine, Run};
+use nexus_core::model::{EventBody, RunEvent, RunStatus};
+use nexus_core::provider::{AgentAction, AgentProvider, SimulatedProvider, StepContext};
+use nexus_core::skills::SkillRegistry;
+use nexus_core::sop::load_sops;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn data_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("nexusforge-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// 프로젝트 harness.toml 을 읽되, Docker 없이도 돌 수 있게 호스트 런타임으로 바꾼다.
+fn host_config() -> HarnessConfig {
+    let mut config = HarnessConfig::load(&root()).unwrap();
+    config.sandbox.runtime = nexus_core::config::Runtime::Host;
+    config
+}
+
+fn engine(provider: Arc<dyn AgentProvider>) -> Engine {
+    Engine {
+        harness_name: "project".into(),
+        config: host_config(),
+        skills: SkillRegistry::load(&root()).unwrap(),
+        provider,
+        pace_ms: 0,
+    }
+}
+
+/// 승인 요청이 오면 `approve` 값으로 답하면서 실행을 끝까지 기다린다.
+async fn run_sop(engine: Engine, sop_id: &str, data: &str, approve: bool) -> (Arc<Run>, Vec<RunEvent>) {
+    let sop = load_sops(&root()).unwrap().into_iter().find(|s| s.id == sop_id).unwrap();
+    let run = Run::new(sop_id, &data_dir(data)).unwrap();
+    let approver = {
+        let run = run.clone();
+        tokio::spawn(async move {
+            loop {
+                for e in run.events() {
+                    if let EventBody::ApprovalRequested { step_id, .. } = &e.body {
+                        run.resolve_approval(step_id, approve);
+                    }
+                }
+                if run.status() != RunStatus::Running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    engine.execute(run.clone(), sop, "게시글 URL 슬러그 생성 기능 추가".into()).await;
+    approver.await.unwrap();
+    let events = run.events();
+    (run, events)
+}
+
+fn blocked_rules(events: &[RunEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::GuardrailBlocked { rule, .. } => Some(rule.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn fullstack_sop_blocks_heals_and_meets_exit_criteria() {
+    let (run, events) = run_sop(engine(Arc::new(SimulatedProvider::new(root()))), "fullstack-feature", "full", true).await;
+
+    assert_eq!(blocked_rules(&events), ["secret_detected", "blocked_command"]);
+
+    let hook_passes: Vec<bool> = events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::HookResult { step_id, result, .. } if step_id == "implement" => Some(result.passed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hook_passes, [false, true], "첫 구현은 실제 node --check 에 실패하고 두 번째에 통과해야 한다");
+
+    let diag = events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::HookResult { result, .. } if !result.passed => result.diagnostics.first().cloned(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(diag.file_path, "src/slugify.mjs");
+    assert!(diag.line > 0);
+
+    assert!(events.iter().any(|e| matches!(&e.body, EventBody::SelfHealRetry { attempt: 2, .. })));
+
+    let exit = events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::ExitChecked { met, items, .. } => Some((*met, items.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert!(exit.0, "완료 조건 미충족: {:?}", exit.1);
+    assert_eq!(exit.1.len(), 3);
+
+    assert_eq!(run.status(), RunStatus::Completed);
+    assert!(run.workspace().join("src/slugify.mjs").is_file());
+    assert!(!std::fs::read_to_string(run.workspace().join("src/config.mjs")).unwrap().contains("sk-demo"));
+    let audit = std::fs::read_to_string(run.audit_path()).unwrap();
+    assert_eq!(audit.lines().count(), events.len());
+}
+
+#[tokio::test]
+async fn legacy_sop_completes() {
+    let (run, events) = run_sop(engine(Arc::new(SimulatedProvider::new(root()))), "legacy-modernize", "legacy", true).await;
+    assert_eq!(run.status(), RunStatus::Completed, "{:?}", events.last());
+}
+
+#[tokio::test]
+async fn rejection_stops_the_run_before_implementation() {
+    let (run, events) = run_sop(engine(Arc::new(SimulatedProvider::new(root()))), "fullstack-feature", "reject", false).await;
+    assert_eq!(run.status(), RunStatus::Failed);
+    assert!(!events.iter().any(|e| matches!(&e.body, EventBody::StepStarted { step_id, .. } if step_id == "implement")));
+}
+
+struct AlwaysBroken;
+
+#[async_trait]
+impl AgentProvider for AlwaysBroken {
+    fn name(&self) -> &str {
+        "always-broken"
+    }
+    async fn act(&self, ctx: &StepContext<'_>) -> anyhow::Result<Vec<AgentAction>> {
+        Ok(if ctx.step.id == "implement" {
+            vec![AgentAction::Write { path: "src/broken.mjs".into(), content: "export const x = (;\n".into() }]
+        } else {
+            vec![AgentAction::Say("ok".into())]
+        })
+    }
+}
+
+#[tokio::test]
+async fn circuit_breaker_opens_after_max_retries() {
+    let (run, events) = run_sop(engine(Arc::new(AlwaysBroken)), "fullstack-feature", "circuit", true).await;
+    assert_eq!(run.status(), RunStatus::Failed);
+    assert!(events.iter().any(|e| matches!(&e.body, EventBody::CircuitOpen { attempts: 3, .. })));
+    let failed_hooks = events.iter().filter(|e| matches!(&e.body, EventBody::HookResult { .. })).count();
+    assert_eq!(failed_hooks, 3);
+}
+
+#[test]
+fn every_preset_parses_and_node_preset_matches_project_default() {
+    let presets = nexus_core::templates::load_templates(&root()).unwrap();
+    let ids: Vec<&str> = presets.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["node", "python-fastapi", "rust", "spring-boot", "typescript-nextjs"]);
+    for t in &presets {
+        assert!(t.stack.is_some(), "{}", t.id);
+        assert!(!t.config.guardrails.blocked_commands.is_empty(), "{}", t.id);
+        assert!(!t.config.hooks.post_edit.is_empty(), "{}", t.id);
+        assert!(regex::Regex::new(&t.config.exit_criteria.coverage_regex).is_ok(), "{}", t.id);
+    }
+    let node = serde_json::to_value(&presets[0].config).unwrap();
+    let project = serde_json::to_value(HarnessConfig::load(&root()).unwrap()).unwrap();
+    assert_eq!(node, project);
+}
+
+#[tokio::test]
+async fn generated_strict_harness_blocks_what_the_default_allows() {
+    use nexus_core::generator::{generate, GenerateRequest, Level};
+    let presets = nexus_core::templates::load_templates(&root()).unwrap();
+    let generated = generate(
+        &GenerateRequest { presets: vec!["node".into()], level: Level::Strict, min_coverage: None },
+        &presets,
+    )
+    .unwrap();
+    let mut e = engine(Arc::new(SimulatedProvider::new(root())));
+    e.harness_name = "generated".into();
+    // 생성된 TOML 문자열을 다시 읽어 실제 실행에 쓴다.
+    e.config = HarnessConfig::parse(&generated.toml).unwrap();
+    e.config.sandbox.runtime = nexus_core::config::Runtime::Host;
+    let (run, events) = run_sop(e, "fullstack-feature", "strict", true).await;
+    // 엄격 수준은 .github 쓰기도 막는다.
+    assert_eq!(blocked_rules(&events), ["secret_detected", "blocked_command", "protected_path"]);
+    assert_eq!(run.status(), RunStatus::Completed, "{:?}", events.last());
+}
+
+mod chat {
+    use std::sync::Mutex;
+
+    use nexus_core::chat::ChatSession;
+    use nexus_core::engines::ChatModel;
+
+    use super::*;
+
+    /// 미리 정한 답을 차례로 돌려주는 모델. 받은 프롬프트를 기록한다.
+    struct Scripted {
+        replies: Mutex<Vec<String>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl Scripted {
+        fn new(replies: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(replies.iter().rev().map(|s| s.to_string()).collect()),
+                prompts: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ChatModel for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        async fn complete(&self, prompt: &str) -> anyhow::Result<String> {
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            self.replies.lock().unwrap().pop().ok_or_else(|| anyhow::anyhow!("대본이 끝났습니다"))
+        }
+    }
+
+    fn session(model: Arc<Scripted>, data: &str) -> Arc<ChatSession> {
+        let sop = load_sops(&root()).unwrap().into_iter().find(|s| s.interactive).unwrap();
+        ChatSession::new(&sop, model, host_config(), SkillRegistry::load(&root()).unwrap(), &data_dir(data)).unwrap()
+    }
+
+    fn types(events: &[RunEvent]) -> Vec<String> {
+        events.iter().map(|e| serde_json::to_value(e).unwrap()["type"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn turn_writes_gets_diagnostics_and_heals() {
+        let model = Scripted::new(&[
+            r#"{"actions":[{"type":"say","text":"만들겠습니다"},{"type":"write","path":"src/add.mjs","content":"export const add = (a, b) => a + b;\nexport const broken = (;\n"}],"done":true}"#,
+            r#"{"actions":[{"type":"write","path":"src/add.mjs","content":"export const add = (a, b) => a + b;\n"},{"type":"read","path":"src/add.mjs"},{"type":"run","command":"git push --force"}],"done":false}"#,
+            r#"{"actions":[{"type":"say","text":"완료했습니다"}],"done":true}"#,
+        ]);
+        let s = session(model.clone(), "chat-heal");
+        assert!(s.try_begin());
+        assert!(!s.try_begin(), "작업 중에는 새 지시를 받지 않는다");
+        s.clone().run_turn("add 함수 만들어줘".into()).await;
+        assert!(!s.is_busy());
+
+        let events = s.run.events();
+        let t = types(&events);
+        // 첫 쓰기는 done=true 였지만 실제 node --check 실패 때문에 턴이 이어져야 한다.
+        assert_eq!(t.iter().filter(|x| *x == "engine.call").count(), 3);
+        assert_eq!(t.iter().filter(|x| *x == "hook.result").count(), 2);
+        assert!(t.contains(&"selfheal.retry".to_string()));
+        assert!(t.contains(&"tool.read".to_string()));
+        assert_eq!(blocked_rules(&events), ["blocked_command"]);
+        assert_eq!(t.last().unwrap(), "step.completed");
+        assert!(!t.contains(&"turn.failed".to_string()));
+
+        let prompts = model.prompts.lock().unwrap();
+        assert!(prompts[1].contains("checks -> FAILED") && prompts[1].contains("src/add.mjs:2"), "진단이 엔진에 전달돼야 한다");
+        assert!(prompts[2].contains("BLOCKED (blocked_command)"));
+        assert!(prompts[2].contains("src/add.mjs"), "작업공간 파일 목록이 프롬프트에 있어야 한다");
+        assert_eq!(std::fs::read_to_string(s.run.workspace().join("src/add.mjs")).unwrap(), "export const add = (a, b) => a + b;\n");
+    }
+
+    #[tokio::test]
+    async fn cannot_read_or_write_outside_the_workspace() {
+        let model = Scripted::new(&[
+            r#"{"actions":[{"type":"read","path":"../../../harness.toml"},{"type":"write","path":"C:/Windows/x.txt","content":"x"},{"type":"read","path":".env"}],"done":false}"#,
+            r#"{"actions":[{"type":"say","text":"접근할 수 없습니다"}],"done":true}"#,
+        ]);
+        let s = session(model, "chat-escape");
+        assert!(s.try_begin());
+        s.clone().run_turn("밖을 읽어봐".into()).await;
+        assert_eq!(blocked_rules(&s.run.events()), ["path_escape", "path_escape", "protected_path"]);
+        assert!(checkpoint_is_empty(&s));
+    }
+
+    fn checkpoint_is_empty(s: &ChatSession) -> bool {
+        nexus_core::checkpoint::list_files(&s.run.workspace()).unwrap().is_empty()
+    }
+
+    #[tokio::test]
+    async fn engine_failure_and_circuit_breaker_end_the_turn_but_not_the_session() {
+        let broken = r#"{"actions":[{"type":"write","path":"b.mjs","content":"const x = (;"}],"done":false}"#;
+        let model = Scripted::new(&[broken, broken, broken, r#"{"actions":[{"type":"say","text":"다시 왔습니다"}],"done":true}"#]);
+        let s = session(model, "chat-circuit");
+        assert!(s.try_begin());
+        s.clone().run_turn("깨진 코드".into()).await;
+        let t = types(&s.run.events());
+        assert!(t.contains(&"circuit.open".to_string()) && t.contains(&"turn.failed".to_string()));
+
+        // 세션은 살아 있어 다음 지시를 받는다.
+        assert!(s.try_begin());
+        s.clone().run_turn("계속".into()).await;
+        // 대본이 끝난 뒤의 호출은 엔진 오류로 처리된다.
+        assert!(s.try_begin());
+        s.clone().run_turn("한 번 더".into()).await;
+        let events = s.run.events();
+        let failed = events.iter().filter(|e| matches!(&e.body, EventBody::TurnFailed { .. })).count();
+        assert_eq!(failed, 2);
+        assert!(events.iter().any(|e| matches!(&e.body, EventBody::EngineCall { ok: false, .. })));
+    }
+}
+
+/// 스킬 로딩, 장기 메모리, 개선 제안(승인 방식)
+mod evolution {
+    use std::sync::Mutex;
+
+    use nexus_core::chat::ChatSession;
+    use nexus_core::engines::ChatModel;
+    use nexus_core::insights::{self, Change, Effect, HarnessList, ProposalStore, Status};
+    use nexus_core::memory::MemoryStore;
+
+    use super::*;
+
+    struct Scripted {
+        replies: Mutex<Vec<String>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    fn scripted(replies: &[&str]) -> Arc<Scripted> {
+        Arc::new(Scripted {
+            replies: Mutex::new(replies.iter().rev().map(|s| s.to_string()).collect()),
+            prompts: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[async_trait]
+    impl ChatModel for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        async fn complete(&self, prompt: &str) -> anyhow::Result<String> {
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            self.replies.lock().unwrap().pop().ok_or_else(|| anyhow::anyhow!("대본이 끝났습니다"))
+        }
+    }
+
+    fn session(model: Arc<Scripted>, data: &std::path::Path) -> Arc<ChatSession> {
+        let sop = load_sops(&root()).unwrap().into_iter().find(|s| s.interactive).unwrap();
+        ChatSession::new(&sop, model, host_config(), SkillRegistry::load(&root()).unwrap(), data).unwrap()
+    }
+
+    #[tokio::test]
+    async fn skill_is_listed_first_and_its_body_arrives_only_after_loading() {
+        let model = scripted(&[
+            r#"{"actions":[{"type":"skill","name":"test-automation"},{"type":"skill","name":"no-such-skill"}],"done":false}"#,
+            r#"{"actions":[{"type":"say","text":"스킬대로 하겠습니다"}],"done":true}"#,
+        ]);
+        let s = session(model.clone(), &data_dir("evo-skill"));
+        assert!(s.try_begin());
+        s.clone().run_turn("테스트 작성해줘".into()).await;
+
+        let prompts = model.prompts.lock().unwrap();
+        let body_marker = "실패하면 테스트가 아니라 구현을 먼저 의심한다";
+        assert!(prompts[0].contains("- test-automation:"), "목록에는 이름과 설명이 있어야 한다");
+        assert!(!prompts[0].contains(body_marker), "불러오기 전에는 본문이 실리면 안 된다");
+        assert!(prompts[1].contains(body_marker), "불러온 뒤에는 본문이 실려야 한다");
+        assert!(prompts[1].contains("no such skill in the catalog"));
+        let loaded: Vec<String> = s
+            .run
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::SkillLoaded { skill, .. } => Some(skill.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loaded, ["test-automation"]);
+    }
+
+    #[tokio::test]
+    async fn memory_saved_in_one_conversation_reaches_the_next() {
+        let data = data_dir("evo-memory");
+        let first = scripted(&[
+            r#"{"actions":[{"type":"remember","text":"테스트 파일은 test 폴더에 둔다"},{"type":"remember","text":"password = \"hunter2hunter2\""}],"done":false}"#,
+            r#"{"actions":[{"type":"say","text":"기억했습니다"}],"done":true}"#,
+        ]);
+        let s1 = session(first.clone(), &data);
+        assert!(s1.try_begin());
+        s1.clone().run_turn("앞으로 테스트는 test 폴더에 둬".into()).await;
+        assert!(first.prompts.lock().unwrap()[1].contains("remember -> REJECTED"), "시크릿은 거부돼야 한다");
+        assert_eq!(MemoryStore::new(&data).list().len(), 1);
+
+        // 새 대화(다른 세션, 다른 작업 폴더)의 첫 프롬프트에 메모가 실린다.
+        let second = scripted(&[r#"{"actions":[{"type":"say","text":"네"}],"done":true}"#]);
+        let s2 = session(second.clone(), &data);
+        assert_ne!(s1.run.id, s2.run.id);
+        assert!(s2.try_begin());
+        s2.clone().run_turn("테스트 하나 추가해줘".into()).await;
+        let prompt = &second.prompts.lock().unwrap()[0];
+        assert!(prompt.contains("- 테스트 파일은 test 폴더에 둔다"));
+        assert!(!prompt.contains("hunter2"));
+    }
+
+    /// 프로젝트 폴더를 흉내 낸 임시 폴더(harness.toml + skills)
+    fn project(name: &str) -> PathBuf {
+        let dir = data_dir(name);
+        std::fs::create_dir_all(dir.join("skills/existing")).unwrap();
+        std::fs::write(dir.join("skills/existing/SKILL.md"), "---\nname: existing\ndescription: d\n---\n본문\n").unwrap();
+        std::fs::write(
+            dir.join("harness.toml"),
+            "# 맨 위 주석\n[sandbox]\n# 허용 명령\nallowed_commands = [\"node\"]\n\n[guardrails]\nblocked_commands = [\"git push --force\"]\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn proposals_come_from_audit_evidence_and_apply_only_on_approval() {
+        // 1) 실제 실행 기록을 만든다: 강제 푸시 차단과 검증 실패가 들어 있다.
+        let data = data_dir("evo-insights-data");
+        let sop = load_sops(&root()).unwrap().into_iter().find(|s| s.id == "fullstack-feature").unwrap();
+        let run = Run::new(&sop.id, &data).unwrap();
+        let approver = {
+            let run = run.clone();
+            tokio::spawn(async move {
+                while run.status() == RunStatus::Running {
+                    for e in run.events() {
+                        if let EventBody::ApprovalRequested { step_id, .. } = &e.body {
+                            run.resolve_approval(step_id, true);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        engine(Arc::new(SimulatedProvider::new(root()))).execute(run.clone(), sop, "목표".into()).await;
+        approver.await.unwrap();
+
+        let stats = insights::analyze(&data);
+        assert_eq!(stats.runs, 1);
+        assert!(stats.blocked.iter().any(|b| b.rule == "blocked_command" && b.target.contains("git push --force")));
+        assert!(stats.hook_failures.iter().any(|h| h.file == "src/slugify.mjs"));
+        assert_eq!(stats.self_heals, 1);
+
+        // 2) 엔진 초안 중 위험하거나 잘못된 것은 검증에서 걸러진다.
+        let root_dir = project("evo-insights-project");
+        let cfg = HarnessConfig::load(&root_dir).unwrap();
+        let model = scripted(&[r##"설명을 붙인 답입니다.
+{"proposals":[
+ {"title":"PR 흐름 스킬","reason":"강제 푸시가 1회 차단됨","change":{"kind":"skill","name":"pr-flow","description":"강제 푸시 대신: PR 로 반영","body":"# PR 흐름\n\n- main 에 직접 푸시하지 않는다."}},
+ {"title":"npm test 허용","reason":"테스트 실행 필요","change":{"kind":"harness","list":"allowed_commands","value":"npm test"}},
+ {"title":"강제 푸시 허용","reason":"편의","change":{"kind":"harness","list":"allowed_commands","value":"git push --force"}},
+ {"title":"셸 허용","reason":"편의","change":{"kind":"harness","list":"allowed_commands","value":"bash"}}
+]}"##]);
+        let outcome = insights::draft(model.as_ref(), &stats, &cfg, &["existing".to_string()]).await.unwrap();
+        assert!(model.prompts.lock().unwrap()[0].contains("git push --force"), "증거가 엔진에 전달돼야 한다");
+        assert_eq!(outcome.proposals.len(), 2);
+        assert_eq!(outcome.dropped.len(), 2);
+        assert_eq!(outcome.proposals[0].effect, Effect::Knowledge);
+        assert_eq!(outcome.proposals[1].effect, Effect::Loosen);
+
+        // 3) 저장만 한 상태에서는 프로젝트가 바뀌지 않는다.
+        let store = ProposalStore::new(&data);
+        for p in &outcome.proposals {
+            store.save(p).unwrap();
+        }
+        let before = std::fs::read_to_string(root_dir.join("harness.toml")).unwrap();
+        assert!(!root_dir.join("skills/pr-flow/SKILL.md").exists());
+        assert_eq!(store.list().iter().filter(|p| p.status == Status::Pending).count(), 2);
+
+        // 4) 반려는 아무것도 바꾸지 않고, 승인만 반영한다.
+        let (skill, loosen) = (&outcome.proposals[0], &outcome.proposals[1]);
+        assert_eq!(insights::resolve(&store, &loosen.id, false, &root_dir).unwrap().status, Status::Rejected);
+        assert_eq!(std::fs::read_to_string(root_dir.join("harness.toml")).unwrap(), before);
+        assert!(insights::resolve(&store, &loosen.id, true, &root_dir).is_err(), "이미 처리된 제안은 다시 처리할 수 없다");
+
+        assert_eq!(insights::resolve(&store, &skill.id, true, &root_dir).unwrap().status, Status::Approved);
+        let registry = SkillRegistry::load(&root_dir).unwrap();
+        let created = registry.get("pr-flow").expect("승인한 스킬이 생겨야 한다");
+        assert_eq!(created.meta.description, "강제 푸시 대신: PR 로 반영");
+        assert!(created.body.contains("main 에 직접 푸시하지 않는다"));
+    }
+
+    #[test]
+    fn approved_harness_change_keeps_comments_and_adds_only_the_value() {
+        let root_dir = project("evo-harness-edit");
+        let store = ProposalStore::new(&root_dir.join("data"));
+        let proposal = insights::Proposal {
+            id: "abc123".into(),
+            created_ts: 1,
+            title: "npm publish 차단".into(),
+            reason: "증거".into(),
+            change: Change::Harness { list: HarnessList::BlockedCommands, value: "npm publish".into() },
+            effect: Effect::Tighten,
+            status: Status::Pending,
+            engine: "t".into(),
+            resolved_ts: None,
+        };
+        store.save(&proposal).unwrap();
+        insights::resolve(&store, "abc123", true, &root_dir).unwrap();
+        let text = std::fs::read_to_string(root_dir.join("harness.toml")).unwrap();
+        assert!(text.starts_with("# 맨 위 주석\n") && text.contains("# 허용 명령"), "주석이 유지돼야 한다:\n{text}");
+        let cfg = HarnessConfig::parse(&text).unwrap();
+        assert_eq!(cfg.guardrails.blocked_commands, ["git push --force", "npm publish"]);
+        assert_eq!(cfg.sandbox.allowed_commands, ["node"]);
+        // 경로를 벗어나는 id 는 거부한다.
+        assert!(insights::resolve(&store, "../abc123", true, &root_dir).is_err());
+    }
+}
+
+/// Docker 샌드박스 테스트. Docker 나 이미지가 준비돼 있지 않으면 건너뛴다(건너뛴 사실을 출력한다).
+mod docker {
+    use nexus_core::config::Runtime;
+    use nexus_core::sandbox;
+
+    use super::*;
+
+    async fn docker_config() -> Option<HarnessConfig> {
+        let config = HarnessConfig::load(&root()).unwrap();
+        assert_eq!(config.sandbox.runtime, Runtime::Docker, "프로젝트 기본 런타임은 docker 여야 한다");
+        let status = sandbox::status(&config).await;
+        if !status.ready {
+            eprintln!("SKIPPED: Docker 샌드박스를 쓸 수 없어 건너뜀 ({})", status.detail);
+            return None;
+        }
+        Some(config)
+    }
+
+    #[tokio::test]
+    async fn container_sees_only_the_workspace_and_has_no_network() {
+        let Some(config) = docker_config().await else { return };
+        let ws = data_dir("docker-iso").join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("probe.mjs"),
+            r#"import fs from 'node:fs';
+const report = { cwd: process.cwd(), files: fs.readdirSync('.'), rootWrite: 'blocked', net: 'blocked' };
+try { fs.writeFileSync('/escape.txt', 'x'); report.rootWrite = 'allowed'; } catch {}
+try { await fetch('http://example.com', { signal: AbortSignal.timeout(4000) }); report.net = 'allowed'; } catch {}
+fs.writeFileSync('inside.txt', 'ok');
+console.log(JSON.stringify(report));
+"#,
+        )
+        .unwrap();
+        let out = sandbox::exec(&config, "node probe.mjs", &ws).await;
+        assert_eq!(out.exit_code, Some(0), "{}", out.output);
+        let report: serde_json::Value = serde_json::from_str(out.output.trim()).unwrap();
+        assert_eq!(report["cwd"], "/workspace");
+        assert_eq!(report["files"], serde_json::json!(["probe.mjs"]), "호스트의 다른 파일이 보이면 안 된다");
+        assert_eq!(report["rootWrite"], "blocked");
+        assert_eq!(report["net"], "blocked");
+        // 작업공간에 쓴 파일은 호스트에서 보인다.
+        assert_eq!(std::fs::read_to_string(ws.join("inside.txt")).unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_the_container() {
+        let Some(mut config) = docker_config().await else { return };
+        config.sandbox.timeout_ms = 3000;
+        let ws = data_dir("docker-timeout").join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let out = sandbox::exec(&config, "sleep 60", &ws).await;
+        assert!(out.timed_out);
+        assert!(out.duration_ms < 20_000);
+    }
+
+    #[tokio::test]
+    async fn fullstack_sop_runs_inside_the_sandbox() {
+        let Some(config) = docker_config().await else { return };
+        let mut e = engine(Arc::new(SimulatedProvider::new(root())));
+        e.config = config;
+        let (run, events) = run_sop(e, "fullstack-feature", "docker-sop", true).await;
+        assert_eq!(run.status(), RunStatus::Completed, "{:?}", events.last());
+        // 컨테이너 안 경로(/workspace/...)가 작업공간 상대 경로로 정리돼야 한다.
+        let diag = events
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::HookResult { result, .. } if !result.passed => result.diagnostics.first().cloned(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(diag.file_path, "src/slugify.mjs");
+        let exit = events
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::ExitChecked { met, items, .. } => Some((*met, items.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert!(exit.0, "{:?}", exit.1);
+    }
+}

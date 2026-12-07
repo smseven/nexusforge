@@ -1,0 +1,383 @@
+//! SOP 오케스트레이터. 단계를 순서대로 진행하며 에이전트의 모든 행동을 하네스에 통과시킨다.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{broadcast, oneshot};
+
+use crate::checkpoint;
+use crate::config::HarnessConfig;
+use crate::guardrails;
+use crate::hooks;
+use crate::model::*;
+use crate::provider::{AgentAction, AgentProvider, StepContext};
+use crate::skills::{Skill, SkillRegistry};
+
+struct RunInner {
+    events: Vec<RunEvent>,
+    status: RunStatus,
+}
+
+/// 실행 한 건. 이벤트를 쌓고, 구독자에게 흘려보내고, 감사 로그(JSONL)에 남긴다.
+pub struct Run {
+    pub id: String,
+    pub sop_id: String,
+    dir: PathBuf,
+    inner: Mutex<RunInner>,
+    tx: broadcast::Sender<RunEvent>,
+    approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+}
+
+impl Run {
+    pub fn new(sop_id: &str, data_root: &Path) -> std::io::Result<Arc<Self>> {
+        let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let dir = data_root.join("runs").join(&id);
+        std::fs::create_dir_all(dir.join("workspace"))?;
+        let (tx, _) = broadcast::channel(1024);
+        Ok(Arc::new(Self {
+            id,
+            sop_id: sop_id.to_string(),
+            dir,
+            inner: Mutex::new(RunInner { events: Vec::new(), status: RunStatus::Running }),
+            tx,
+            approvals: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// 이 실행의 기록 폴더 (작업공간, 체크포인트, 감사 로그의 부모)
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn workspace(&self) -> PathBuf {
+        self.dir.join("workspace")
+    }
+
+    pub fn audit_path(&self) -> PathBuf {
+        self.dir.join("audit.jsonl")
+    }
+
+    pub fn status(&self) -> RunStatus {
+        self.inner.lock().unwrap().status
+    }
+
+    pub fn events(&self) -> Vec<RunEvent> {
+        self.inner.lock().unwrap().events.clone()
+    }
+
+    /// 지금까지의 이벤트와 이후 이벤트 수신기를 빈틈 없이 함께 돌려준다.
+    pub fn subscribe(&self) -> (Vec<RunEvent>, broadcast::Receiver<RunEvent>) {
+        let inner = self.inner.lock().unwrap();
+        (inner.events.clone(), self.tx.subscribe())
+    }
+
+    pub fn emit(&self, body: EventBody) {
+        let mut inner = self.inner.lock().unwrap();
+        match &body {
+            EventBody::RunCompleted {} => inner.status = RunStatus::Completed,
+            EventBody::RunFailed { .. } => inner.status = RunStatus::Failed,
+            _ => {}
+        }
+        let event = RunEvent {
+            seq: inner.events.len() as u64 + 1,
+            ts: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+            run_id: self.id.clone(),
+            body,
+        };
+        if let Ok(line) = serde_json::to_string(&event) {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.audit_path()) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+        inner.events.push(event.clone());
+        let _ = self.tx.send(event);
+    }
+
+    fn wait_approval(&self, step_id: &str) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.approvals.lock().unwrap().insert(step_id.to_string(), tx);
+        rx
+    }
+
+    /// 대기 중인 승인 요청에 답한다. 대기 중인 요청이 없으면 false.
+    pub fn resolve_approval(&self, step_id: &str, approved: bool) -> bool {
+        match self.approvals.lock().unwrap().remove(step_id) {
+            Some(tx) => tx.send(approved).is_ok(),
+            None => false,
+        }
+    }
+}
+
+pub struct Engine {
+    /// 적용한 하네스의 이름. 템플릿 id 또는 "project"(harness.toml).
+    pub harness_name: String,
+    pub config: HarnessConfig,
+    pub skills: SkillRegistry,
+    pub provider: Arc<dyn AgentProvider>,
+    /// 이벤트 사이 간격. 시뮬레이션을 눈으로 따라갈 수 있게 한다. 테스트에서는 0.
+    pub pace_ms: u64,
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.trim_end().to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>().trim_end())
+    }
+}
+
+impl Engine {
+    async fn pace(&self) {
+        if self.pace_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.pace_ms)).await;
+        }
+    }
+
+    pub async fn execute(&self, run: Arc<Run>, sop: Sop, goal: String) {
+        run.emit(EventBody::RunStarted {
+            sop_id: sop.id.clone(),
+            goal: goal.clone(),
+            provider: self.provider.name().to_string(),
+            harness: self.harness_name.clone(),
+        });
+        match self.run_steps(&run, &sop, &goal).await {
+            Ok(()) => run.emit(EventBody::RunCompleted {}),
+            Err(reason) => run.emit(EventBody::RunFailed { reason }),
+        }
+    }
+
+    async fn run_steps(&self, run: &Run, sop: &Sop, goal: &str) -> Result<(), String> {
+        let workspace = run.workspace();
+        let max_retries = self.config.exit_criteria.max_self_heal_retries.max(1);
+        let mut hooks_ok = true;
+        let mut worst_attempts = 1u32;
+
+        for step in &sop.steps {
+            let role = sop.role(&step.role).ok_or_else(|| format!("역할 '{}' 없음", step.role))?;
+            let sid = step.id.clone();
+            let rid = role.id.clone();
+            run.emit(EventBody::StepStarted { step_id: sid.clone(), role: rid.clone(), title: step.title.clone() });
+            self.pace().await;
+
+            let mut loaded: Vec<Skill> = Vec::new();
+            for name in &step.skills {
+                let skill = self.skills.get(name).ok_or_else(|| format!("스킬 '{name}' 을(를) 찾을 수 없습니다"))?;
+                run.emit(EventBody::SkillLoaded {
+                    step_id: sid.clone(),
+                    role: rid.clone(),
+                    skill: name.clone(),
+                    tokens: skill.meta.tokens,
+                });
+                loaded.push(skill.clone());
+                self.pace().await;
+            }
+
+            match step.gate {
+                Some(Gate::Approval) => {
+                    let rx = run.wait_approval(&sid);
+                    run.emit(EventBody::ApprovalRequested {
+                        step_id: sid.clone(),
+                        role: rid.clone(),
+                        summary: step.goal.clone().unwrap_or_else(|| step.title.clone()),
+                    });
+                    let approved = rx.await.unwrap_or(false);
+                    run.emit(EventBody::ApprovalResolved { step_id: sid.clone(), role: rid.clone(), approved });
+                    if !approved {
+                        return Err(format!("'{}' 단계에서 반려되었습니다", step.title));
+                    }
+                }
+                Some(Gate::Exit) => {
+                    let mut hook = hooks::run_pre_exit(&self.config, &sid, &workspace).await;
+                    let (hash, _) = checkpoint::hash_workspace(&workspace).map_err(|e| e.to_string())?;
+                    let criteria = &self.config.exit_criteria;
+                    let mut items = Vec::new();
+                    if criteria.require_hooks_pass {
+                        let ok = hooks_ok && hook.result.passed;
+                        items.push(ExitItem {
+                            label: "검증 훅 전체 통과".into(),
+                            ok,
+                            detail: if ok { "수정 후 검증과 최종 검증 모두 통과".into() } else { "실패한 검증이 있습니다".into() },
+                        });
+                    }
+                    if let Some(min) = criteria.min_test_coverage {
+                        let measured = hooks::extract_coverage(&self.config, &hook.output);
+                        items.push(ExitItem {
+                            label: format!("테스트 커버리지 {min}% 이상"),
+                            ok: measured.is_some_and(|v| v >= min),
+                            detail: match measured {
+                                Some(v) => format!("측정값 {v}%"),
+                                None => "출력에서 커버리지를 읽지 못했습니다".into(),
+                            },
+                        });
+                    }
+                    items.push(ExitItem {
+                        label: format!("자가 수정 {max_retries}회 이내"),
+                        ok: worst_attempts <= max_retries,
+                        detail: format!("가장 많이 시도한 단계: {worst_attempts}회"),
+                    });
+                    let met = items.iter().all(|i| i.ok);
+                    hook.result.exit_criteria_met = met;
+                    hook.result.checkpoint_hash = hash;
+                    run.emit(EventBody::HookResult {
+                        step_id: sid.clone(),
+                        role: rid.clone(),
+                        phase: HookPhase::PreExit,
+                        result: hook.result,
+                    });
+                    self.pace().await;
+                    run.emit(EventBody::ExitChecked { step_id: sid.clone(), role: rid.clone(), met, items });
+                    if !met {
+                        return Err("완료 조건을 충족하지 못했습니다".into());
+                    }
+                }
+                None => {
+                    let attempts = self.agent_step(run, sop, step, role, goal, &loaded, &workspace, max_retries).await?;
+                    worst_attempts = worst_attempts.max(attempts.0);
+                    hooks_ok &= attempts.1;
+                    let (hash, files) = checkpoint::hash_workspace(&workspace).map_err(|e| e.to_string())?;
+                    let _ = checkpoint::snapshot(&workspace, &run.dir.join("checkpoints").join(&sid));
+                    run.emit(EventBody::CheckpointSaved { step_id: sid.clone(), role: rid.clone(), hash, files });
+                }
+            }
+
+            self.pace().await;
+            for h in &step.handoff {
+                run.emit(EventBody::Handoff {
+                    step_id: sid.clone(),
+                    from: rid.clone(),
+                    to: h.to.clone(),
+                    artifact: h.artifact.clone(),
+                    kind: HandoffKind::Artifact,
+                });
+                self.pace().await;
+            }
+            run.emit(EventBody::StepCompleted { step_id: sid, role: rid });
+        }
+        Ok(())
+    }
+
+    /// 에이전트 단계 하나: 행동 → 가드레일 → 실행 → 훅 검증 → (실패 시) 자가 수정.
+    /// (사용한 시도 횟수, 훅 통과 여부)를 돌려준다. 한도를 넘기면 서킷 브레이커를 열고 Err.
+    #[allow(clippy::too_many_arguments)]
+    async fn agent_step(
+        &self,
+        run: &Run,
+        sop: &Sop,
+        step: &Step,
+        role: &Role,
+        goal: &str,
+        skills: &[Skill],
+        workspace: &Path,
+        max_retries: u32,
+    ) -> Result<(u32, bool), String> {
+        let sid = step.id.clone();
+        let rid = role.id.clone();
+        let mut attempt = 1u32;
+        let mut feedback: Vec<DiagnosticItem> = Vec::new();
+        loop {
+            let ctx = StepContext { sop, step, role, goal, skills, attempt, feedback: &feedback };
+            let actions = self.provider.act(&ctx).await.map_err(|e| format!("에이전트 오류: {e}"))?;
+            let mut written: Vec<String> = Vec::new();
+            for action in actions {
+                match action {
+                    AgentAction::Say(text) => {
+                        run.emit(EventBody::AgentMessage { step_id: sid.clone(), role: rid.clone(), text });
+                    }
+                    AgentAction::Run(command) => {
+                        if let Some(v) = guardrails::check_command(&self.config, &command) {
+                            run.emit(EventBody::GuardrailBlocked {
+                                step_id: sid.clone(),
+                                role: rid.clone(),
+                                rule: v.rule,
+                                target: command,
+                                detail: v.detail,
+                            });
+                        } else {
+                            let out = crate::sandbox::exec(&self.config, &command, workspace).await;
+                            run.emit(EventBody::ToolCommand {
+                                step_id: sid.clone(),
+                                role: rid.clone(),
+                                command,
+                                exit_code: out.exit_code,
+                                output: truncate(&out.output, 1500),
+                            });
+                        }
+                    }
+                    AgentAction::Write { path, content } => {
+                        if let Some(v) = guardrails::check_write(&self.config, &path, &content) {
+                            run.emit(EventBody::GuardrailBlocked {
+                                step_id: sid.clone(),
+                                role: rid.clone(),
+                                rule: v.rule,
+                                target: path,
+                                detail: v.detail,
+                            });
+                        } else {
+                            let target = workspace.join(&path);
+                            if let Some(parent) = target.parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                            std::fs::write(&target, &content).map_err(|e| e.to_string())?;
+                            run.emit(EventBody::ToolWrite {
+                                step_id: sid.clone(),
+                                role: rid.clone(),
+                                path: path.clone(),
+                                bytes: content.len(),
+                            });
+                            if !written.contains(&path) {
+                                written.push(path);
+                            }
+                        }
+                    }
+                }
+                self.pace().await;
+            }
+
+            let Some(verifier) = step.verify.as_ref().filter(|_| !written.is_empty()) else {
+                return Ok((attempt, true));
+            };
+            run.emit(EventBody::Handoff {
+                step_id: sid.clone(),
+                from: rid.clone(),
+                to: verifier.clone(),
+                artifact: format!("변경 파일 {}개", written.len()),
+                kind: HandoffKind::Verify,
+            });
+            self.pace().await;
+            let mut hook = hooks::run_post_edit(&self.config, &sid, workspace, &written).await;
+            hook.result.checkpoint_hash = checkpoint::hash_workspace(workspace).map(|h| h.0).unwrap_or_default();
+            let passed = hook.result.passed;
+            feedback = hook.result.diagnostics.clone();
+            run.emit(EventBody::HookResult {
+                step_id: sid.clone(),
+                role: verifier.clone(),
+                phase: HookPhase::PostEdit,
+                result: hook.result,
+            });
+            self.pace().await;
+            if passed {
+                return Ok((attempt, true));
+            }
+            if attempt >= max_retries {
+                run.emit(EventBody::CircuitOpen { step_id: sid.clone(), role: verifier.clone(), attempts: attempt });
+                return Err(format!(
+                    "'{}' 단계가 {attempt}회 연속 검증에 실패해 서킷 브레이커가 열렸습니다. 사람의 확인이 필요합니다.",
+                    step.title
+                ));
+            }
+            run.emit(EventBody::Handoff {
+                step_id: sid.clone(),
+                from: verifier.clone(),
+                to: rid.clone(),
+                artifact: format!("진단 {}건", feedback.len()),
+                kind: HandoffKind::Feedback,
+            });
+            attempt += 1;
+            run.emit(EventBody::SelfHealRetry { step_id: sid.clone(), role: rid.clone(), attempt, max: max_retries });
+            self.pace().await;
+        }
+    }
+}

@@ -1,0 +1,241 @@
+//! 실행 샌드박스. 에이전트의 명령과 검증 훅은 모두 여기를 거쳐 실행된다.
+//! `runtime = "docker"` 면 작업공간만 마운트한 컨테이너 안에서, `"host"` 면 호스트 프로세스로 실행한다.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+use crate::config::{HarnessConfig, Runtime};
+use crate::hooks::{run_shell, CommandOutput};
+
+/// 컨테이너 안에서 작업공간이 보이는 경로
+pub const CONTAINER_WORKSPACE: &str = "/workspace";
+
+fn docker() -> Command {
+    let mut c = Command::new("docker");
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+/// 진단 메시지에서 걷어낼 작업공간 경로. 컨테이너에서는 `/workspace`.
+pub fn workspace_prefix<'a>(cfg: &HarnessConfig, workspace: &'a Path) -> &'a Path {
+    match cfg.sandbox.runtime {
+        Runtime::Docker => Path::new(CONTAINER_WORKSPACE),
+        Runtime::Host => workspace,
+    }
+}
+
+/// 컨테이너 실행 인자. 작업공간 외에는 아무것도 마운트하지 않고, 권한과 자원을 최소로 준다.
+fn docker_args(cfg: &HarnessConfig, name: &str, workspace: &Path, command: &str) -> Vec<String> {
+    let sb = &cfg.sandbox;
+    let mut args: Vec<String> = [
+        "run",
+        "--rm",
+        "--pull",
+        "never",
+        "--name",
+        name,
+        "--network",
+        &sb.network,
+        "--memory",
+        &format!("{}m", sb.memory_mb),
+        "--cpus",
+        &sb.cpus.to_string(),
+        "--pids-limit",
+        "256",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,size=256m",
+        "-e",
+        "HOME=/tmp",
+        "-w",
+        CONTAINER_WORKSPACE,
+        "-v",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.push(format!("{}:{}", workspace.to_string_lossy(), CONTAINER_WORKSPACE));
+    args.push(sb.image.clone());
+    args.extend(["sh".to_string(), "-c".to_string(), command.to_string()]);
+    args
+}
+
+async fn run_docker(cfg: &HarnessConfig, command: &str, workspace: &Path) -> CommandOutput {
+    // Docker Desktop 이 바쁠 때 있는 이미지를 "없다"며 시작을 거부하는 일이 있어, 그 경우만 다시 시도한다.
+    let mut out = run_docker_once(cfg, command, workspace).await;
+    for _ in 0..2 {
+        if out.exit_code != Some(125) || !out.output.to_lowercase().contains("no such image") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        out = run_docker_once(cfg, command, workspace).await;
+    }
+    out
+}
+
+async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -> CommandOutput {
+    let started = Instant::now();
+    let elapsed = |s: Instant| s.elapsed().as_millis() as u64;
+    let name = format!("nexus-{}", uuid::Uuid::new_v4().simple());
+    let spawned = docker()
+        .args(docker_args(cfg, &name, workspace, command))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            return CommandOutput {
+                exit_code: None,
+                output: format!("Docker 를 실행하지 못했습니다: {e}"),
+                duration_ms: elapsed(started),
+                timed_out: false,
+            }
+        }
+    };
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    let work = async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let (_, _, status) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), child.wait());
+        out.extend_from_slice(&err);
+        (status.ok().and_then(|s| s.code()), String::from_utf8_lossy(&out).into_owned())
+    };
+    match tokio::time::timeout(Duration::from_millis(cfg.sandbox.timeout_ms), work).await {
+        Ok((exit_code, mut output)) => {
+            // 125: 컨테이너를 시작조차 못 한 경우(데몬 꺼짐, 이미지 없음 등)
+            if exit_code == Some(125) {
+                output = format!("샌드박스 컨테이너를 시작하지 못했습니다.\n{}", output.trim());
+            }
+            CommandOutput { exit_code, output, duration_ms: elapsed(started), timed_out: false }
+        }
+        Err(_) => {
+            let _ = docker().args(["kill", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+            CommandOutput {
+                exit_code: None,
+                output: format!("제한 시간 {}ms 를 넘겨 컨테이너를 종료했습니다", cfg.sandbox.timeout_ms),
+                duration_ms: elapsed(started),
+                timed_out: true,
+            }
+        }
+    }
+}
+
+/// 설정된 런타임으로 명령 하나를 실행한다. Docker 를 쓸 수 없어도 호스트로 넘어가지 않고 실패한다.
+pub async fn exec(cfg: &HarnessConfig, command: &str, workspace: &Path) -> CommandOutput {
+    match cfg.sandbox.runtime {
+        Runtime::Docker => run_docker(cfg, command, workspace).await,
+        Runtime::Host => run_shell(command, workspace, cfg.sandbox.timeout_ms).await,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SandboxStatus {
+    pub runtime: Runtime,
+    pub image: String,
+    pub network: String,
+    /// 지금 바로 명령을 실행할 수 있는지
+    pub ready: bool,
+    /// 준비되지 않은 이유: "daemon"(Docker 꺼짐/미설치) 또는 "image"(이미지 없음)
+    pub problem: Option<String>,
+    pub detail: String,
+}
+
+/// 샌드박스를 쓸 수 있는 상태인지 확인한다.
+pub async fn status(cfg: &HarnessConfig) -> SandboxStatus {
+    let sb = &cfg.sandbox;
+    let base = |ready: bool, problem: Option<&str>, detail: String| SandboxStatus {
+        runtime: sb.runtime,
+        image: sb.image.clone(),
+        network: sb.network.clone(),
+        ready,
+        problem: problem.map(String::from),
+        detail,
+    };
+    if sb.runtime == Runtime::Host {
+        return base(true, None, "명령을 이 PC 에서 직접 실행합니다. 컨테이너 격리가 없습니다.".into());
+    }
+    // Docker Desktop 이 바쁠 때 있는 이미지를 "없다"고 답하는 일이 있어, 없다는 답은 몇 번 더 확인한다.
+    const ATTEMPTS: u32 = 4;
+    for attempt in 1..=ATTEMPTS {
+        let probe = docker().args(["image", "inspect", "--format", "{{.Id}}", &sb.image]).stdin(Stdio::null()).output();
+        match tokio::time::timeout(Duration::from_secs(15), probe).await {
+            Ok(Ok(out)) if out.status.success() => {
+                return base(
+                    true,
+                    None,
+                    format!(
+                        "작업 폴더만 마운트한 컨테이너에서 실행합니다. 네트워크: {}, 메모리 {}MB, CPU {}.",
+                        sb.network, sb.memory_mb, sb.cpus
+                    ),
+                )
+            }
+            Ok(Ok(out)) => {
+                let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+                if !err.contains("no such image") {
+                    return base(false, Some("daemon"), "Docker 에 연결할 수 없습니다. Docker Desktop 이 실행 중인지 확인하세요.".into());
+                }
+                if attempt < ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+            }
+            Ok(Err(_)) => return base(false, Some("daemon"), "docker 명령을 찾을 수 없습니다. Docker 를 설치하세요.".into()),
+            Err(_) => return base(false, Some("daemon"), "Docker 가 응답하지 않습니다.".into()),
+        }
+    }
+    base(false, Some("image"), format!("이미지 '{}' 이(가) 이 PC 에 없습니다. 받아야 실행할 수 있습니다.", sb.image))
+}
+
+/// 샌드박스 이미지를 받는다. 성공하면 Ok, 실패하면 Docker 가 낸 메시지.
+pub async fn pull_image(cfg: &HarnessConfig) -> Result<(), String> {
+    let out = docker()
+        .args(["pull", &cfg.sandbox.image])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("docker 를 실행하지 못했습니다: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_args_mount_only_the_workspace_and_drop_privileges() {
+        let cfg = HarnessConfig::parse("[sandbox]\nruntime = 'docker'\nimage = 'node:24-alpine'\nmemory_mb = 512\n").unwrap();
+        let args = docker_args(&cfg, "nexus-x", Path::new("D:/ws"), "node --test");
+        let joined = args.join(" ");
+        assert!(joined.contains("--network none"));
+        assert!(joined.contains("--memory 512m"));
+        assert!(joined.contains("--cap-drop ALL") && joined.contains("no-new-privileges") && joined.contains("--read-only"));
+        assert!(joined.contains("--pull never"));
+        assert_eq!(args.iter().filter(|a| *a == "-v").count(), 1, "마운트는 작업공간 하나뿐이어야 한다");
+        assert!(joined.contains("-v D:/ws:/workspace node:24-alpine sh -c node --test"));
+        // 명령은 셸 문자열 하나로 전달된다(인자로 쪼개지지 않는다).
+        assert_eq!(args.last().unwrap(), "node --test");
+    }
+
+    #[tokio::test]
+    async fn host_runtime_is_always_ready() {
+        let s = status(&HarnessConfig::default()).await;
+        assert!(s.ready && s.runtime == Runtime::Host);
+    }
+}

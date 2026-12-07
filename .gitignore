@@ -1,0 +1,10 @@
+target/
+.nexus/
+node_modules/
+studio/.next/
+studio/out/
+studio/next-env.d.ts
+*.tsbuildinfo
+
+# Tauri 빌드가 만드는 파일
+desktop/src-tauri/gen/

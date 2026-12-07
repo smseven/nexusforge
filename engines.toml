@@ -1,0 +1,36 @@
+# AI 엔진 어댑터. 각 엔진의 공식 CLI 를 "로그인된 구독 계정"으로 호출한다(API 키 불필요).
+# 엔진은 도구 없이 텍스트만 주고받는다. 파일 쓰기와 명령 실행은 NexusForge 하네스가 대신 수행한다.
+#
+# 항목 추가만으로 엔진이 늘어난다:
+#   command     프롬프트를 표준 입력으로 받아 답을 표준 출력으로 내는 명령
+#   output      "text" (표준 출력 전체가 답) 또는 "json" (json_field 의 문자열이 답)
+#   login_hint  인증이 안 돼 있을 때 사용자에게 보여 줄 안내
+
+[[engine]]
+id = "claude"
+name = "Claude (Claude Code 구독)"
+description = "Claude Code CLI 를 도구 없이 호출한다."
+command = 'claude -p --output-format json --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence'
+output = "json"
+json_field = "result"
+login_hint = "터미널에서 claude 를 실행한 뒤 /login 으로 구독 계정에 로그인하세요."
+timeout_ms = 180000
+
+[[engine]]
+id = "codex"
+name = "Codex (ChatGPT 구독)"
+description = "Codex CLI 를 읽기 전용 샌드박스로 호출한다. 모델을 바꾸려면 command 에 -m <모델> 을 추가한다."
+command = "codex exec --sandbox read-only --skip-git-repo-check --ephemeral --color never -"
+output = "text"
+login_hint = "터미널에서 codex login 으로 ChatGPT 계정에 로그인하세요. 모델 오류가 나면 ~/.codex/config.toml 의 model 을 계정이 지원하는 값으로 바꾸세요."
+timeout_ms = 240000
+
+# 아래는 이 PC 에 설치돼 있지 않아 실제 호출을 확인하지 못한 항목이다.
+[[engine]]
+id = "gemini"
+name = "Gemini (Google 계정)"
+description = "Gemini CLI. 설치 후 옵션이 맞는지 확인이 필요하다."
+command = "gemini -p \"\""
+output = "text"
+login_hint = "터미널에서 gemini 를 실행해 Google 계정으로 로그인하세요."
+timeout_ms = 180000

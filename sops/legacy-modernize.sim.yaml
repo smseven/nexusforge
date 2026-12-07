@@ -1,0 +1,64 @@
+# 시뮬레이션 에이전트 대본. 레거시 코드 역할을 하는 파일도 대본이 작업공간에 만들어 둔다.
+steps:
+  scope:
+    attempts:
+      - - say: "목표 「{goal}」 의 대상은 가격 계산 모듈 하나로 한정합니다."
+  document:
+    attempts:
+      - - say: "대상 모듈을 작업공간으로 가져와 구조를 파악합니다."
+        - write:
+            path: legacy/price.mjs
+            content: |
+              // 레거시: 할인과 세금 계산이 한 함수에 섞여 있다.
+              export function calc(p, t, d) {
+                var r = p;
+                if (d) { r = r - (r * d) / 100; }
+                if (t) { r = r + (r * t) / 100; }
+                return Math.round(r);
+              }
+        - write:
+            path: AGENTS.md
+            content: |
+              # AGENTS.md (자동 초안)
+
+              - `legacy/price.mjs`: 가격 계산. `calc(가격, 세율%, 할인율%)`, 할인 후 과세, 정수 반올림.
+              - 외부 의존성 없음. 호출부는 반환값이 정수라고 가정한다.
+              - 변경 시 반올림 시점을 바꾸지 말 것.
+        - say: "AGENTS.md 초안을 만들었습니다."
+  pin:
+    attempts:
+      - - say: "리팩터링 전에 현재 동작을 테스트 3건으로 고정합니다."
+        - write:
+            path: test/price.test.mjs
+            content: |
+              import test from 'node:test';
+              import assert from 'node:assert/strict';
+              import { calc } from '../legacy/price.mjs';
+
+              test('할인과 세금이 없으면 그대로', () => {
+                assert.equal(calc(1000, 0, 0), 1000);
+              });
+
+              test('할인을 먼저 적용하고 과세한다', () => {
+                assert.equal(calc(1000, 10, 20), 880);
+              });
+
+              test('결과를 정수로 반올림한다', () => {
+                assert.equal(calc(999, 10, 0), 1099);
+              });
+        - run: "node --test"
+  refactor:
+    attempts:
+      - - say: "할인과 과세를 함수로 나누고 기존 calc 는 그대로 유지합니다."
+        - write:
+            path: legacy/price.mjs
+            content: |
+              const applyDiscount = (price, percent) => price - (price * percent) / 100;
+              const applyTax = (price, percent) => price + (price * percent) / 100;
+
+              // 할인 후 과세, 정수 반올림. 기존 호출부와 동작이 같다.
+              export function calc(price, taxPercent, discountPercent) {
+                return Math.round(applyTax(applyDiscount(price, discountPercent || 0), taxPercent || 0));
+              }
+        - run: "node --test"
+        - say: "동작 고정 테스트가 그대로 통과합니다."

@@ -1,0 +1,21 @@
+[package]
+name = "nexus-server"
+default-run = "nexusforge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+futures = "0.3.34"
+nexus-core = { version = "0.1.0", path = "../nexus-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tower-http = { version = "0.7.1", features = ["fs", "cors"] }
+
+[[bin]]
+name = "nexusforge"
+path = "src/main.rs"

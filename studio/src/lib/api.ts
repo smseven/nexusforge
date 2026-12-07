@@ -1,0 +1,80 @@
+import type {
+  Bootstrap,
+  Generated,
+  InsightStats,
+  MemoryEntry,
+  Proposal,
+  RunEvent,
+  SandboxStatus,
+  WorkspaceFile,
+} from './types';
+
+// 정적 빌드에서는 같은 출처(Rust 서버)를, next dev 에서는 .env.development 의 주소를 쓴다.
+const BASE = process.env.NEXT_PUBLIC_API ?? '';
+
+async function request<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(BASE + path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error ?? `요청이 실패했습니다 (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  bootstrap: () => request<Bootstrap>('/api/bootstrap'),
+  startRun: (sopId: string, goal: string, harnessToml?: string) =>
+    request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml }),
+  approve: (runId: string, stepId: string, approved: boolean) =>
+    request<{ ok: boolean }>(`/api/runs/${runId}/approval`, { stepId, approved }),
+  startChat: (engine: string, harnessToml?: string) =>
+    request<{ sessionId: string; engine: string; harness: string; workspace: string }>('/api/chat', {
+      engine,
+      harnessToml,
+    }),
+  sendMessage: (sessionId: string, text: string) =>
+    request<{ ok: boolean }>(`/api/chat/${sessionId}/messages`, { text }),
+  stopChat: (sessionId: string) => request<{ ok: boolean }>(`/api/chat/${sessionId}/stop`, {}),
+  files: (runId: string) => request<{ workspace: string; files: WorkspaceFile[] }>(`/api/runs/${runId}/files`),
+  file: (runId: string, path: string) =>
+    request<{ path: string; content: string; truncated: boolean }>(
+      `/api/runs/${runId}/file?path=${encodeURIComponent(path)}`,
+    ),
+  memory: () => request<{ entries: MemoryEntry[] }>('/api/memory'),
+  forget: (id: string) => request<{ ok: boolean }>(`/api/memory/${id}/delete`, {}),
+  insights: () => request<{ stats: InsightStats; proposals: Proposal[] }>('/api/insights'),
+  propose: (engine: string) =>
+    request<{ created: number; dropped: string[]; proposals: Proposal[] }>('/api/insights/propose', { engine }),
+  resolveProposal: (id: string, approve: boolean) =>
+    request<{ proposal: Proposal; proposals: Proposal[] }>(`/api/insights/proposals/${id}`, { approve }),
+  sandboxStatus: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/status', { harnessToml }),
+  sandboxPull: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/pull', { harnessToml }),
+  detect: (path: string) =>
+    request<{ stacks: string[]; presets: string[]; hasHarness: boolean }>('/api/harness/detect', { path }),
+  generate: (presets: string[], level: string, minCoverage?: number) =>
+    request<Generated>('/api/harness/generate', { presets, level, minCoverage }),
+  save: (path: string, toml: string, overwrite: boolean) =>
+    request<{ path: string }>('/api/harness/save', { path, toml, overwrite }),
+};
+
+/** 실행 이벤트를 구독한다. 실행이 끝나면 스스로 닫는다. 돌려주는 함수로 직접 닫을 수도 있다. */
+export function subscribe(runId: string, onEvent: (e: RunEvent) => void, onError: () => void): () => void {
+  const source = new EventSource(`${BASE}/api/runs/${runId}/events`);
+  source.onmessage = (m) => {
+    const event = JSON.parse(m.data) as RunEvent;
+    onEvent(event);
+    if (event.type === 'run.completed' || event.type === 'run.failed') {
+      source.close();
+    }
+  };
+  source.onerror = () => {
+    if (source.readyState === EventSource.CLOSED) return;
+    source.close();
+    onError();
+  };
+  return () => source.close();
+}

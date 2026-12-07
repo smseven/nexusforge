@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/nexus-core", "crates/nexus-server", "desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+
+[profile.release]
+strip = true

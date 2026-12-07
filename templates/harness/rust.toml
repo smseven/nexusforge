@@ -1,0 +1,28 @@
+[template]
+name = "Rust"
+stack = "rust"
+description = "cargo check 와 clippy 경고 0, cargo test 통과. 커버리지 기준은 cargo-llvm-cov 를 붙인 뒤 켠다."
+
+[sandbox]
+runtime = "docker"
+image = "rust:1-slim"
+network = "none"
+memory_mb = 1024
+cpus = 2.0
+timeout_ms = 120000
+allowed_commands = ["cargo check", "cargo clippy", "cargo test", "cargo fmt", "git status", "git diff"]
+
+[guardrails]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "cargo publish"]
+blocked_paths = [".env", ".git"]
+scan_secrets = true
+
+[hooks]
+pre_exit = ["cargo test"]
+
+[hooks.post_edit]
+rust = ["cargo check --message-format=short", "cargo clippy -- -D warnings"]
+
+[exit_criteria]
+require_hooks_pass = true
+max_self_heal_retries = 3

@@ -1,0 +1,35 @@
+# AGENTS.md
+
+이 저장소에서 일하는 에이전트와 사람을 위한 규칙.
+
+## 구조 원칙
+
+- 엔진 로직은 `crates/nexus-core` 에만 둔다. 서버와 데스크톱 앱은 얇은 껍데기다.
+- Studio 는 `nexus_core::model` 의 이벤트 JSON 만 보고 화면을 만든다. 화면 상태는 이벤트 목록에서 계산한다(`studio/src/lib/runState.ts`).
+- SOP·스킬·하네스 프리셋은 코드가 아니라 파일이다. 새 절차나 스택을 코드에 하드코딩하지 않는다.
+- 에이전트의 명령과 파일 읽기·쓰기는 반드시 `guardrails` 를 거친 뒤 실행한다. 이를 우회하는 경로를 만들지 않는다.
+- AI 엔진 CLI 에는 도구를 주지 않는다(`engines.toml` 의 명령에서 도구를 끄고, 작업 폴더가 아닌 빈 폴더에서 실행). 엔진이 직접 파일을 쓰게 하면 하네스가 무의미해진다.
+- 엔진 인증은 CLI 에 로그인된 구독 계정을 그대로 쓴다. 인증 토큰을 꺼내 API 를 직접 호출하는 코드를 넣지 않는다.
+
+## 이벤트 계약을 바꿀 때
+
+`EventBody`(Rust)와 `RunEventBody`(`studio/src/lib/types.ts`)를 함께 고친다. `HookExecutionResult`, `DiagnosticItem` 의 필드명은 설계서와 맞춘 snake_case 를 유지한다.
+
+## 검증
+
+- Rust: `cargo test --workspace`, `cargo clippy --workspace`. Docker 테스트는 Docker 가 꺼져 있으면 `SKIPPED` 를 출력하고 건너뛰므로, 샌드박스를 고쳤으면 Docker 를 켜고 `-- --nocapture` 로 건너뛰지 않았는지 확인한다.
+- Studio: `cd studio && npx tsc --noEmit && npm run build`
+- 화면을 바꿨으면 서버를 띄워 SOP 를 끝까지 실행해 보고(승인 포함), 대화형 개발로 지시 하나를 끝까지 보내 본다.
+- Claude Code 안에서 서버를 띄워 `claude` 엔진을 시험할 때는 `CLAUDECODE` 환경 변수를 지우고 띄운다(`env -u CLAUDECODE ...`).
+
+## 이 PC 의 빌드 환경
+
+- Rust 는 GNU 툴체인(`stable-x86_64-pc-windows-gnu`)을 쓴다.
+- `RUSTUP_HOME`, `CARGO_HOME` 은 한글이 없는 경로여야 한다. MinGW 링커가 한글 경로를 읽지 못한다.
+
+## 하지 말 것
+
+- 시뮬레이션 결과를 실제 LLM 결과처럼 표시하지 않는다. Studio 의 "시뮬레이션 에이전트" 표시를 지우지 않는다.
+- 개선 제안은 사람이 승인해야만 반영된다. 자동 승인, 규칙 삭제·수정 제안, `insights::validate` 를 건너뛰는 경로를 만들지 않는다.
+- 명령 실행은 `sandbox::exec` 하나로만 한다. Docker 를 쓸 수 없을 때 호스트 실행으로 조용히 넘어가게 만들지 않는다.
+- 서버의 CORS 를 모든 출처로 열지 않는다. 로컬 API 는 파일을 쓰고 명령을 실행한다.

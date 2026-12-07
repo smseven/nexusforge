@@ -1,0 +1,110 @@
+//! 에이전트 제공자. 엔진은 이 트레이트만 알기 때문에 대본 기반 시뮬레이션을
+//! 실제 LLM 제공자로 바꿔도 하네스와 Studio 는 그대로다.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use serde::Deserialize;
+
+use crate::model::{DiagnosticItem, Role, Sop, Step};
+use crate::skills::Skill;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentAction {
+    Say(String),
+    Run(String),
+    Write { path: String, content: String },
+}
+
+pub struct StepContext<'a> {
+    pub sop: &'a Sop,
+    pub step: &'a Step,
+    pub role: &'a Role,
+    pub goal: &'a str,
+    /// 이 단계에 동적으로 로드된 스킬 본문
+    pub skills: &'a [Skill],
+    /// 1부터. 훅 검증에 실패하면 올라간다.
+    pub attempt: u32,
+    /// 직전 시도에서 하네스가 돌려준 진단
+    pub feedback: &'a [DiagnosticItem],
+}
+
+#[async_trait]
+pub trait AgentProvider: Send + Sync {
+    fn name(&self) -> &str;
+    /// 한 번의 시도에서 에이전트가 하려는 행동 목록. 실행 여부는 하네스가 결정한다.
+    async fn act(&self, ctx: &StepContext<'_>) -> Result<Vec<AgentAction>>;
+}
+
+#[derive(Deserialize)]
+struct RawWrite {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct RawAction {
+    #[serde(default)]
+    say: Option<String>,
+    #[serde(default)]
+    run: Option<String>,
+    #[serde(default)]
+    write: Option<RawWrite>,
+}
+
+#[derive(Deserialize)]
+struct RawStep {
+    attempts: Vec<Vec<RawAction>>,
+}
+
+#[derive(Deserialize)]
+struct Script {
+    #[serde(default)]
+    steps: HashMap<String, RawStep>,
+}
+
+/// `sops/<sop id>.sim.yaml` 대본을 그대로 연기하는 제공자. LLM 을 호출하지 않는다.
+pub struct SimulatedProvider {
+    root: PathBuf,
+}
+
+impl SimulatedProvider {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+}
+
+#[async_trait]
+impl AgentProvider for SimulatedProvider {
+    fn name(&self) -> &str {
+        "simulated"
+    }
+
+    async fn act(&self, ctx: &StepContext<'_>) -> Result<Vec<AgentAction>> {
+        let path = self.root.join("sops").join(format!("{}.sim.yaml", ctx.sop.id));
+        let script: Script = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_yaml_ng::from_str(&text)?,
+            Err(_) => Script { steps: HashMap::new() },
+        };
+        let Some(step) = script.steps.get(&ctx.step.id).filter(|s| !s.attempts.is_empty()) else {
+            return Ok(vec![AgentAction::Say(format!("'{}' 단계를 수행했습니다. (대본 없음)", ctx.step.title))]);
+        };
+        let index = (ctx.attempt as usize - 1).min(step.attempts.len() - 1);
+        let fill = |s: &str| s.replace("{goal}", ctx.goal);
+        let mut actions = Vec::new();
+        for raw in &step.attempts[index] {
+            if let Some(text) = &raw.say {
+                actions.push(AgentAction::Say(fill(text)));
+            }
+            if let Some(command) = &raw.run {
+                actions.push(AgentAction::Run(command.clone()));
+            }
+            if let Some(w) = &raw.write {
+                actions.push(AgentAction::Write { path: w.path.clone(), content: w.content.clone() });
+            }
+        }
+        Ok(actions)
+    }
+}

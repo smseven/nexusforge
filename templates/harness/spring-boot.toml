@@ -1,0 +1,28 @@
+[template]
+name = "Spring Boot"
+stack = "java"
+description = "Gradle 컴파일과 테스트 통과. 운영 DB 변경 명령을 차단한다. 커버리지 기준은 JaCoCo 리포트 형식에 맞춰 켠다."
+
+[sandbox]
+runtime = "docker"
+image = "eclipse-temurin:21-jdk"
+network = "none"
+memory_mb = 1024
+cpus = 2.0
+timeout_ms = 180000
+allowed_commands = ["gradlew compileJava", "gradlew test", "gradlew check", "git status", "git diff"]
+
+[guardrails]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "DROP TABLE", "TRUNCATE", "bootRun --args=--spring.profiles.active=prod"]
+blocked_paths = [".env", ".git", "application-prod.yml", "application-prod.properties"]
+scan_secrets = true
+
+[hooks]
+pre_exit = ["gradlew test"]
+
+[hooks.post_edit]
+java = ["gradlew compileJava"]
+
+[exit_criteria]
+require_hooks_pass = true
+max_self_heal_retries = 3

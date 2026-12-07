@@ -1,0 +1,30 @@
+[template]
+name = "Python / FastAPI"
+stack = "python"
+description = "ruff 와 mypy 검사, pytest 커버리지 80%. 프로젝트에 ruff, mypy, pytest-cov 가 설치돼 있어야 한다."
+
+[sandbox]
+runtime = "docker"
+image = "python:3.13-slim"
+network = "none"
+memory_mb = 1024
+cpus = 2.0
+timeout_ms = 60000
+allowed_commands = ["ruff", "mypy", "pytest", "python -m pytest", "git status", "git diff"]
+
+[guardrails]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "DROP TABLE", "pip install"]
+blocked_paths = [".env", ".git"]
+scan_secrets = true
+
+[hooks]
+pre_exit = ["pytest -q --cov --cov-report=term"]
+
+[hooks.post_edit]
+python = ["ruff check {file}", "mypy {file}"]
+
+[exit_criteria]
+require_hooks_pass = true
+min_test_coverage = 80.0
+coverage_regex = 'TOTAL\s+\d+\s+\d+\s+(\d+)%'
+max_self_heal_retries = 3

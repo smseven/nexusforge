@@ -1,0 +1,91 @@
+id: fullstack-feature
+name: 기능 개발 SOP
+description: 요구사항 분해부터 분석, 승인, 구현, 테스트, 릴리스, 완료 조건 검사까지 이어지는 표준 절차
+roles:
+  - id: orchestrator
+    name: Orchestrator
+    title: 요구사항 분해 · 라우팅
+    kind: orchestrator
+    description: 목표를 작업 단위로 나누고 각 전담 에이전트에게 독립된 컨텍스트로 넘긴다.
+    position: { x: 20, y: 200 }
+  - id: analyst
+    name: Legacy Analyst
+    title: 코드베이스 · 영향도 분석
+    kind: agent
+    description: 기존 코드의 의존성과 변경 영향 범위를 파악해 설계안을 만든다.
+    position: { x: 330, y: 20 }
+  - id: human
+    name: 승인자
+    title: 설계 승인 (Human-in-the-Loop)
+    kind: human
+    description: 설계안을 검토하고 구현 착수를 승인하거나 반려한다.
+    position: { x: 690, y: 20 }
+  - id: builder
+    name: Fullstack Builder
+    title: 구현
+    kind: agent
+    description: 승인된 설계를 코드로 옮긴다. 모든 파일 변경은 하네스 검증을 거친다.
+    position: { x: 1000, y: 200 }
+  - id: harness
+    name: Harness Engine
+    title: 가드레일 · 훅 · 완료 조건
+    kind: harness
+    description: 에이전트의 행동을 결정론적 규칙으로 검증하고, 실패하면 진단을 돌려보낸다.
+    position: { x: 510, y: 230 }
+  - id: qa
+    name: QA & Security
+    title: 테스트 작성 · 실행
+    kind: agent
+    description: 구현에 대한 테스트를 작성하고 실행해 리포트를 만든다.
+    position: { x: 690, y: 440 }
+  - id: devops
+    name: DevOps & Release
+    title: 파이프라인 · 릴리스
+    kind: agent
+    description: CI 워크플로우와 배포 구성을 준비한다.
+    position: { x: 330, y: 440 }
+steps:
+  - id: plan
+    role: orchestrator
+    title: 요구사항 분해
+    handoff:
+      - { to: analyst, artifact: 작업 계획 }
+  - id: analyze
+    role: analyst
+    title: 영향도 분석과 설계안 작성
+    skills: [legacy-analysis]
+    handoff:
+      - { to: human, artifact: 설계안 }
+  - id: approve
+    role: human
+    title: 설계 승인
+    goal: 설계안을 승인하면 구현을 시작합니다. 반려하면 실행이 중단됩니다.
+    gate: approval
+    handoff:
+      - { to: builder, artifact: 승인된 설계 }
+  - id: implement
+    role: builder
+    title: 기능 구현
+    skills: [node-module, secure-coding]
+    verify: harness
+    handoff:
+      - { to: qa, artifact: 검증된 구현 }
+  - id: test
+    role: qa
+    title: 테스트 작성과 실행
+    skills: [test-automation]
+    verify: harness
+    handoff:
+      - { to: devops, artifact: 테스트 리포트 }
+  - id: release
+    role: devops
+    title: 릴리스 준비
+    skills: [release-pipeline]
+    handoff:
+      - { to: harness, artifact: 릴리스 후보 }
+  - id: exit
+    role: harness
+    title: 완료 조건 검사
+    gate: exit
+    handoff:
+      - { to: orchestrator, artifact: 완료 보고 }

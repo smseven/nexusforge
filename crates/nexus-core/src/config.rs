@@ -1,0 +1,116 @@
+//! 프로젝트별 하네스 설정(`harness.toml`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HarnessConfig {
+    pub sandbox: Sandbox,
+    pub guardrails: Guardrails,
+    pub hooks: Hooks,
+    pub exit_criteria: ExitCriteria,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Runtime {
+    /// 이 PC 에서 직접 실행 (격리 없음)
+    #[default]
+    Host,
+    /// 작업공간만 마운트한 Docker 컨테이너에서 실행
+    Docker,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sandbox {
+    pub runtime: Runtime,
+    /// runtime = "docker" 일 때 쓰는 이미지. 검증 도구가 들어 있어야 한다.
+    pub image: String,
+    /// 컨테이너 네트워크. "none" 이면 외부와 완전히 차단된다.
+    pub network: String,
+    pub memory_mb: u64,
+    pub cpus: f64,
+    /// 명령 하나의 실행 제한 시간
+    pub timeout_ms: u64,
+    /// 에이전트가 실행할 수 있는 명령 접두어. 비어 있으면 제한 없음.
+    pub allowed_commands: Vec<String>,
+}
+
+impl Default for Sandbox {
+    fn default() -> Self {
+        Self {
+            runtime: Runtime::Host,
+            image: "node:24-alpine".into(),
+            network: "none".into(),
+            memory_mb: 1024,
+            cpus: 2.0,
+            timeout_ms: 30_000,
+            allowed_commands: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Guardrails {
+    pub blocked_commands: Vec<String>,
+    pub blocked_paths: Vec<String>,
+    pub scan_secrets: bool,
+}
+
+impl Default for Guardrails {
+    fn default() -> Self {
+        Self { blocked_commands: Vec::new(), blocked_paths: Vec::new(), scan_secrets: true }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hooks {
+    /// 완료 조건 검사 직전에 실행할 명령
+    pub pre_exit: Vec<String>,
+    /// 언어 → 파일 수정 직후 실행할 명령. `{file}` 은 수정된 파일 경로로 치환된다.
+    pub post_edit: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExitCriteria {
+    pub require_hooks_pass: bool,
+    pub min_test_coverage: Option<f64>,
+    /// pre_exit 출력에서 커버리지(%)를 뽑아내는 정규식. 첫 캡처 그룹이 숫자여야 한다.
+    pub coverage_regex: String,
+    pub max_self_heal_retries: u32,
+}
+
+impl Default for ExitCriteria {
+    fn default() -> Self {
+        Self {
+            require_hooks_pass: true,
+            min_test_coverage: None,
+            coverage_regex: r"all files\s*\|\s*([\d.]+)".into(),
+            max_self_heal_retries: 3,
+        }
+    }
+}
+
+impl HarnessConfig {
+    pub fn parse(text: &str) -> Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// `<root>/harness.toml` 을 읽는다. 파일이 없으면 기본값.
+    pub fn load(root: &Path) -> Result<Self> {
+        let path = root.join("harness.toml");
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)?;
+        Self::parse(&text).with_context(|| format!("harness.toml 오류: {}", path.display()))
+    }
+}
