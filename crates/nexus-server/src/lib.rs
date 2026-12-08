@@ -17,6 +17,7 @@ use nexus_core::chat::ChatSession;
 use nexus_core::config::HarnessConfig;
 use nexus_core::engine::{Engine, Run};
 use nexus_core::engines::{is_available, load_engines, CliModel};
+use nexus_core::folders;
 use nexus_core::generator::{self, GenerateRequest};
 use nexus_core::guardrails;
 use nexus_core::history;
@@ -278,6 +279,24 @@ async fn approve(
 #[derive(Deserialize)]
 struct DetectRequest {
     path: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FoldersRequest {
+    /// 둘러볼 폴더의 전체 경로. 없으면 홈 폴더에서 시작한다.
+    path: Option<String>,
+}
+
+/// 이 PC 의 폴더를 둘러본다(폴더 고르는 창용). 하위 폴더 이름과 git 저장소 여부만 돌려주고,
+/// 파일 이름과 내용은 돌려주지 않는다.
+async fn list_folders(Json(req): Json<FoldersRequest>) -> Result<Json<Value>, ApiError> {
+    let path = req.path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).map(PathBuf::from);
+    let listing = tokio::task::spawn_blocking(move || folders::list(path.as_deref()))
+        .await
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!(listing)))
 }
 
 /// 연결하려는 저장소를 시작하기 전에 확인한다: 가져올 지점, 커밋되지 않은 변경 수, 감지한 스택과 맞는 하네스 프리셋.
@@ -665,6 +684,7 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/harness/detect", post(harness_detect))
         .route("/api/repo/inspect", post(repo_inspect))
+        .route("/api/folders", post(list_folders))
         .route("/api/harness/generate", post(harness_generate))
         .route("/api/harness/save", post(harness_save))
         .route("/api/runs", post(start_run).get(list_runs))

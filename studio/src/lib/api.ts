@@ -1,6 +1,7 @@
 import type {
   Bootstrap,
   Committed,
+  FolderListing,
   Generated,
   InsightStats,
   MemoryEntry,
@@ -66,6 +67,8 @@ export const api = {
     request<{ proposal: Proposal; proposals: Proposal[] }>(`/api/insights/proposals/${id}`, { approve }),
   sandboxStatus: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/status', { harnessToml }),
   sandboxPull: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/pull', { harnessToml }),
+  /** 이 PC 의 폴더를 둘러본다. `path` 가 없으면 홈 폴더에서 시작한다. */
+  folders: (path?: string) => request<FolderListing>('/api/folders', { path }),
   /** 연결하려는 저장소를 시작 전에 확인한다. 저장소가 아니면 이유와 함께 실패한다. */
   inspectRepo: (path: string) =>
     request<{ repo: Omit<RepoLink, 'branch'>; stacks: string[]; presets: string[] }>('/api/repo/inspect', { path }),

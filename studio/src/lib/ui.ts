@@ -1,15 +1,25 @@
 import { useEffect, useRef } from 'react';
 
-/** Esc 를 누르면 `onClose` 를 부른다. 대화상자에서 쓴다. */
+/** 열려 있는 대화상자의 닫기 동작. 나중에 열린 것이 뒤에 온다. */
+const escapeStack: { current: () => void }[] = [];
+
+function onEscapeKey(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || e.isComposing) return;
+  // 대화상자 위에 대화상자가 열려 있으면 맨 위의 것만 닫는다.
+  escapeStack[escapeStack.length - 1]?.current();
+}
+
+/** Esc 를 누르면 `onClose` 를 부른다. 대화상자에서 쓴다. 겹쳐 열려 있으면 맨 위의 것만 닫힌다. */
 export function useEscape(onClose: () => void) {
   const latest = useRef(onClose);
   latest.current = onClose;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) latest.current();
+    if (escapeStack.length === 0) window.addEventListener('keydown', onEscapeKey);
+    escapeStack.push(latest);
+    return () => {
+      escapeStack.splice(escapeStack.indexOf(latest), 1);
+      if (escapeStack.length === 0) window.removeEventListener('keydown', onEscapeKey);
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
   }, []);
 }
 

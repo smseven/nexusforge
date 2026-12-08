@@ -6,6 +6,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod engine;
 pub mod engines;
+pub mod folders;
 pub mod generator;
 pub mod guardrails;
 pub mod history;

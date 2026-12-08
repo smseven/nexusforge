@@ -4,7 +4,7 @@
 // Install browser test tooling separately: npm install --prefix .nexus/browser-check --no-save playwright
 import assert from 'node:assert/strict';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { resolve, join } from 'node:path';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
 
@@ -18,6 +18,21 @@ const harness = (await readFile('harness.toml', 'utf8')).replace(/^runtime = ".*
 await writeFile(join(fixture, 'harness.toml'), harness);
 // 파일을 추가하면 목록에 나타나는지 확인할 템플릿
 await writeFile(join(fixture, 'templates/brief/industry/zz-fixture.md'), '---\nname: 검증용 업종\ndescription: 파일 추가 확인\nsummary: 검증용 요약\n---\n\n## PRD\n- 검증용 요구사항\n');
+
+// 폴더 고르는 창에서 둘러볼 폴더: 커밋이 있는 git 저장소 하나, 평범한 폴더 하나, 숨김 폴더와 파일 하나씩.
+const pickerRoot = join(fixture, 'picker');
+await mkdir(join(pickerRoot, 'my-repo'), { recursive: true });
+await mkdir(join(pickerRoot, 'plain', 'inner'), { recursive: true });
+await mkdir(join(pickerRoot, '.hidden'), { recursive: true });
+await writeFile(join(pickerRoot, 'note.txt'), 'not a folder\n');
+await writeFile(join(pickerRoot, 'my-repo', 'README.md'), '# picked\n');
+const gitIn = (...args) => execFileSync('git', ['-C', join(pickerRoot, 'my-repo'), ...args], { stdio: 'ignore' });
+execFileSync('git', ['init', '-q', '-b', 'main', join(pickerRoot, 'my-repo')], { stdio: 'ignore' });
+gitIn('config', 'user.name', 'NexusForge Fixture');
+gitIn('config', 'user.email', 'fixture@example.invalid');
+gitIn('config', 'commit.gpgsign', 'false');
+gitIn('add', '-A');
+gitIn('commit', '-q', '-m', 'first');
 
 /** 서버를 띄우고 응답할 때까지 기다린다. 다시 시작해도 같은 데이터 폴더를 쓴다. */
 async function startServer() {
@@ -88,6 +103,55 @@ try {
   await page.locator('.harness-btn.is-applied', { hasText: '저장소 감지' }).waitFor();
   await page.getByLabel('기존 저장소 경로').fill('');
   await repoBadge.waitFor({ state: 'detached' });
+
+  // 폴더 고르는 창: 경로를 외워 적지 않아도 폴더를 따라 들어가 저장소를 고를 수 있다.
+  const picker = page.getByRole('dialog', { name: '저장소 폴더 고르기' });
+  const folderRow = (name) => picker.getByRole('list', { name: '하위 폴더' }).locator('li', { hasText: name });
+  await page.getByRole('button', { name: '저장소 폴더 찾아보기' }).click();
+  await picker.waitFor();
+  await picker.getByLabel('폴더 경로').fill(pickerRoot);
+  await picker.getByLabel('폴더 경로').press('Enter');
+  await folderRow('my-repo').waitFor();
+  assert((await folderRow('my-repo').textContent()).includes('git 저장소'));
+  await page.waitForTimeout(400); // 대화상자가 나타나는 움직임이 끝난 뒤에 찍는다
+  await page.screenshot({ path: '.nexus/folder-picker.png', fullPage: true });
+  assert(!(await folderRow('plain').textContent()).includes('git 저장소'));
+  assert.equal(await picker.locator('.folder-list li').count(), 2, '숨김 폴더와 파일은 목록에 없다');
+  // 저장소가 아닌 폴더에 들어가면 저장소로 쓸 수 없다고 알려 주고, 상위 폴더로 돌아올 수 있다.
+  await folderRow('plain').getByRole('button').first().click();
+  await folderRow('inner').waitFor();
+  await picker.locator('.msg-warn', { hasText: 'git 저장소의 최상위가 아닙니다' }).waitFor();
+  assert.equal(await picker.getByLabel('폴더 경로').inputValue(), join(pickerRoot, 'plain'));
+  await picker.getByRole('button', { name: '↑ 상위 폴더' }).click();
+  await folderRow('my-repo').waitFor();
+  // 없는 경로를 적으면 이유를 알려 주고 보던 목록은 그대로 둔다.
+  await picker.getByLabel('폴더 경로').fill(join(pickerRoot, 'nowhere'));
+  await picker.getByLabel('폴더 경로').press('Enter');
+  await picker.locator('.msg-bad', { hasText: '찾을 수 없습니다' }).waitFor();
+  await folderRow('my-repo').getByRole('button', { name: 'my-repo 선택' }).click();
+  await picker.waitFor({ state: 'detached' });
+  assert.equal(await page.getByLabel('기존 저장소 경로').inputValue(), join(pickerRoot, 'my-repo'));
+  await page.locator('.badge-repo', { hasText: '저장소 확인됨' }).waitFor();
+  await page.getByLabel('기존 저장소 경로').fill('');
+
+  // 하네스 생성기에서도 폴더를 골라 스택을 감지한다. 겹쳐 열린 창은 Esc 로 위의 것만 닫힌다.
+  const generator = page.getByRole('dialog', { name: '하네스 생성기' });
+  const projectPicker = page.getByRole('dialog', { name: '프로젝트 폴더 고르기' });
+  await page.getByRole('button', { name: /^하네스 생성기/ }).click();
+  await generator.getByRole('button', { name: '프로젝트 폴더 찾아보기' }).click();
+  await projectPicker.waitFor();
+  await page.keyboard.press('Escape');
+  await projectPicker.waitFor({ state: 'detached' });
+  assert(await generator.isVisible(), 'Esc 는 위에 열린 창만 닫는다');
+  await generator.getByRole('button', { name: '프로젝트 폴더 찾아보기' }).click();
+  await projectPicker.getByLabel('폴더 경로').fill(resolve('.'));
+  await projectPicker.getByLabel('폴더 경로').press('Enter');
+  await projectPicker.locator('.folder-list li', { hasText: 'crates' }).waitFor();
+  await projectPicker.getByRole('button', { name: '이 폴더 선택', exact: true }).click();
+  await projectPicker.waitFor({ state: 'detached' });
+  await generator.locator('.msg-ok', { hasText: 'rust' }).waitFor();
+  await page.keyboard.press('Escape');
+  await generator.waitFor({ state: 'detached' });
 
   await page.getByRole('button', { name: /^프로젝트 설정/ }).click();
   await dialog.waitFor();
@@ -212,7 +276,7 @@ try {
   assert.equal(await again.getByLabel('한 줄 요약', { exact: true }).inputValue(), '동네 빵집 온라인 주문 MVP');
   assert(await again.getByRole('group', { name: '업종', exact: true }).getByRole('button', { name: /커머스/ }).getAttribute('aria-pressed') === 'true');
   assert.deepEqual(errors, []);
-  console.log(`PASS: project brief (${runtime}); fits 1366px, repo check suggests a harness, Esc closes dialogs, templates fill the form, manual edits survive, brief becomes the goal with the matching harness, reload returns to the run, past runs are listed and reopen read-only after a server restart, draft is restored; no browser errors.`);
+  console.log(`PASS: project brief (${runtime}); fits 1366px, repo check suggests a harness, folder picker browses and picks a repository, Esc closes only the top dialog, templates fill the form, manual edits survive, brief becomes the goal with the matching harness, reload returns to the run, past runs are listed and reopen read-only after a server restart, draft is restored; no browser errors.`);
 } finally {
   await browser?.close();
   server.kill();

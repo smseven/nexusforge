@@ -11,6 +11,7 @@ import { Changes } from './Changes';
 import { Chat } from './Chat';
 import { ElapsedTime } from './ElapsedTime';
 import { Files } from './Files';
+import { FolderPicker } from './FolderPicker';
 import { Graph, type Pulse } from './Graph';
 import { HarnessGenerator, type AppliedHarness } from './HarnessGenerator';
 import { History } from './History';
@@ -175,6 +176,7 @@ export function Studio() {
   const [pendingLeave, setPendingLeave] = useState<{ label: string; count: number; go: () => void } | null>(null);
   const [checkingSandbox, setCheckingSandbox] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [folderOpen, setFolderOpen] = useState(false);
   // 지난 실행을 읽기 전용으로 연 상태. 서버가 기억하지 못하는 실행이라 이어서 지시하거나 재개할 수 없다.
   const [chatArchived, setChatArchived] = useState(false);
   const [sopArchived, setSopArchived] = useState(false);
@@ -739,16 +741,28 @@ export function Studio() {
       기존 저장소 · {run.repo.baseBranch ?? run.repo.base.slice(0, 8)} → {run.repo.branch}
     </span>
   );
+  const repoInputLocked = isChat ? chat !== null : running;
   const repoInput = (
-    <input
-      className="goal repo-input"
-      value={repoPath}
-      onChange={(e) => setRepoPath(e.target.value)}
-      placeholder="기존 저장소 경로 (선택)"
-      title="이 PC 의 git 저장소 경로를 적으면 그 저장소의 현재 커밋을 작업 폴더로 가져옵니다. 비워 두면 빈 폴더에서 시작합니다."
-      aria-label="기존 저장소 경로"
-      disabled={isChat ? chat !== null : running}
-    />
+    <div className="repo-field">
+      <input
+        className="goal repo-input"
+        value={repoPath}
+        onChange={(e) => setRepoPath(e.target.value)}
+        placeholder="기존 저장소 경로 (선택)"
+        title="이 PC 의 git 저장소 경로를 적거나 찾아보기로 고르면, 그 저장소의 현재 커밋을 작업 폴더로 가져옵니다. 비워 두면 빈 폴더에서 시작합니다."
+        aria-label="기존 저장소 경로"
+        disabled={repoInputLocked}
+      />
+      <button
+        className="btn"
+        onClick={() => setFolderOpen(true)}
+        disabled={repoInputLocked}
+        title="이 PC 의 폴더를 둘러보고 저장소를 고릅니다."
+        aria-label="저장소 폴더 찾아보기"
+      >
+        찾아보기
+      </button>
+    </div>
   );
   // 대화가 시작된 뒤에는 그 대화에 묶인 엔진과 하네스를 바꿀 수 없다.
   const locked = isChat ? chat !== null : running;
@@ -1154,6 +1168,18 @@ export function Studio() {
           defaultEngine={engineId}
           onClose={() => setInsightsOpen(false)}
           onApplied={reloadBoot}
+        />
+      )}
+      {folderOpen && (
+        <FolderPicker
+          title="저장소 폴더 고르기"
+          initial={repoPath}
+          wantRepo
+          onPick={(path) => {
+            setRepoPath(path);
+            setFolderOpen(false);
+          }}
+          onClose={() => setFolderOpen(false)}
         />
       )}
       {historyOpen && (

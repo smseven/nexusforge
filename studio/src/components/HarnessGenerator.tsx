@@ -6,6 +6,8 @@ import { api } from '@/lib/api';
 import type { Generated, HarnessConfig, HarnessPreset } from '@/lib/types';
 import { useEscape } from '@/lib/ui';
 
+import { FolderPicker } from './FolderPicker';
+
 export type Level = 'relaxed' | 'standard' | 'strict';
 
 const LEVELS: { id: Level; name: string; hint: string }[] = [
@@ -42,6 +44,7 @@ export function HarnessGenerator({
   const [notice, setNotice] = useState<string | null>(null);
   const [hasHarness, setHasHarness] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const [picking, setPicking] = useState(false);
   useEscape(onClose);
 
   // 선택이 바뀔 때마다 미리보기를 다시 만든다.
@@ -72,11 +75,11 @@ export function HarnessGenerator({
   const toggle = (id: string) =>
     setChosen((list) => (list.includes(id) ? list.filter((x) => x !== id) : [...list, id]));
 
-  const detect = async () => {
+  const detect = async (target = path) => {
     setNotice(null);
     setError(null);
     try {
-      const found = await api.detect(path);
+      const found = await api.detect(target);
       setHasHarness(found.hasHarness);
       setConfirmOverwrite(false);
       if (found.presets.length > 0) {
@@ -150,7 +153,19 @@ export function HarnessGenerator({
                   placeholder="예: D:\work\my-service"
                   spellCheck={false}
                 />
-                <button className="btn" onClick={detect} disabled={!path.trim()}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setPicking(true);
+                  }}
+                  title="이 PC 의 폴더를 둘러보고 프로젝트 폴더를 고릅니다."
+                  aria-label="프로젝트 폴더 찾아보기"
+                >
+                  찾아보기
+                </button>
+                <button type="button" className="btn" onClick={() => void detect()} disabled={!path.trim()}>
                   스택 감지
                 </button>
               </div>
@@ -233,6 +248,21 @@ export function HarnessGenerator({
           </button>
         </footer>
       </div>
+      {picking && (
+        <FolderPicker
+          title="프로젝트 폴더 고르기"
+          initial={path}
+          wantRepo={false}
+          onPick={(picked) => {
+            setPath(picked);
+            setConfirmOverwrite(false);
+            setPicking(false);
+            // 고른 폴더의 스택을 바로 감지해 맞는 프리셋을 골라 준다.
+            void detect(picked);
+          }}
+          onClose={() => setPicking(false)}
+        />
+      )}
     </div>
   );
 }

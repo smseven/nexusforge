@@ -1771,6 +1771,108 @@ select:focus-visible,
 .elapsed-time { display: inline-flex; flex: none; align-items: center; gap: 8px; white-space: nowrap; font-size: 12px; }
 .elapsed-time b { font-variant-numeric: tabular-nums; font-family: monospace; }
 
+/* ---------- 폴더 고르는 창 ---------- */
+
+.repo-field {
+  display: flex;
+  flex: 0 1 320px;
+  min-width: 210px;
+  gap: 4px;
+}
+.repo-field .repo-input {
+  flex: 1;
+  min-width: 0;
+}
+.repo-field .btn {
+  flex: none;
+  padding: 0 10px;
+}
+.modal-narrow {
+  width: min(720px, 100%);
+}
+.folders {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 16px 20px;
+  overflow: hidden;
+}
+.folders .field-row .goal {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.folder-jump {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.folder-jump .btn {
+  height: 30px;
+  padding: 0 10px;
+}
+.folder-filter {
+  flex: 1 1 160px;
+  height: 30px;
+  min-width: 120px;
+}
+.folder-list {
+  flex: 1;
+  min-height: 160px;
+  max-height: 46vh;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.folder-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.folder-list li:last-child {
+  border-bottom: 0;
+}
+.folder-enter {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 6px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.folder-enter:hover code {
+  color: var(--ember-2);
+}
+.folder-enter code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+.folder-list .btn {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+}
+.folder-empty {
+  padding: 14px 12px !important;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
 /* ---------- 지난 실행 ---------- */
 
 .badge-archived {

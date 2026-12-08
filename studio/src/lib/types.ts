@@ -144,6 +144,26 @@ export interface BriefTemplate {
   sections: Record<BriefField, string>;
 }
 
+/** 폴더 고르는 창에 보여 줄 폴더 하나 */
+export interface FolderEntry {
+  name: string;
+  path: string;
+  /** git 저장소의 최상위인지 */
+  repo: boolean;
+}
+
+/** 이 PC 의 한 폴더를 둘러본 결과. 파일은 들어 있지 않다. */
+export interface FolderListing {
+  path: string;
+  parent?: string | null;
+  repo: boolean;
+  dirs: FolderEntry[];
+  truncated: boolean;
+  /** 드라이브(또는 `/`) */
+  roots: FolderEntry[];
+  home?: string | null;
+}
+
 /** 지난 실행 목록의 한 줄. 감사 로그에서 만든 요약이다. */
 export interface RunSummary {
   id: string;
