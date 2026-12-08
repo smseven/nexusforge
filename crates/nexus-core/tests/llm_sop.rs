@@ -190,3 +190,48 @@ async fn stop_interrupts_a_waiting_engine_call_and_resume_redoes_that_step() {
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains("Run stopped by the user during step 'plan'"));
 }
+
+#[tokio::test]
+async fn a_failed_run_resumes_from_the_failed_step_and_rejection_asks_again() {
+    // 형식이 틀린 답이 한도(2번 다시 받기)를 넘어 plan 이 실패한다. 재개하면 plan 부터 다시 하고, 앞의 실패 사유를 알려 준다.
+    let (engine, model, run) = setup(&[
+        "not json",
+        "still not json",
+        "never json",
+        r#"{"actions":[{"type":"say","text":"planned"}],"done":true}"#,
+        r#"{"actions":[{"type":"write","path":"app.mjs","content":"export const v = 1;"}],"done":true}"#,
+    ]);
+    let engine = Arc::new(engine);
+    engine.execute(run.clone(), sop(), "goal".into()).await;
+    assert_eq!(run.status(), RunStatus::Failed);
+    assert_eq!(sop().steps[run.prepare_resume(&sop()).unwrap()].id, "plan");
+    let task = tokio::spawn({ let (engine, run) = (engine.clone(), run.clone()); async move { engine.resume(run, sop(), "goal".into(), 0).await } });
+    wait_approval(&run).await;
+    assert!(model.prompts.lock().unwrap()[3].contains("An earlier attempt failed"));
+    // 반려하면 다시 실패한다. 재개하면 같은 승인을 다시 요청할 뿐 건너뛰지 않는다.
+    assert!(run.resolve_approval("approve", false));
+    task.await.unwrap();
+    assert_eq!(run.status(), RunStatus::Failed);
+    let from = run.prepare_resume(&sop()).unwrap();
+    assert_eq!(sop().steps[from].id, "approve");
+    let task = tokio::spawn({ let run = run.clone(); async move { engine.resume(run, sop(), "goal".into(), from).await } });
+    wait_until(&run, |ev| count(ev, |b| matches!(b, EventBody::ApprovalRequested { .. })) == 2).await;
+    assert!(!run.workspace().join("app.mjs").exists(), "nothing is built before approval");
+    assert!(run.resolve_approval("approve", true));
+    task.await.unwrap();
+    assert_eq!(run.status(), RunStatus::Completed);
+}
+
+#[tokio::test]
+async fn a_malformed_reply_is_sent_back_and_the_next_valid_reply_continues() {
+    let (engine, model, run) = setup(&[
+        r#"{"actions":[{"type":"run_tests"}],"done":true}"#,
+        r#"{"actions":[{"type":"say","text":"planned"}],"done":true}"#,
+    ]);
+    let mut sop = sop();
+    sop.steps.retain(|s| s.id == "plan" || s.id == "exit");
+    engine.execute(run.clone(), sop, "goal".into()).await;
+    assert_eq!(run.status(), RunStatus::Completed);
+    let prompts = model.prompts.lock().unwrap();
+    assert!(prompts[1].contains("Your last reply was rejected") && prompts[1].contains("unknown variant"), "{}", prompts[1]);
+}

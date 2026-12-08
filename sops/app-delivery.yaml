@@ -1,6 +1,7 @@
 id: app-delivery
 name: PRD 기반 앱 완성 SOP
 description: 요구사항·설계·승인·프론트엔드·백엔드·QA·보안·릴리스까지 책임을 분리한 연속 개발
+example_goal: "PRD: 0에서 시작하는 오프라인 브라우저 카운터 앱. 접근 가능한 증가 버튼으로 1씩 올린다. Design stack: HTML/CSS와 브라우저 ES 모듈, 외부 패키지 없음. 테스트는 node:test."
 roles:
   - { id: coordinator, name: Coordinator, title: 계획 · 요구사항 추적, kind: orchestrator, position: { x: 0, y: 0 }, description: PRD의 요구사항에 ID를 부여하고 완료 증거와 미충족 항목을 관리한다. }
   - { id: product, name: Product Analyst, title: PRD · 인수 조건, kind: agent, position: { x: 300, y: 0 }, description: 사용자 요구를 검증 가능한 인수 조건과 범위로 정리한다. }

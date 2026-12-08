@@ -200,7 +200,7 @@ async fn stop_run(State(state): State<Shared>, Path(id): Path<String>) -> Result
     }
 }
 
-/// 멈춘 SOP 실행을 끝내지 못한 단계부터 다시 시작한다. 같은 작업 폴더와 이벤트 기록을 이어 쓴다.
+/// 멈췄거나 실패한 SOP 실행을 끝내지 못한 단계부터 다시 시작한다. 같은 작업 폴더와 이벤트 기록을 이어 쓴다.
 async fn resume_run(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let (run, ctx) = find_sop_run(&state, &id)?;
     let from = run.prepare_resume(&ctx.sop).map_err(|e| api_error(StatusCode::CONFLICT, e))?;

@@ -1,0 +1,37 @@
+[template]
+name = "모바일 앱 (Expo · React Native)"
+stack = "typescript"
+description = "새 모바일 앱용. 샌드박스에는 패키지가 없으므로 로직(.ts)은 Node 로 문법 검사·테스트·커버리지 80% 를 확인하고, 화면(.tsx)의 타입 검사는 생성된 CI 가 맡는다. 빌드·스토어 제출 명령은 막는다."
+
+[sandbox]
+runtime = "docker"
+image = "node:24-alpine"
+network = "none"
+memory_mb = 1024
+cpus = 2.0
+timeout_ms = 60000
+allowed_commands = ["node", "git status", "git diff"]
+
+[guardrails]
+# 빌드·제출·배포는 사람이 출시 가이드대로 자기 계정에서 실행한다. 에이전트는 하지 않는다.
+blocked_commands = ["git push", "rm -rf", "npm publish", "eas build", "eas submit", "eas update", "npx eas", "expo publish", "fastlane"]
+blocked_paths = [".env", ".git", "credentials.json", "google-services.json", "GoogleService-Info.plist"]
+scan_secrets = true
+
+[hooks]
+pre_exit = ["node --test --experimental-test-coverage"]
+
+[hooks.post_edit]
+# `node --check` 는 ES 모듈 형식의 .ts 를 검사하지 못하고 통과시킨다. Node 내장 TypeScript 파서로 검사하고 `파일:줄` 을 남긴다.
+# enum 같은 Node 가 실행할 수 없는 문법도 여기서 걸린다.
+typescript = ['''node --no-warnings -e "const f=process.argv[1];try{require('node:module').stripTypeScriptTypes(require('node:fs').readFileSync(f,'utf8'))}catch(e){const m=/^:(\d+)/.exec(require('node:util').inspect(e));console.error(f+':'+(m?m[1]:1)+' TypeScript syntax: '+e.message);process.exit(1)}" {file}''']
+javascript = ["node --check {file}"]
+# JSX 는 TypeScript 컴파일러 없이 검사할 수 없다. 샌드박스에서는 건너뛰고 CI 의 `tsc --noEmit` 이 검사한다.
+tsx = []
+jsx = []
+
+[exit_criteria]
+require_hooks_pass = true
+min_test_coverage = 80.0
+coverage_regex = 'all files\s*\|\s*([\d.]+)'
+max_self_heal_retries = 3

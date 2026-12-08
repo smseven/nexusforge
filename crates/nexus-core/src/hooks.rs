@@ -109,6 +109,22 @@ pub fn language_of(path: &str) -> Option<&'static str> {
     })
 }
 
+/// 파일에 적용할 수정 후 훅. JSX 가 든 파일(`.tsx`, `.jsx`)은 `tsx`·`jsx` 항목이 있으면 그것을,
+/// 없으면 언어 항목(`typescript`·`javascript`)을 쓴다. 의존성 없이 JSX 를 검사할 수 없는 스택은
+/// `tsx = []` 처럼 빈 목록으로 "검사 없음" 을 명시할 수 있다.
+pub fn post_edit_for<'a>(cfg: &'a HarnessConfig, path: &str) -> &'a [String] {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_lowercase);
+    let specific = match ext.as_deref() {
+        Some("tsx") => cfg.hooks.post_edit.get("tsx"),
+        Some("jsx") => cfg.hooks.post_edit.get("jsx"),
+        _ => None,
+    };
+    specific
+        .or_else(|| language_of(path).and_then(|lang| cfg.hooks.post_edit.get(lang)))
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
 static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?P<f>(?:[A-Za-z]:)?[^:\s][^:]*\.[A-Za-z]{1,5}):(?P<l>\d+)(?::\d+)?:?\s*(?P<m>.*)$").unwrap()
 });
@@ -204,8 +220,7 @@ async fn run_commands(cfg: &HarnessConfig, commands: Vec<String>, step_id: &str,
 pub async fn run_post_edit(cfg: &HarnessConfig, step_id: &str, workspace: &Path, files: &[String]) -> HookRun {
     let mut commands: Vec<String> = Vec::new();
     for file in files {
-        let Some(lang) = language_of(file) else { continue };
-        for template in cfg.hooks.post_edit.get(lang).into_iter().flatten() {
+        for template in post_edit_for(cfg, file) {
             let command = template.replace("{file}", file);
             if !commands.contains(&command) {
                 commands.push(command);
@@ -228,6 +243,18 @@ pub fn extract_coverage(cfg: &HarnessConfig, output: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jsx_files_use_their_own_hooks_and_fall_back_to_the_language() {
+        let mut cfg = HarnessConfig::default();
+        cfg.hooks.post_edit.insert("typescript".into(), vec!["node --check {file}".into()]);
+        assert_eq!(post_edit_for(&cfg, "src/a.ts"), ["node --check {file}"]);
+        assert_eq!(post_edit_for(&cfg, "src/App.tsx"), ["node --check {file}"]);
+        cfg.hooks.post_edit.insert("tsx".into(), vec![]);
+        assert!(post_edit_for(&cfg, "src/App.TSX").is_empty());
+        assert_eq!(post_edit_for(&cfg, "src/a.ts"), ["node --check {file}"]);
+        assert!(post_edit_for(&cfg, "README.md").is_empty());
+    }
 
     #[test]
     fn parses_node_syntax_error_location() {

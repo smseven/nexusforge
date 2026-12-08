@@ -21,6 +21,8 @@ use crate::skills::SkillRegistry;
 
 /// 한 번의 지시에서 엔진과 주고받는 최대 횟수
 const MAX_ITERATIONS: u32 = 12;
+/// SOP 모드에서 형식이 틀린 답을 연달아 몇 번까지 다시 받을지.
+const MAX_MALFORMED_REPLIES: u32 = 2;
 /// 프롬프트에 싣는 대화 기록의 최대 길이(문자)
 const TRANSCRIPT_BUDGET: usize = 28_000;
 const READ_LIMIT: usize = 8_000;
@@ -229,6 +231,9 @@ impl ChatSession {
         let context: Vec<String> = run.events().iter().filter_map(|event| match &event.body {
             EventBody::AgentMessage { role, text, .. } => Some(format!("{role}: {text}")),
             EventBody::ApprovalResolved { approved, .. } => Some(format!("Human approval: {approved}")),
+            EventBody::RunFailed { reason } => Some(format!(
+                "An earlier attempt failed: {reason}. The run was resumed from the unfinished step; fix the cause instead of repeating the same attempt."
+            )),
             EventBody::RunStopped { step_id, .. } => Some(format!(
                 "Run stopped by the user during step '{step_id}' and later resumed. Files from that interrupted attempt may be incomplete: read and check them before relying on them."
             )),
@@ -509,6 +514,8 @@ Now reply with the next JSON object."#,
         let harness = self.harness.clone();
         let max_retries = cfg.exit_criteria.max_self_heal_retries.max(1);
         let mut failures = 0u32;
+        // SOP 모드에서 형식이 틀린 답을 몇 번 연달아 받았는지. 한도 안에서는 사유를 알려 다시 답하게 한다.
+        let mut malformed = 0u32;
 
         for _ in 0..MAX_ITERATIONS {
             if self.cancel.load(Ordering::SeqCst) || (self.sop_mode && run.stop_requested()) {
@@ -534,8 +541,30 @@ Now reply with the next JSON object."#,
             });
             let answer = answer.map_err(|e| format!("{e:#}"))?;
             let reply = if self.sop_mode {
-                extract_json(&answer).and_then(|json| serde_json::from_str::<Reply>(json).ok())
-                    .ok_or("SOP 엔진이 유효한 행동 JSON을 반환하지 않았습니다")?
+                let parsed = extract_json(&answer)
+                    .ok_or_else(|| "JSON 객체가 없거나 닫히지 않았습니다".to_string())
+                    .and_then(|json| serde_json::from_str::<Reply>(json).map_err(|e| e.to_string()));
+                match parsed {
+                    Ok(reply) => {
+                        malformed = 0;
+                        reply
+                    }
+                    // 형식 오류는 완료로 치지 않는다. 한도까지는 사유를 알려 다시 답하게 하고, 넘으면 단계를 실패시킨다.
+                    Err(why) => {
+                        malformed += 1;
+                        if malformed > MAX_MALFORMED_REPLIES {
+                            return Err(format!(
+                                "SOP 엔진이 유효한 행동 JSON을 반환하지 않았습니다({why}). 답 앞부분: {}",
+                                clip(answer.trim(), 300)
+                            ));
+                        }
+                        self.remember(format!("ASSISTANT: {}", clip(&answer, 2_000)));
+                        self.remember(format!(
+                            "HARNESS: Your last reply was rejected because it is not a valid action object ({why}).                              Nothing was executed. Reply again with exactly one JSON object using only the documented action types.                              If the reply would be long, write fewer files now and set \"done\": false."
+                        ));
+                        continue;
+                    }
+                }
             } else { parse_reply(&answer) };
             self.remember(format!("ASSISTANT: {}", clip(&answer, 6_000)));
 

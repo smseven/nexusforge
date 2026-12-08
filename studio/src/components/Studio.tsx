@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, subscribe } from '@/lib/api';
 import { deriveRun, edgeId } from '@/lib/runState';
-import type { Bootstrap, HarnessConfig, RunEvent, SandboxStatus, SkillMeta } from '@/lib/types';
+import type { Bootstrap, HarnessConfig, RunEvent, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
 
 import { Changes } from './Changes';
 import { Chat } from './Chat';
@@ -20,12 +20,8 @@ import { Timeline } from './Timeline';
 type Mode = 'chat' | 'sop';
 type Tab = 'chat' | 'files' | 'changes' | 'timeline' | 'harness' | 'skills' | 'memory';
 
-const DEFAULT_GOAL: Record<string, string> = {
-  'fullstack-feature': '게시글 URL 슬러그 생성 기능 추가',
-  'legacy-modernize': '가격 계산 모듈 현대화',
-  'app-delivery':
-    'PRD: 0에서 시작하는 오프라인 브라우저 카운터 앱. 접근 가능한 증가 버튼으로 1씩 올린다. Design stack: HTML/CSS와 브라우저 ES 모듈, 외부 패키지 없음. 테스트는 node:test.',
-};
+/** SOP 파일에 적힌 예시 목표. 없으면 빈칸으로 두고 placeholder 가 안내한다. */
+const exampleGoal = (sops: Sop[], id: string) => sops.find((s) => s.id === id)?.example_goal ?? '';
 
 function HarnessSummary({ config, source }: { config: HarnessConfig; source: string }) {
   const hooks = Object.entries(config.hooks.post_edit);
@@ -157,6 +153,27 @@ export function Studio() {
   // 중단을 요청했지만 엔진이 아직 안전한 지점에 닿지 않은 상태
   const [stopRequested, setStopRequested] = useState(false);
   const chatStream = useRef<(() => void) | null>(null);
+  // 프리셋 생성이 끝나기 전에 다른 SOP 를 고르면 늦게 온 결과를 버린다.
+  const latestSop = useRef('');
+
+  /** SOP 가 권장하는 하네스를 적용한다. 사용자가 직접 고른 하네스가 있으면 그대로 둔다. */
+  const applySopHarness = async (next: Sop | undefined, presets: Bootstrap['harnessPresets'], current: AppliedHarness | null) => {
+    latestSop.current = next?.id ?? '';
+    if (current && !current.fromSop) return;
+    if (!next?.harness_preset) {
+      if (current?.fromSop) setApplied(null);
+      return;
+    }
+    if (current?.fromSop === next.id) return;
+    try {
+      const generated = await api.generate([next.harness_preset], 'standard');
+      if (latestSop.current !== next.id) return;
+      const name = presets.find((p) => p.id === next.harness_preset)?.name ?? next.harness_preset;
+      setApplied({ toml: generated.toml, label: `${name} · SOP 권장`, config: generated.config, fromSop: next.id });
+    } catch (e) {
+      setError(`SOP 권장 하네스를 적용하지 못했습니다: ${(e as Error).message}`);
+    }
+  };
 
   useEffect(() => {
     api
@@ -165,7 +182,8 @@ export function Studio() {
         setBoot(b);
         const first = b.sops.find((s) => !s.interactive)?.id ?? '';
         setSopId(first);
-        setGoal(DEFAULT_GOAL[first] ?? '');
+        setGoal(exampleGoal(b.sops, first));
+        void applySopHarness(b.sops.find((s) => s.id === first), b.harnessPresets, null);
         setEngineId(b.engines.find((e) => e.available)?.id ?? b.engines[0]?.id ?? '');
         setSopEngine(b.engines.find((e) => e.available)?.id ?? '');
         if (!b.sops.some((s) => s.interactive) || b.engines.length === 0) {
@@ -288,8 +306,9 @@ export function Studio() {
     resetSop();
     setSopId(id);
     // 브리프를 적용해 둔 동안에는 SOP 를 바꿔도 목표는 브리프다.
-    setGoal(brief ? assembleBrief(brief) : (DEFAULT_GOAL[id] ?? ''));
+    setGoal(brief ? assembleBrief(brief) : exampleGoal(boot?.sops ?? [], id));
     setSelected(null);
+    if (boot) void applySopHarness(boot.sops.find((s) => s.id === id), boot.harnessPresets, applied);
   };
 
   const applyBrief = async (value: ProjectBriefValue, harnessPreset: string | null) => {
@@ -309,7 +328,7 @@ export function Studio() {
 
   const clearBrief = () => {
     setBrief(null);
-    setGoal(DEFAULT_GOAL[sopId] ?? '');
+    setGoal(exampleGoal(boot?.sops ?? [], sopId));
     setBriefOpen(false);
   };
 
@@ -602,13 +621,15 @@ export function Studio() {
                 {stopRequested ? '멈추는 중…' : '중단'}
               </button>
             )}
-            {run.status === 'stopped' && (
+            {(run.status === 'stopped' || (run.status === 'failed' && runId)) && (
               <button className="btn btn-primary run-btn" onClick={resumeSop} disabled={sandboxDown}
-                title="같은 작업 폴더에서 끝내지 못한 단계부터 이어서 실행합니다.">
-                재개
+                title={run.status === 'failed'
+                  ? '실패한 단계부터 같은 작업 폴더에서 다시 실행합니다. 끝낸 단계는 다시 하지 않습니다.'
+                  : '같은 작업 폴더에서 끝내지 못한 단계부터 이어서 실행합니다.'}>
+                {run.status === 'failed' ? '실패한 단계부터 다시' : '재개'}
               </button>
             )}
-            <button className={`btn run-btn${run.status === 'stopped' ? '' : ' btn-primary'}`} onClick={startSop} disabled={running || !goal.trim() || sandboxDown} title={sandboxDown ? sandbox.detail : undefined}>
+            <button className={`btn run-btn${run.status === 'stopped' || run.status === 'failed' ? '' : ' btn-primary'}`} onClick={startSop} disabled={running || !goal.trim() || sandboxDown} title={sandboxDown ? sandbox.detail : undefined}>
               {running ? '실행 중…' : events.length > 0 ? '새로 실행' : '실행'}
             </button>
           </>

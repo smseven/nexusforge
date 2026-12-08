@@ -191,7 +191,7 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
     case 'run.resumed':
       return (
         <Row tone="ok" tag="재개">
-          <b>멈춘 단계부터 다시 실행합니다</b>
+          <b>끝내지 못한 단계부터 다시 실행합니다</b>
         </Row>
       );
     case 'repo.attached':

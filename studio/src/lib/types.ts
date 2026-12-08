@@ -27,6 +27,10 @@ export interface Sop {
   name: string;
   description: string;
   interactive?: boolean;
+  /** 목표 칸에 미리 넣어 줄 예시 (`sops/<id>.yaml` 의 `example_goal`) */
+  example_goal?: string;
+  /** 이 SOP 에 맞는 하네스 프리셋 id. 고르면 Studio 가 함께 적용한다. */
+  harness_preset?: string;
   roles: Role[];
   steps: Step[];
 }
