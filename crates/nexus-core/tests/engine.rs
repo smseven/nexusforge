@@ -161,14 +161,14 @@ async fn circuit_breaker_opens_after_max_retries() {
 fn every_preset_parses_and_node_preset_matches_project_default() {
     let presets = nexus_core::templates::load_templates(&root()).unwrap();
     let ids: Vec<&str> = presets.iter().map(|t| t.id.as_str()).collect();
-    assert_eq!(ids, ["node", "python-fastapi", "rust", "spring-boot", "typescript-nextjs"]);
+    assert_eq!(ids, ["expo-react-native", "node", "python-fastapi", "rust", "spring-boot", "typescript-nextjs"]);
     for t in &presets {
         assert!(t.stack.is_some(), "{}", t.id);
         assert!(!t.config.guardrails.blocked_commands.is_empty(), "{}", t.id);
         assert!(!t.config.hooks.post_edit.is_empty(), "{}", t.id);
         assert!(regex::Regex::new(&t.config.exit_criteria.coverage_regex).is_ok(), "{}", t.id);
     }
-    let node = serde_json::to_value(&presets[0].config).unwrap();
+    let node = serde_json::to_value(&presets.iter().find(|t| t.id == "node").unwrap().config).unwrap();
     let project = serde_json::to_value(HarnessConfig::load(&root()).unwrap()).unwrap();
     assert_eq!(node, project);
 }
@@ -687,4 +687,59 @@ async fn simulated_run_stops_between_steps_and_resumes_to_completion() {
         assert_eq!(done, 1, "step {} completes exactly once", step.id);
     }
     assert!(events.iter().any(|e| matches!(&e.body, EventBody::ExitChecked { met: true, .. })));
+}
+
+#[test]
+fn every_sop_points_to_an_existing_harness_preset_and_mobile_sop_is_complete() {
+    let presets: Vec<String> = nexus_core::templates::load_templates(&root()).unwrap().into_iter().map(|t| t.id).collect();
+    let skills = SkillRegistry::load(&root()).unwrap();
+    let sops = load_sops(&root()).unwrap();
+    for sop in &sops {
+        if let Some(preset) = &sop.harness_preset {
+            assert!(presets.contains(preset), "{} 의 하네스 프리셋 '{preset}' 이(가) 없습니다", sop.id);
+        }
+        for step in &sop.steps {
+            for name in &step.skills {
+                assert!(skills.get(name).is_some(), "{} 의 단계 {} 가 없는 스킬 '{name}' 을(를) 씁니다", sop.id, step.id);
+            }
+        }
+        assert!(sop.interactive || sop.example_goal.is_some(), "{} 에 example_goal 이 없습니다", sop.id);
+    }
+    let mobile = sops.iter().find(|s| s.id == "mobile-app").unwrap();
+    let gates: Vec<&str> = mobile.steps.iter().filter(|s| s.gate.is_some()).map(|s| s.id.as_str()).collect();
+    assert_eq!(gates, ["approve-design", "approve-release", "exit"], "설계 승인 → 출시 승인 → 완료 조건 순서");
+}
+
+#[tokio::test]
+async fn mobile_preset_checks_logic_skips_jsx_and_blocks_store_commands() {
+    let preset = nexus_core::templates::load_templates(&root()).unwrap().into_iter().find(|t| t.id == "expo-react-native").unwrap();
+    let mut cfg = preset.config;
+    cfg.sandbox.runtime = nexus_core::config::Runtime::Host;
+    let ws = data_dir("mobile-preset");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/streak.ts"), "export function streak(days: boolean[]): number { return days.length; }
+").unwrap();
+    // `node --check` 는 ES 모듈 .ts 의 오류를 놓친다. 프리셋은 이런 파일도 잡아야 한다.
+    std::fs::write(ws.join("src/bad.ts"), "export const a = 1;
+
+export function f(x: number {
+}
+").unwrap();
+    std::fs::write(ws.join("src/kind.ts"), "export enum Kind { A }
+").unwrap();
+    std::fs::write(ws.join("src/App.tsx"), "export const App = () => <View />;
+").unwrap();
+    let ok = nexus_core::hooks::run_post_edit(&cfg, "t", &ws, &["src/streak.ts".into(), "src/App.tsx".into()]).await;
+    assert!(ok.result.passed && ok.result.commands.len() == 1, "only the .ts file is checked: {:?}", ok.result.commands);
+    let bad = nexus_core::hooks::run_post_edit(&cfg, "t", &ws, &["src/bad.ts".into()]).await;
+    assert!(!bad.result.passed);
+    let d = &bad.result.diagnostics[0];
+    assert!(d.file_path.ends_with("bad.ts") && d.line == 3, "{d:?}");
+    let kind = nexus_core::hooks::run_post_edit(&cfg, "t", &ws, &["src/kind.ts".into()]).await;
+    assert!(!kind.result.passed, "enum cannot run on Node and must be rejected");
+    for cmd in ["eas build --platform all", "npx eas submit", "git push origin main", "npm install"] {
+        assert!(nexus_core::guardrails::check_command(&cfg, cmd).is_some(), "{cmd} must be blocked");
+    }
+    assert!(nexus_core::guardrails::check_command(&cfg, "node --test").is_none());
+    assert!(nexus_core::guardrails::check_path(&cfg, "google-services.json").is_some());
 }

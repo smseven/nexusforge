@@ -17,6 +17,8 @@ export interface AppliedHarness {
   toml: string;
   label: string;
   config: HarnessConfig;
+  /** SOP 의 권장 프리셋으로 자동 적용했으면 그 SOP id. 사용자가 직접 고른 하네스는 비어 있다. */
+  fromSop?: string;
 }
 
 export function HarnessGenerator({

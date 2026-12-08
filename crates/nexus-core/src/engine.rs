@@ -190,12 +190,13 @@ impl Run {
         let _ = rx.wait_for(|v| *v).await;
     }
 
-    /// 멈춘 실행을 재개할 준비를 한다. 끝내지 못한 첫 단계의 위치를 돌려준다.
+    /// 멈췄거나 실패한 실행을 재개할 준비를 한다. 끝내지 못한 첫 단계의 위치를 돌려준다.
     /// 상태를 바로 진행 중으로 바꿔 같은 실행이 두 번 재개되지 않게 한다.
+    /// 실패한 단계는 처음부터 다시 한다. 승인 단계에서 반려됐다면 승인을 다시 요청하므로 승인을 건너뛸 수 없다.
     pub fn prepare_resume(&self, sop: &Sop) -> Result<usize, String> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.status != RunStatus::Stopped {
-            return Err("멈춘 실행만 재개할 수 있습니다".into());
+        if !matches!(inner.status, RunStatus::Stopped | RunStatus::Failed) {
+            return Err("멈췄거나 실패한 실행만 재개할 수 있습니다".into());
         }
         let index = resume_index(sop, &inner.events).ok_or("남은 단계가 없습니다")?;
         inner.status = RunStatus::Running;

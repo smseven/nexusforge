@@ -188,6 +188,8 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
       case 'run.resumed':
         view.status = 'running';
         view.stoppedAt = null;
+        view.failReason = null;
+        if (view.steps[e.stepId] === 'failed') view.steps[e.stepId] = 'pending';
         break;
       case 'repo.attached':
         view.repo = { source: e.source, base: e.base, baseBranch: e.baseBranch, branch: e.branch, dirty: e.dirty };

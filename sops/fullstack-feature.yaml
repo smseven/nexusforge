@@ -1,6 +1,7 @@
 id: fullstack-feature
 name: 기능 개발 SOP
 description: 요구사항 분해부터 분석, 승인, 구현, 테스트, 릴리스, 완료 조건 검사까지 이어지는 표준 절차
+example_goal: "게시글 URL 슬러그 생성 기능 추가"
 roles:
   - id: orchestrator
     name: Orchestrator

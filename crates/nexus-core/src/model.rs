@@ -71,6 +71,12 @@ pub struct Sop {
     /// 대화형 개발 모드에서 쓰는 SOP. 단계는 그래프의 엣지를 그리는 데만 쓰인다.
     #[serde(default)]
     pub interactive: bool,
+    /// Studio 의 목표 칸에 미리 넣어 줄 예시. 사용자가 무엇을 적어야 하는지 보여 준다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example_goal: Option<String>,
+    /// 이 SOP 에 맞는 하네스 프리셋(`templates/harness/<id>.toml`). Studio 가 SOP 를 고를 때 함께 적용한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_preset: Option<String>,
     pub roles: Vec<Role>,
     pub steps: Vec<Step>,
 }
@@ -220,6 +226,6 @@ pub enum RunStatus {
     Running,
     Completed,
     Failed,
-    /// 사용자가 멈췄다. 같은 서버 프로세스 안에서 재개할 수 있다.
+    /// 사용자가 멈췄다. 실패와 함께 같은 서버 프로세스 안에서 재개할 수 있다.
     Stopped,
 }

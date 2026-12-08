@@ -66,6 +66,7 @@ Claude Code 안에서 서버를 띄워 `claude` 엔진을 쓸 때는 `CLAUDECODE
   - `node scripts/verify-generated-app.mjs`: 위 검증이 만든 카운터 앱을 브라우저로 열어 초기값, 클릭, 키보드 조작, 브라우저 오류를 확인한다.
   - `node scripts/verify-studio.mjs`: 빌드된 서버(`target/debug/nexusforge.exe`)를 포트 4778 에 따로 띄워 Studio 화면에서 역할 그래프, 설계 열람, 승인 대기 중 중단·재개, 승인, 완료 시 경과 시간 정지, 실제 대화형 개발을 확인한다. `--host` 로 호스트 실행을 고른다. 스크린샷은 `.nexus/studio-*.png`.
   - `node scripts/verify-repo.mjs`: 포트 4779 에 서버를 따로 띄우고 작은 git 저장소를 만들어, 대화형 개발과 SOP 실행에서 그 저장소를 작업 대상으로 지정한다. 에이전트가 기존 파일을 고친 뒤 변경 탭에서 diff 를 확인하고 커밋해 `nexus/<실행 id>` 브랜치가 생기는지, 원본의 현재 브랜치와 작업 트리가 그대로인지 확인한다. `--host` 로 호스트 실행을 고른다. 스크린샷은 `.nexus/repo-*.png`.
+  - `node scripts/verify-mobile.mjs`: 서버를 띄운 뒤 실행한다. 모바일 앱 원스톱 SOP 를 SOP 권장 하네스로 끝까지 돌린다. 설계·출시 두 번의 승인 전에 산출물을 확인하고, 앱·테스트·`eas.json`·CI·스토어 등록 정보·출시 가이드가 만들어지는지, 에이전트가 빌드·제출·push 를 하지 않았는지 확인한다. `--host` 로 호스트 실행을 고른다. 결과는 `.nexus/mobile-verification.json`. 실제 엔진으로 30분 이상 걸린다.
   - `node scripts/verify-brief.mjs`: 포트 4780 에 서버를 따로 띄워 프로젝트 설정 화면을 확인한다. 템플릿을 고르면 초안이 채워지는지, 직접 고친 칸이 템플릿을 바꿔도 남는지, 적용하면 브리프가 SOP 의 목표가 되고 맞는 하네스 프리셋이 함께 적용되는지, 다시 열면 지난번 내용을 불러오는지 본다. AI 엔진은 호출하지 않는다.
   - 브라우저 검증은 Chrome 과 Playwright 가 필요하다: `npm install --prefix .nexus/browser-check --no-save playwright`
 
@@ -78,7 +79,7 @@ Claude Code 안에서 서버를 띄워 `claude` 엔진을 쓸 때는 `CLAUDECODE
 | `GET /api/runs/{id}/events` | 실행 이벤트 스트림(SSE). 대화 세션도 같은 경로 |
 | `POST /api/runs/{id}/approval` | 승인 게이트에 응답. `{ stepId, approved }` |
 | `POST /api/runs/{id}/stop` | 진행 중인 SOP 실행을 멈춘다. 진행 중이 아니거나 이미 요청했으면 409 |
-| `POST /api/runs/{id}/resume` | 멈춘 SOP 실행을 끝내지 못한 단계부터 다시 시작한다. 멈춘 실행이 아니면 409 |
+| `POST /api/runs/{id}/resume` | 멈췄거나 실패한 SOP 실행을 끝내지 못한 단계부터 다시 시작한다. 그런 실행이 아니면 409 |
 | `GET /api/runs/{id}/files`, `GET /api/runs/{id}/file?path=` | 작업 폴더 파일 목록과 내용 |
 | `GET /api/runs/{id}/changes` | 저장소를 연결한 실행에서 아직 커밋하지 않은 변경 파일과 diff. 저장소를 연결하지 않은 실행이면 400 |
 | `POST /api/runs/{id}/commit` | 확인한 변경을 결과 브랜치에 커밋. `{ message, tree }`. `tree` 는 `changes` 가 돌려준 값이고, 그 뒤에 작업 폴더가 바뀌었거나 에이전트가 작업 중이면 409 |
@@ -171,6 +172,7 @@ SOP 는 역할(그래프의 노드)과 단계(역할이 하는 일)로 이루어
   - 멈추는 지점: 단계 사이, 승인 대기, 엔진 응답 대기. 엔진 응답을 기다리는 중이면 바로 멈추고, 엔진 CLI 프로세스도 종료된다.
   - 이미 실행 중인 샌드박스 명령과 검증 훅은 끝까지 실행한 뒤 멈춘다(명령마다 제한 시간이 있다).
   - "재개" 를 누르면 끝내지 못한 첫 단계부터 같은 작업 폴더와 이벤트 기록을 이어서 실행한다(`run.resumed`). 끝낸 단계는 다시 하지 않는다. 승인 대기에서 멈췄다면 승인을 다시 요청한다.
+  - 실패한 실행도 같은 방법으로 "실패한 단계부터 다시" 실행할 수 있다(엔진 시간 초과, 서킷 브레이커 등). 앞의 실패 사유를 에이전트에게 알려 같은 시도를 되풀이하지 않게 한다. 승인 단계에서 반려된 실행을 다시 하면 승인을 다시 요청할 뿐 건너뛰지 않는다.
   - 멈춘 단계에서 쓰던 파일은 지우지 않고 남긴다. 재개한 에이전트에게 "중단된 시도의 파일이 불완전할 수 있으니 확인하라" 고 알려 준다.
   - 재개에는 실행을 시작할 때 고정한 엔진·하네스 설정·SOP·목표를 그대로 쓴다.
 - **경과 시간**: 이벤트 타임스탬프로 계산하며, 완료·실패·중단하면 멈춘다.
@@ -184,7 +186,28 @@ SOP 는 역할(그래프의 노드)과 단계(역할이 하는 일)로 이루어
 | `app-delivery.yaml` | PRD 기반 앱 제작. 11개 역할: Coordinator, Product Analyst, Architect, UX Designer, 승인자, Backend, Frontend, QA, Security, Release, Harness. 요구사항·아키텍처·UX 문서를 만든 뒤 승인을 받고 구현·테스트·보안 검토·인수 보고까지 진행 | 없음 |
 | `fullstack-feature.yaml` | 풀스택 기능 추가 | 있음 |
 | `legacy-modernize.yaml` | 레거시 모듈 현대화 | 있음 |
+| `mobile-app.yaml` | 모바일 앱 원스톱(iOS·Android). PRD → 화면·구조 설계 → 설계 승인 → 로직·화면 구현 → 인수 테스트 → 개인정보 검토 → 스토어 출시 패키지 → 출시 승인 → 최종 보고. 아래 "모바일 앱 원스톱" 참고 | 없음 |
 | `interactive.yaml` | 대화형 개발용(사람·에이전트·하네스 역할 하나씩). SOP 실행 목록에는 나오지 않는다 | — |
+
+## 모바일 앱 원스톱
+
+SOP 실행에서 **모바일 앱 원스톱 SOP** 를 고르면 PRD 부터 스토어 출시 준비까지 한 번에 진행한다. 사용자가 할 일은 목표를 적고, 두 번 승인하고, 마지막에 출시 가이드대로 버튼 몇 번 누르는 것이다.
+
+- **고르기만 하면 준비된다**: SOP 를 고르면 예시 목표(습관 체크 앱)가 채워지고, 권장 하네스 `모바일 앱 (Expo · React Native)` 이 자동으로 적용된다(하네스 버튼에 "SOP 권장" 으로 표시, X 로 되돌릴 수 있다). 직접 고른 하네스가 있으면 덮어쓰지 않는다. 프로젝트 설정에서 `모바일 앱` 아키텍처, `TypeScript (Expo · React Native)` 언어, `습관·기록 앱` 업종 템플릿으로 브리프를 채울 수도 있다.
+- **역할 10개**: Coordinator, Product Analyst, Mobile UX Designer, Mobile Architect, 승인자, Mobile Engineer, QA, Privacy & Security, Release Engineer, Harness.
+- **승인 두 번**: 구현 전에 요구사항·화면·구조 설계를, 마지막에 출시 패키지(출시 가이드, 스토어 등록 정보, 개인정보 설문 답, 기기 점검표)를 승인한다.
+- **결과물**: Expo(React Native) + TypeScript + expo-router 앱, 테스트된 로직(`src/domain`), `app.json`·`eas.json`, GitHub Actions CI(`.github/workflows/mobile-ci.yml`), 스토어 등록 정보(`store/metadata.json`, 스크린샷 목록), 개인정보처리방침과 스토어 설문 답(`docs/privacy.md`), 기기 점검표(`docs/qa.md`), 비개발자용 출시 가이드(`docs/release.md`), 최종 보고(`docs/delivery.md`).
+- **샌드박스에서 검증하는 것**: 로직(`.ts`)의 문법(Node 내장 TypeScript 파서, `파일:줄` 진단), `node --test` 테스트와 커버리지 80%, 출시 준비 테스트(`release.test.ts`: 번들 id, 버전, EAS 프로필, 스토어 글자 수 제한).
+- **사용자의 PC·CI 에서 검증하는 것**: 화면(`.tsx`)의 타입 검사(`npm run typecheck`), 실제 기기 실행(`npx expo start` → Expo Go), 빌드. 샌드박스에는 네트워크와 패키지가 없어 할 수 없다.
+
+배포는 어디까지 자동인가:
+
+- 에이전트는 빌드·서명·스토어 제출·push 를 하지 않는다. 하네스가 `eas build`, `eas submit`, `git push` 등을 막고, 스토어 인증 파일(`google-services.json` 등)은 읽고 쓰지 못한다.
+- 대신 사람이 자기 계정으로 짧게 끝낼 수 있게 모두 준비한다. 출시 가이드의 순서는 다음과 같다.
+  1. Expo·Apple·Google 계정을 준비하고, 저장소 시크릿 `EXPO_TOKEN` 을 등록한다.
+  2. 폰에서 먼저 확인한다.
+  3. `git tag v1.0.0 && git push --tags` 를 실행하면 CI 가 EAS 로 빌드하고 스토어에 제출한다.
+  4. 스토어 콘솔에서 심사를 제출한다.
 
 ## 스킬, 장기 메모리, 개선 제안
 
@@ -224,7 +247,8 @@ SOP 는 역할(그래프의 노드)과 단계(역할이 하는 일)로 이루어
 - **새 AI 엔진**: `engines.toml` 에 `[[engine]]` 항목 추가. 프롬프트를 표준 입력으로 받아 답을 표준 출력으로 내는 CLI 면 된다.
 - **새 SOP**: `sops/<id>.yaml` 추가. 역할(`roles`)이 그래프의 노드, 인수인계(`handoff`)와 검증(`verify`)이 엣지가 된다. 실제 AI 에게는 역할의 `description` 과 단계의 `goal` 이 지시가 되므로 구체적으로 적는다. 시뮬레이션도 쓰려면 `sops/<id>.sim.yaml` 대본을 함께 둔다.
 - **새 스킬**: `skills/<이름>/SKILL.md` 추가 후 SOP 단계의 `skills` 에 이름을 적는다.
-- **새 스택**: `templates/harness/<id>.toml` 추가. 하네스 생성기의 프리셋 목록에 나타난다.
+- **새 스택**: `templates/harness/<id>.toml` 추가. 하네스 생성기의 프리셋 목록에 나타난다. 수정 후 훅은 언어(`javascript`, `typescript` 등)별로 적고, JSX 파일은 `jsx`·`tsx` 항목이 있으면 그것을 쓴다(없으면 언어 항목). 의존성 없이 검사할 수 없으면 `tsx = []` 처럼 빈 목록으로 "검사 안 함" 을 명시한다.
+- **SOP 기본값**: SOP 파일의 `example_goal` 은 목표 칸에 미리 채울 예시, `harness_preset` 은 그 SOP 를 고르면 Studio 가 함께 적용할 하네스 프리셋이다.
 - **새 브리프 템플릿**: `templates/brief/industry/`, `architecture/`, `language/` 중 맞는 폴더에 `<id>.md` 추가. 프로젝트 설정 화면에 나타난다.
   - 머리말(`---` 사이)에 `name`, `description` 을 적는다. `summary`(한 줄 요약 예시)와 `harness`(하네스 프리셋 id)는 선택이다.
   - 본문은 `## PRD`, `## Design stack`, `## Architecture`, `## Coding convention` 중 채울 항목만 쓴다. 다른 제목은 오류로 처리한다. 항목 안의 소제목은 `###` 를 쓴다.
@@ -253,7 +277,7 @@ SOP 는 역할(그래프의 노드)과 단계(역할이 하는 일)로 이루어
 - SOP에서 **시뮬레이션 에이전트**를 선택하면 대본(`*.sim.yaml`)대로 행동한다. 실제 AI 실행은 엔진을 명시적으로 선택해야 하며, Studio에서 두 실행을 구분해 표시한다.
 - Docker Desktop 이 있는 이미지를 한동안 "없다"고 답하는 일이 있다(`docker images` 목록에는 보이는데 `docker image inspect` 는 `No such image`). 샌드박스 상태 확인은 10번까지(약 6초) 다시 물어보고, 그래도 없다고 하면 `docker image ls` 목록과 대조해 목록에 있으면 준비된 것으로 본다. 이 대조를 넣기 전에는 "이미지 없음"으로 판정해 Docker 테스트가 `SKIPPED` 로 건너뛰고 검증 스크립트가 시작하자마자 실패했다. 원인은 확인하지 못했고, 증상이 난 상태에서 이 대조가 통하는지도 아직 겪어 보지 못했다. 당시에는 `docker run --rm node:24-alpine node -v` 로 컨테이너를 한 번 실행한 뒤 다시 돌리니 정상으로 돌아왔다.
 - 시뮬레이션 대본이 없는 SOP(`app-delivery`)를 시뮬레이션으로 돌리면 단계마다 "(대본 없음)" 메시지만 남긴다.
-- SOP 재개는 같은 서버 프로세스 안에서만 된다. 실행 상태를 메모리에 두므로 서버를 다시 시작하면 멈춘 실행을 재개할 수 없다(작업 폴더와 감사 로그는 남는다). 실패로 끝난 실행도 재개할 수 없다.
+- SOP 재개는 같은 서버 프로세스 안에서만 된다. 실행 상태를 메모리에 두므로 서버를 다시 시작하면 멈춘 실행을 재개할 수 없다(작업 폴더와 감사 로그는 남는다).
 - 요구사항 ID 별 추적은 SOP 지시에 따라 에이전트가 문서(`docs/plan.md`, `docs/delivery.md` 등)에 적는 것이다. 각 요구사항이 충족됐는지를 코드가 판정하지는 않는다. 코드가 판정하는 것은 검증 훅과 완료 조건뿐이다.
 - 실행에 쓴 하네스 설정과 SOP 는 실행 시작 시 읽어 그 실행 동안 유지하지만, 어떤 버전이었는지를 따로 기록하지는 않는다(하네스는 이름만 기록).
 - Codex 어댑터는 호출 경로까지만 확인했다. 이 PC 에서는 Codex 설정의 모델이 ChatGPT 계정에서 지원되지 않아 실패한다.

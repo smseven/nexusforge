@@ -1,6 +1,7 @@
 id: legacy-modernize
 name: 레거시 현대화 SOP
 description: 기존 코드를 문서화하고, 동작을 테스트로 고정한 뒤 안전하게 리팩터링하는 절차
+example_goal: "가격 계산 모듈 현대화"
 roles:
   - id: orchestrator
     name: Orchestrator
