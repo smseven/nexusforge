@@ -587,3 +587,50 @@ console.log(JSON.stringify(report));
         assert!(exit.0, "{:?}", exit.1);
     }
 }
+
+#[tokio::test]
+async fn simulated_run_stops_between_steps_and_resumes_to_completion() {
+    let sop = load_sops(&root()).unwrap().into_iter().find(|s| s.id == "fullstack-feature").unwrap();
+    let run = Run::new(&sop.id, &data_dir("stop-resume")).unwrap();
+    let engine = Arc::new(Engine { pace_ms: 20, ..engine(Arc::new(SimulatedProvider::new(root()))) });
+    let task = tokio::spawn({
+        let (engine, run, sop) = (engine.clone(), run.clone(), sop.clone());
+        async move { engine.execute(run, sop, "슬러그".into()).await }
+    });
+    while !run.events().iter().any(|e| matches!(e.body, EventBody::StepStarted { .. })) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(run.request_stop());
+    task.await.unwrap();
+    assert_eq!(run.status(), RunStatus::Stopped);
+    let stopped_at = match &run.events().last().unwrap().body {
+        EventBody::RunStopped { step_id, .. } => step_id.clone(),
+        other => panic!("expected run.stopped, got {other:?}"),
+    };
+    assert_ne!(stopped_at, "", "the unfinished step is named");
+
+    let from = run.prepare_resume(&sop).unwrap();
+    assert_eq!(sop.steps[from].id, stopped_at);
+    let approver = {
+        let run = run.clone();
+        tokio::spawn(async move {
+            while run.status() == RunStatus::Running {
+                for e in run.events() {
+                    if let EventBody::ApprovalRequested { step_id, .. } = &e.body {
+                        run.resolve_approval(step_id, true);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    engine.resume(run.clone(), sop.clone(), "슬러그".into(), from).await;
+    approver.await.unwrap();
+    assert_eq!(run.status(), RunStatus::Completed);
+    let events = run.events();
+    for step in &sop.steps {
+        let done = events.iter().filter(|e| matches!(&e.body, EventBody::StepCompleted { step_id, .. } if step_id == &step.id)).count();
+        assert_eq!(done, 1, "step {} completes exactly once", step.id);
+    }
+    assert!(events.iter().any(|e| matches!(&e.body, EventBody::ExitChecked { met: true, .. })));
+}

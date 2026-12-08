@@ -8,8 +8,8 @@ export function elapsedTime(events: RunEvent[], interactive: boolean, now: numbe
   let started: number | null = null;
   let ms = 0;
   for (const event of events) {
-    const begins = interactive ? event.type === 'step.started' : event.type === 'run.started';
-    const ends = event.type === 'run.completed' || event.type === 'run.failed'
+    const begins = interactive ? event.type === 'step.started' : event.type === 'run.started' || event.type === 'run.resumed';
+    const ends = event.type === 'run.completed' || event.type === 'run.failed' || event.type === 'run.stopped'
       || (interactive && event.type === 'step.completed');
     if (begins && started === null) started = event.ts;
     if (ends && started !== null) {
@@ -33,7 +33,7 @@ export function ElapsedTime({ events, interactive }: { events: RunEvent[]; inter
   const text = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map((value) => String(value).padStart(2, '0')).join(':');
   return <span className="elapsed-time" role="timer" aria-label={`개발 경과 시간 ${text}`}
-    title={interactive ? '지시별 작업 시간의 합계입니다. 지시 사이 대기 시간은 제외합니다.' : '실행 시작부터의 경과 시간입니다. 사람 승인 대기를 포함합니다.'}>
+    title={interactive ? '지시별 작업 시간의 합계입니다. 지시 사이 대기 시간은 제외합니다.' : '실행 시간의 합계입니다. 사람 승인 대기를 포함하고, 멈춰 있던 시간은 제외합니다.'}>
     {interactive ? '누적 작업' : '실행 경과'} <b>{text}</b>
   </span>;
 }

@@ -312,6 +312,9 @@ select:focus-visible,
 .rs-failed {
   color: var(--red);
 }
+.rs-stopped {
+  color: var(--amber);
+}
 
 .main {
   display: grid;
@@ -373,6 +376,11 @@ select:focus-visible,
   background: rgba(111, 224, 160, 0.12);
   border: 1px solid rgba(111, 224, 160, 0.4);
   color: var(--green);
+}
+.banner-warn {
+  background: rgba(245, 193, 92, 0.12);
+  border: 1px solid rgba(245, 193, 92, 0.45);
+  color: var(--amber);
 }
 .banner-bad {
   background: rgba(255, 107, 122, 0.12);

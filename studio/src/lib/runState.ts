@@ -15,8 +15,10 @@ export interface RoleView {
 }
 
 export interface RunView {
-  status: 'idle' | 'running' | 'completed' | 'failed';
+  status: 'idle' | 'running' | 'completed' | 'failed' | 'stopped';
   harness: string | null;
+  /** 멈춘 실행에서 끝내지 못한 단계. 재개하면 여기부터 다시 한다. */
+  stoppedAt: string | null;
   failReason: string | null;
   roles: Record<string, RoleView>;
   steps: Record<string, StepStatus>;
@@ -42,6 +44,7 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
     status: 'idle',
     harness: null,
     failReason: null,
+    stoppedAt: null,
     roles: Object.fromEntries(sop.roles.map((r) => [r.id, emptyRole()])),
     steps: Object.fromEntries(sop.steps.map((s) => [s.id, 'pending' as StepStatus])),
     activeStep: null,
@@ -166,6 +169,19 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
       case 'run.completed':
         view.status = 'completed';
         view.activeStep = null;
+        break;
+      case 'run.stopped': {
+        view.status = 'stopped';
+        view.stoppedAt = e.stepId || null;
+        view.approval = null;
+        view.activeStep = null;
+        if (e.stepId) view.steps[e.stepId] = 'pending';
+        if (e.role) Object.assign(role(e.role), { status: 'idle', activity: '중단됨 · 재개하면 이 단계부터 다시 합니다', tone: 'warn' });
+        break;
+      }
+      case 'run.resumed':
+        view.status = 'running';
+        view.stoppedAt = null;
         break;
       case 'run.failed':
         view.status = 'failed';

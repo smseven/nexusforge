@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::checkpoint;
 use crate::config::HarnessConfig;
-use crate::engine::Run;
+use crate::engine::{Run, STOPPED_BY_USER};
 use crate::engines::ChatModel;
 use crate::guardrails;
 use crate::hooks;
@@ -130,6 +130,9 @@ impl ChatSession {
         let context: Vec<String> = run.events().iter().filter_map(|event| match &event.body {
             EventBody::AgentMessage { role, text, .. } => Some(format!("{role}: {text}")),
             EventBody::ApprovalResolved { approved, .. } => Some(format!("Human approval: {approved}")),
+            EventBody::RunStopped { step_id, .. } => Some(format!(
+                "Run stopped by the user during step '{step_id}' and later resumed. Files from that interrupted attempt may be incomplete: read and check them before relying on them."
+            )),
             _ => None,
         }).collect();
         let data = run.dir().parent().and_then(Path::parent).ok_or("데이터 경로가 없습니다")?;
@@ -354,12 +357,20 @@ Now reply with the next JSON object."#,
         let mut failures = 0u32;
 
         for _ in 0..MAX_ITERATIONS {
-            if self.cancel.load(Ordering::SeqCst) {
-                return Err("사용자가 중단했습니다".into());
+            if self.cancel.load(Ordering::SeqCst) || (self.sop_mode && run.stop_requested()) {
+                return Err(STOPPED_BY_USER.into());
             }
             let prompt = self.build_prompt(&workspace);
             let started = Instant::now();
-            let answer = self.model.complete(&prompt).await;
+            // SOP 중단 요청은 엔진 응답을 기다리지 않는다. future 를 버리면 CLI 프로세스도 종료된다(kill_on_drop).
+            let answer = if self.sop_mode {
+                tokio::select! {
+                    answer = self.model.complete(&prompt) => answer,
+                    _ = run.stopped() => return Err(STOPPED_BY_USER.into()),
+                }
+            } else {
+                self.model.complete(&prompt).await
+            };
             run.emit(EventBody::EngineCall {
                 step_id: sid.to_string(),
                 role: agent.clone(),

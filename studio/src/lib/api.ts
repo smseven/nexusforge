@@ -29,6 +29,8 @@ export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
   startRun: (sopId: string, goal: string, harnessToml?: string, engine?: string) =>
     request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine }),
+  stopRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/stop`, {}),
+  resumeRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/resume`, {}),
   approve: (runId: string, stepId: string, approved: boolean) =>
     request<{ ok: boolean }>(`/api/runs/${runId}/approval`, { stepId, approved }),
   startChat: (engine: string, harnessToml?: string) =>

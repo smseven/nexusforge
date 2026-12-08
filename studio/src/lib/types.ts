@@ -189,6 +189,8 @@ export type RunEventBody =
   | { type: 'memory.saved'; stepId: string; role: string; text: string }
   | { type: 'turn.failed'; stepId: string; role: string; reason: string }
   | { type: 'run.completed' }
-  | { type: 'run.failed'; reason: string };
+  | { type: 'run.failed'; reason: string }
+  | { type: 'run.stopped'; stepId: string; role: string }
+  | { type: 'run.resumed'; stepId: string; role: string };
 
 export type RunEvent = RunEventBody & { seq: number; ts: number; runId: string };

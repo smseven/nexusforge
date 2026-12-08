@@ -93,6 +93,18 @@ try {
   assert((await page.locator('.file-content').textContent()).length > 30);
   await page.screenshot({ path: '.nexus/studio-approval.png', fullPage: true });
   await page.getByRole('button', { name: /타임라인/ }).click();
+  // 승인 대기에서 멈춘 뒤 재개하면 같은 단계의 승인을 다시 요청해야 한다.
+  await page.getByRole('button', { name: '중단', exact: true }).click();
+  await page.locator('.run-status.rs-stopped').waitFor({ timeout: 30_000 });
+  assert.equal(await page.locator('.approval').count(), 0);
+  assert.equal(await page.locator('.st-pending').count(), 3);
+  const paused = await page.getByRole('timer').textContent();
+  await page.waitForTimeout(1200);
+  assert.equal(await page.getByRole('timer').textContent(), paused);
+  await page.screenshot({ path: '.nexus/studio-stopped.png', fullPage: true });
+  await page.getByRole('button', { name: '재개', exact: true }).click();
+  await page.locator('.approval').waitFor({ timeout: 30_000 });
+  assert.equal(await page.locator('.react-flow__node').count(), 4);
   await page.locator('.approval').getByRole('button', { name: '승인', exact: true }).click();
   await page.locator('.run-status.rs-completed').waitFor({ timeout: 300_000 });
   assert.notEqual(await page.getByRole('timer').textContent(), timerBefore);
@@ -111,7 +123,7 @@ try {
   await page.getByRole('button', { name: /square\.test\.mjs/ }).waitFor();
   await page.screenshot({ path: '.nexus/studio-chat.png', fullPage: true });
   assert.deepEqual(errors, []);
-  console.log('PASS: role graph, artifact review, human approval, completed timer freeze, real AI chat and output files; no browser errors.');
+  console.log('PASS: role graph, artifact review, stop and resume at approval, human approval, completed timer freeze, real AI chat and output files; no browser errors.');
 } finally {
   await browser?.close();
   server.kill();
