@@ -6,6 +6,7 @@ import { api, subscribe } from '@/lib/api';
 import { deriveRun, edgeId } from '@/lib/runState';
 import type { Bootstrap, HarnessConfig, RunEvent, SandboxStatus, SkillMeta } from '@/lib/types';
 
+import { Changes } from './Changes';
 import { Chat } from './Chat';
 import { ElapsedTime } from './ElapsedTime';
 import { Files } from './Files';
@@ -13,10 +14,11 @@ import { Graph, type Pulse } from './Graph';
 import { HarnessGenerator, type AppliedHarness } from './HarnessGenerator';
 import { Insights } from './Insights';
 import { Memory } from './Memory';
+import { ProjectBrief, assembleBrief, loadDraft, saveDraft, type ProjectBriefValue } from './ProjectBrief';
 import { Timeline } from './Timeline';
 
 type Mode = 'chat' | 'sop';
-type Tab = 'chat' | 'files' | 'timeline' | 'harness' | 'skills' | 'memory';
+type Tab = 'chat' | 'files' | 'changes' | 'timeline' | 'harness' | 'skills' | 'memory';
 
 const DEFAULT_GOAL: Record<string, string> = {
   'fullstack-feature': '게시글 URL 슬러그 생성 기능 추가',
@@ -133,6 +135,11 @@ export function Studio() {
   const [pulses, setPulses] = useState<Pulse[]>([]);
   const [sandbox, setSandbox] = useState<SandboxStatus | null>(null);
   const [pulling, setPulling] = useState(false);
+  // 작업 대상인 기존 저장소 경로. 비워 두면 빈 작업 폴더에서 시작한다.
+  const [repoPath, setRepoPath] = useState('');
+  // 프로젝트 설정에서 작성한 브리프. 적용하면 SOP 의 목표와 대화의 프로젝트 브리프가 된다.
+  const [brief, setBrief] = useState<ProjectBriefValue | null>(null);
+  const [briefOpen, setBriefOpen] = useState(false);
 
   // SOP 실행
   const [sopId, setSopId] = useState('');
@@ -280,8 +287,30 @@ export function Studio() {
   const changeSop = (id: string) => {
     resetSop();
     setSopId(id);
-    setGoal(DEFAULT_GOAL[id] ?? '');
+    // 브리프를 적용해 둔 동안에는 SOP 를 바꿔도 목표는 브리프다.
+    setGoal(brief ? assembleBrief(brief) : (DEFAULT_GOAL[id] ?? ''));
     setSelected(null);
+  };
+
+  const applyBrief = async (value: ProjectBriefValue, harnessPreset: string | null) => {
+    setBrief(value);
+    setGoal(assembleBrief(value));
+    saveDraft(value);
+    setBriefOpen(false);
+    if (!harnessPreset) return;
+    try {
+      const generated = await api.generate([harnessPreset], 'standard');
+      const name = boot?.harnessPresets.find((p) => p.id === harnessPreset)?.name ?? harnessPreset;
+      setApplied({ toml: generated.toml, label: `${name} · 표준`, config: generated.config });
+    } catch (e) {
+      setError(`하네스 프리셋을 적용하지 못했습니다: ${(e as Error).message}`);
+    }
+  };
+
+  const clearBrief = () => {
+    setBrief(null);
+    setGoal(DEFAULT_GOAL[sopId] ?? '');
+    setBriefOpen(false);
   };
 
   const startSop = async () => {
@@ -289,7 +318,8 @@ export function Studio() {
     resetSop();
     setTab('timeline');
     try {
-      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined);
+      const repo = repoPath.trim() || undefined;
+      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo);
       setRunId(runId);
       sopStream.current = subscribe(
         runId,
@@ -298,6 +328,7 @@ export function Studio() {
           pulse(event);
         },
         () => setError('서버와의 연결이 끊겼습니다. 실행 기록은 여기까지입니다.'),
+        repo !== undefined,
       );
     } catch (e) {
       setError((e as Error).message);
@@ -313,6 +344,7 @@ export function Studio() {
     setPulses([]);
     setError(null);
     setSelected(null);
+    setTab((t) => (t === 'changes' ? 'chat' : t));
   };
 
   const sendChat = async (text: string) => {
@@ -321,7 +353,12 @@ export function Studio() {
     try {
       let session = chat;
       if (!session) {
-        const created = await api.startChat(engineId, applied?.toml);
+        const created = await api.startChat(
+          engineId,
+          applied?.toml,
+          repoPath.trim() || undefined,
+          brief ? assembleBrief(brief) : undefined,
+        );
         session = { id: created.sessionId, workspace: created.workspace, harness: created.harness };
         setChat(session);
         chatStream.current = subscribe(
@@ -394,10 +431,15 @@ export function Studio() {
       )}
     </span>
   );
+  // 저장소를 연결한 실행에만 변경 탭이 생긴다. 여기서 변경을 확인하고 브랜치에 커밋한다.
+  const changesTab: { id: Tab; label: string; count?: number }[] = run.repo
+    ? [{ id: 'changes', label: '변경', count: run.commits.length || undefined }]
+    : [];
   const tabs: { id: Tab; label: string; count?: number }[] = isChat
     ? [
         { id: 'chat', label: '대화', count: turns || undefined },
         { id: 'files', label: '파일' },
+        ...changesTab,
         { id: 'timeline', label: '타임라인', count: events.length || undefined },
         { id: 'skills', label: '스킬', count: boot.skills.length },
         { id: 'memory', label: '메모리' },
@@ -406,9 +448,30 @@ export function Studio() {
     : [
         { id: 'timeline', label: '타임라인', count: events.length || undefined },
         { id: 'files', label: '산출물' },
+        ...changesTab,
         { id: 'harness', label: '하네스' },
         { id: 'skills', label: '스킬', count: boot.skills.length },
       ];
+  const activeRunId = isChat ? (chat?.id ?? null) : runId;
+  // 커밋 메시지의 기본값: SOP 는 목표, 대화는 첫 지시의 첫 줄.
+  const firstAsk = chatEvents.find((e) => e.type === 'chat.user');
+  const commitDefault = (isChat ? (firstAsk?.type === 'chat.user' ? firstAsk.text : '') : goal).split(/\r?\n/)[0].slice(0, 72);
+  const repoBadge = run.repo && (
+    <span className="badge-repo" title={`${run.repo.source} 의 ${run.repo.base.slice(0, 12)} 에서 가져온 작업 폴더입니다. 결과는 ${run.repo.branch} 브랜치로 돌려보냅니다.`}>
+      기존 저장소 · {run.repo.baseBranch ?? run.repo.base.slice(0, 8)} → {run.repo.branch}
+    </span>
+  );
+  const repoInput = (
+    <input
+      className="goal repo-input"
+      value={repoPath}
+      onChange={(e) => setRepoPath(e.target.value)}
+      placeholder="기존 저장소 경로 (선택)"
+      title="이 PC 의 git 저장소 경로를 적으면 그 저장소의 현재 커밋을 작업 폴더로 가져옵니다. 비워 두면 빈 폴더에서 시작합니다."
+      aria-label="기존 저장소 경로"
+      disabled={isChat ? chat !== null : running}
+    />
+  );
   // 대화가 시작된 뒤에는 그 대화에 묶인 엔진과 하네스를 바꿀 수 없다.
   const locked = isChat ? chat !== null : running;
 
@@ -452,6 +515,7 @@ export function Studio() {
                 </option>
               ))}
             </select>
+            {repoInput}
             <div className="workspace" title={chat?.workspace}>
               {chat ? (
                 <>
@@ -480,16 +544,33 @@ export function Studio() {
             </select>
             <input
               className="goal"
-              value={goal}
-              onChange={(e) => setGoal(e.target.value)}
+              value={brief ? brief.summary : goal}
+              onChange={(e) => !brief && setGoal(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && !running && goal.trim() && startSop()}
-              placeholder="무엇을 만들까요? 목표를 한 문장으로 적어 주세요"
+              placeholder="무엇을 만들까요? 한 문장으로 적거나, 프로젝트 설정에서 템플릿으로 작성하세요"
               disabled={running}
+              readOnly={brief !== null}
+              onClick={() => brief && !running && setBriefOpen(true)}
+              title={brief ? '프로젝트 설정에서 작성한 브리프가 목표로 전달됩니다. 눌러서 고칩니다.' : undefined}
               aria-label="목표"
             />
+            {repoInput}
           </>
         )}
 
+        <button
+          className={`btn harness-btn${brief ? ' is-applied' : ''}`}
+          onClick={() => setBriefOpen(true)}
+          disabled={locked}
+          title={
+            isChat && chat
+              ? '프로젝트 브리프는 대화를 시작할 때 정해집니다. 바꾸려면 새 대화를 시작하세요.'
+              : 'PRD, design stack, 아키텍처, 코딩 규칙을 업종·아키텍처·언어 템플릿으로 작성합니다.'
+          }
+        >
+          <span>프로젝트 설정</span>
+          {brief && <small>{brief.summary}</small>}
+        </button>
         <button
           className={`btn harness-btn${applied ? ' is-applied' : ''}`}
           onClick={() => setGeneratorOpen(true)}
@@ -542,6 +623,7 @@ export function Studio() {
               실제 AI 엔진 · 실제 하네스
             </span>
             {sandboxBadge}
+            {repoBadge}
             <p className="mode-note">{engine?.description ?? sop.description}</p>
             <span className={`run-status rs-${chatBusy ? 'running' : 'idle'}`}>{chatBusy ? '작업 중' : turns > 0 ? `지시 ${turns}건` : '대기'}</span>
           </>
@@ -551,6 +633,7 @@ export function Studio() {
               {sopEngine ? '실제 AI 역할자 · 실제 하네스' : '시뮬레이션 에이전트 · 실제 하네스'}
             </span>
             {sandboxBadge}
+            {repoBadge}
             <ol>
               {sop.steps.map((s, i) => (
                 <li key={s.id} className={`st-${run.steps[s.id]}`} title={sop.roles.find((r) => r.id === s.role)?.name}>
@@ -617,7 +700,17 @@ export function Studio() {
               onStop={() => chat && api.stopChat(chat.id).catch((e: Error) => setError(e.message))}
             />
           )}
-          {tab === 'files' && <Files runId={isChat ? chat?.id ?? null : runId} version={fileVersion} />}
+          {tab === 'files' && <Files runId={activeRunId} version={fileVersion} />}
+          {tab === 'changes' && run.repo && activeRunId && (
+            <Changes
+              key={activeRunId}
+              runId={activeRunId}
+              version={fileVersion * 1000 + run.commits.length}
+              busy={isChat ? chatBusy : running}
+              defaultMessage={commitDefault}
+              commits={run.commits}
+            />
+          )}
           {tab === 'timeline' && (
             <>
               {selectedRole && (
@@ -669,6 +762,17 @@ export function Studio() {
           defaultEngine={engineId}
           onClose={() => setInsightsOpen(false)}
           onApplied={reloadBoot}
+        />
+      )}
+      {briefOpen && (
+        <ProjectBrief
+          templates={boot.briefTemplates}
+          presets={boot.harnessPresets}
+          initial={brief ?? loadDraft()}
+          restored={brief === null && loadDraft() !== null}
+          onApply={applyBrief}
+          onClear={brief ? clearBrief : undefined}
+          onClose={() => setBriefOpen(false)}
         />
       )}
       {generatorOpen && (

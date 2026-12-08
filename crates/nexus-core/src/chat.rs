@@ -10,7 +10,6 @@ use std::time::Instant;
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 
-use crate::checkpoint;
 use crate::config::HarnessConfig;
 use crate::engine::{Run, STOPPED_BY_USER};
 use crate::engines::ChatModel;
@@ -30,7 +29,19 @@ const READ_LIMIT: usize = 8_000;
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Action {
     Say { text: String },
-    Read { path: String },
+    Read {
+        path: String,
+        /// 읽기 시작할 줄(1부터). 큰 파일을 나눠 읽을 때 쓴다.
+        #[serde(default)]
+        from: Option<usize>,
+    },
+    /// 파일에서 `find` 와 정확히 일치하는 한 곳을 `replace` 로 바꾼다. 큰 파일을 통째로 다시 쓰지 않기 위한 것.
+    Edit { path: String, find: String, replace: String },
+    /// 폴더 안의 항목을 본다. 파일이 많아 프롬프트의 목록이 접혀 있을 때 쓴다.
+    List {
+        #[serde(default)]
+        path: String,
+    },
     Write { path: String, content: String },
     Run { command: String },
     /// 스킬 본문을 불러온다(목록에는 이름과 설명만 실려 있다).
@@ -92,6 +103,86 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// `from` 번째 줄(1부터)에서 시작해 `READ_LIMIT` 문자 안에 들어가는 줄까지 잘라, 어디까지 보여 줬는지 함께 알려 준다.
+fn read_window(content: &str, from: Option<usize>) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let start = from.unwrap_or(1).max(1);
+    if start > total.max(1) {
+        return format!("(the file has only {total} lines)");
+    }
+    let mut shown = String::new();
+    let mut end = start - 1;
+    for line in lines.iter().skip(start - 1) {
+        if !shown.is_empty() && shown.chars().count() + line.chars().count() > READ_LIMIT {
+            break;
+        }
+        shown.push_str(line);
+        shown.push('\n');
+        end += 1;
+    }
+    if start == 1 && end >= total {
+        return shown;
+    }
+    let shown = clip(&shown, READ_LIMIT * 2);
+    if end >= total {
+        format!("{shown}(lines {start}-{end} of {total}; end of file)")
+    } else {
+        format!(
+            "{shown}(lines {start}-{end} of {total}. NOT the whole file: read again with \"from\": {} to continue. Change it with \"edit\", never with \"write\".)",
+            end + 1
+        )
+    }
+}
+
+/// 프롬프트에 싣는 파일 목록의 최대 줄 수
+const LISTING_LIMIT: usize = 250;
+
+/// `prefix` 폴더 아래의 파일을 `depth` 단계까지만 펼친 목록. 더 깊은 곳은 `폴더/ (N files)` 로 접는다.
+fn collapse(files: &[String], prefix: &str, depth: usize) -> Vec<String> {
+    let mut entries: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for file in files {
+        let Some(rest) = (if prefix.is_empty() { Some(file.as_str()) } else { file.strip_prefix(prefix) }) else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() <= depth {
+            entries.insert(file.clone(), 0);
+        } else {
+            *entries.entry(format!("{prefix}{}/", parts[..depth].join("/"))).or_insert(0) += 1;
+        }
+    }
+    entries.into_iter().map(|(path, count)| if count == 0 { path } else { format!("{path} ({count} files)") }).collect()
+}
+
+/// 프롬프트용 파일 목록. 한도를 넘으면 깊은 폴더부터 접고, `list` 행동으로 들여다보게 한다.
+fn file_listing(files: &[String]) -> String {
+    if files.is_empty() {
+        return "(empty)".into();
+    }
+    if files.len() <= LISTING_LIMIT {
+        return files.join("\n");
+    }
+    let mut lines = collapse(files, "", 1);
+    for depth in 2..=6 {
+        let deeper = collapse(files, "", depth);
+        if deeper.len() > LISTING_LIMIT {
+            break;
+        }
+        lines = deeper;
+    }
+    let hidden = lines.len().saturating_sub(LISTING_LIMIT);
+    lines.truncate(LISTING_LIMIT);
+    if hidden > 0 {
+        lines.push(format!("… ({hidden} more entries)"));
+    }
+    format!(
+        "{}\n({} files in total. Folders shown with a file count are collapsed: use the \"list\" action to look inside.)",
+        lines.join("\n"),
+        files.len()
+    )
+}
+
 fn join_or(items: &[String], empty: &str) -> String {
     if items.is_empty() {
         empty.to_string()
@@ -116,7 +207,15 @@ pub struct ChatSession {
     cancel: AtomicBool,
     turns: AtomicU32,
     sop_mode: bool,
+    /// 사용자가 대화를 시작할 때 정한 프로젝트 브리프(PRD, 스택, 아키텍처, 컨벤션). 프롬프트에 항상 실린다.
+    brief: Mutex<Option<String>>,
+    /// 이번 지시(SOP 에서는 이번 단계)에서 이미 한 행동의 한 줄 요약. 자세한 결과가 대화 기록에서
+    /// 밀려나도 이 목록은 남아, 같은 읽기와 명령을 되풀이하지 않게 한다.
+    done_log: Mutex<Vec<String>>,
 }
+
+/// 프롬프트에 싣는 "이미 한 행동" 목록의 최대 줄 수
+const DONE_LOG_LIMIT: usize = 80;
 
 impl ChatSession {
     /// SOP의 역할과 step id를 유지하면서 기존 읽기·쓰기·실행 하네스를 재사용한다.
@@ -143,6 +242,9 @@ impl ChatSession {
             transcript: Mutex::new(Vec::new()), busy: AtomicBool::new(true),
             cancel: AtomicBool::new(false), turns: AtomicU32::new(0),
             sop_mode: true,
+            // SOP 에서는 목표(PRD) 자체가 대화 기록의 고정 항목으로 실린다.
+            brief: Mutex::new(None),
+            done_log: Mutex::new(Vec::new()),
         };
         session.remember(format!(
             "PROJECT REQUIREMENTS AND DESIGN STACK:\n{goal}\nSOP: {}\nYour role: {} — {}\nRole responsibilities: {}\nCurrent step: {}\nStep acceptance criteria: {}\nEarlier role handoffs:\n{}\nComplete ONLY this step. Read earlier artifacts from the workspace before changing them. Write durable artifacts for downstream roles. Never claim completion without checking your work.",
@@ -160,6 +262,18 @@ impl ChatSession {
         skills: SkillRegistry,
         data_root: &Path,
     ) -> Result<Arc<Self>> {
+        Self::with_run(Run::new(&sop.id, data_root)?, sop, model, config, skills, data_root)
+    }
+
+    /// 이미 만든 실행(예: 기존 저장소를 연결한 실행)으로 대화를 시작한다.
+    pub fn with_run(
+        run: Arc<Run>,
+        sop: &Sop,
+        model: Arc<dyn ChatModel>,
+        config: HarnessConfig,
+        skills: SkillRegistry,
+        data_root: &Path,
+    ) -> Result<Arc<Self>> {
         let id_of = |kind: RoleKind| {
             sop.roles
                 .iter()
@@ -168,7 +282,7 @@ impl ChatSession {
                 .ok_or_else(|| anyhow!("대화형 SOP 에 {kind:?} 역할이 없습니다"))
         };
         Ok(Arc::new(Self {
-            run: Run::new(&sop.id, data_root)?,
+            run,
             model,
             config,
             skills,
@@ -182,7 +296,15 @@ impl ChatSession {
             cancel: AtomicBool::new(false),
             turns: AtomicU32::new(0),
             sop_mode: false,
+            brief: Mutex::new(None),
+            done_log: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// 이 대화의 프로젝트 브리프를 정한다. 대화 기록이 길어져도 프롬프트에서 빠지지 않는다.
+    pub fn set_brief(&self, text: &str) {
+        let text = text.trim();
+        *self.brief.lock().unwrap() = (!text.is_empty()).then(|| text.to_string());
     }
 
     pub fn engine_name(&self) -> &str {
@@ -215,9 +337,37 @@ impl ChatSession {
         }
     }
 
-    fn build_prompt(&self, workspace: &Path) -> String {
+    fn build_prompt(&self) -> String {
         let cfg = &self.config;
-        let files = checkpoint::list_files(workspace).unwrap_or_default();
+        let files = self.run.files().unwrap_or_default();
+        let repo = match self.run.repo() {
+            Some(link) => format!(
+                "\n## Existing repository\nThe workspace is a checkout of an existing git repository (base: {}{}). It is not an empty folder.\n- Read the relevant existing files before you change anything, and follow the conventions already in the code.\n- Keep changes focused on the request. Do not reformat or rewrite unrelated files.\n- A \"write\" replaces the whole file: read a file first and send back its full content with your change.\n- You cannot commit, switch branches or push. When you finish, the user reviews the diff and commits it to branch `{}`.\n",
+                link.base_branch.as_deref().map(|b| format!("{b} @ ")).unwrap_or_default(),
+                &link.base[..link.base.len().min(12)],
+                link.branch,
+            ),
+            None => String::new(),
+        };
+        let brief = match self.brief.lock().unwrap().as_deref() {
+            Some(text) => format!(
+                "\n## Project brief (written by the user: requirements, design stack, architecture and coding conventions. Follow it in everything you do, and say so when a request conflicts with it.)\n{text}\n"
+            ),
+            None => String::new(),
+        };
+        let done = {
+            let log = self.done_log.lock().unwrap();
+            if log.is_empty() {
+                String::new()
+            } else {
+                let skipped = log.len().saturating_sub(DONE_LOG_LIMIT);
+                format!(
+                    "\n## What you already did for this task (one line per action, oldest first)\nThe detailed results may have scrolled out of the conversation below, but these actions DID happen. Do not read the same file or run the same command again unless a file changed after it. When the work is done and the checks passed, finish with \"done\": true.\n{}{}\n",
+                    if skipped > 0 { format!("… ({skipped} earlier actions)\n") } else { String::new() },
+                    log[skipped..].join("\n"),
+                )
+            }
+        };
         let post_edit: Vec<String> =
             cfg.hooks.post_edit.iter().map(|(lang, cmds)| format!("{lang}: {}", cmds.join(" && "))).collect();
         let catalog: Vec<String> =
@@ -247,7 +397,10 @@ Reply with exactly ONE JSON object and nothing else (no prose, no code fences):
 
 Action types:
 - {{"type":"say","text":"..."}}  talk to the user, in the user's language. Keep it short and concrete.
-- {{"type":"read","path":"relative/path"}}  read a workspace file.
+- {{"type":"read","path":"relative/path"}}  read a workspace file. Long files come in parts: add "from": <line number> to continue.
+- {{"type":"edit","path":"relative/path","find":"exact existing text","replace":"new text"}}  change one place in an
+  existing file. "find" must match exactly once (include enough surrounding lines). Prefer this for existing files.
+- {{"type":"list","path":"relative/folder"}}  list what is inside a folder ("" for the workspace root).
 - {{"type":"write","path":"relative/path","content":"full file content"}}  create or overwrite a file.
 - {{"type":"run","command":"..."}}  run one shell command in the workspace.
 - {{"type":"skill","name":"..."}}  load the full text of a skill from the catalog below.
@@ -272,7 +425,7 @@ Rules:
 - Checks that run automatically after each write: {post_edit}
 - Completion check command: {pre_exit} (coverage: {coverage})
 - Commands run in: {runtime}
-
+{repo}{brief}
 ## Skill catalog (name: description)
 {catalog}
 
@@ -284,7 +437,7 @@ Rules:
 
 ## Workspace files
 {files}
-
+{done}
 ## Conversation so far (oldest first)
 {transcript}
 
@@ -304,7 +457,7 @@ Now reply with the next JSON object."#,
             catalog = if catalog.is_empty() { "(none)".to_string() } else { catalog.join("\n") },
             loaded = if loaded.is_empty() { "(none loaded yet)".to_string() } else { loaded.join("\n\n") },
             memory = if memory.is_empty() { "(empty)".to_string() } else { memory.join("\n") },
-            files = if files.is_empty() { "(empty)".to_string() } else { files.join("\n") },
+            files = file_listing(&files),
             transcript = self.transcript.lock().unwrap().join("\n\n"),
         )
     }
@@ -315,6 +468,8 @@ Now reply with the next JSON object."#,
         let sid = format!("t{}", self.turns.fetch_add(1, Ordering::SeqCst) + 1);
         let (human, agent, harness) = (self.human.clone(), self.agent.clone(), self.harness.clone());
         self.cancel.store(false, Ordering::SeqCst);
+        // 새 지시는 새 작업이다. 앞선 지시에서 한 행동 목록은 비운다.
+        self.done_log.lock().unwrap().clear();
 
         run.emit(EventBody::StepStarted { step_id: sid.clone(), role: agent.clone(), title: clip(&text, 60) });
         run.emit(EventBody::ChatUser { step_id: sid.clone(), role: human.clone(), text: text.clone() });
@@ -331,9 +486,8 @@ Now reply with the next JSON object."#,
             run.emit(EventBody::TurnFailed { step_id: sid.clone(), role: agent.clone(), reason });
         }
 
-        let workspace = run.workspace();
-        if let Ok((hash, files)) = checkpoint::hash_workspace(&workspace) {
-            let _ = checkpoint::snapshot(&workspace, &run.dir().join("checkpoints").join(&sid));
+        if let Ok((hash, files)) = run.checkpoint_hash() {
+            let _ = run.snapshot(&sid);
             run.emit(EventBody::CheckpointSaved { step_id: sid.clone(), role: harness, hash, files });
         }
         run.emit(EventBody::Handoff {
@@ -360,7 +514,7 @@ Now reply with the next JSON object."#,
             if self.cancel.load(Ordering::SeqCst) || (self.sop_mode && run.stop_requested()) {
                 return Err(STOPPED_BY_USER.into());
             }
-            let prompt = self.build_prompt(&workspace);
+            let prompt = self.build_prompt();
             let started = Instant::now();
             // SOP 중단 요청은 엔진 응답을 기다리지 않는다. future 를 버리면 CLI 프로세스도 종료된다(kill_on_drop).
             let answer = if self.sop_mode {
@@ -393,7 +547,7 @@ Now reply with the next JSON object."#,
                     Action::Say { text } => {
                         run.emit(EventBody::AgentMessage { step_id: sid.to_string(), role: agent.clone(), text });
                     }
-                    Action::Read { path } => {
+                    Action::Read { path, from } => {
                         if let Some(v) = guardrails::check_path(cfg, &path) {
                             results.push(format!("read {path} -> BLOCKED ({}): {}", v.rule, v.detail));
                             action_failed = true;
@@ -414,12 +568,125 @@ Now reply with the next JSON object."#,
                                     path: path.clone(),
                                     bytes: content.len(),
                                 });
-                                results.push(format!("read {path} ->\n{}", clip(&content, READ_LIMIT)));
+                                results.push(format!("read {path} ->\n{}", read_window(&content, from)));
                             }
                             Err(e) => { action_failed = true; results.push(format!("read {path} -> ERROR: {e}")); },
                         }
                     }
+                    Action::List { path } => {
+                        let dir = path.trim().trim_end_matches('/').trim_start_matches("./");
+                        let dir = if dir == "." { "" } else { dir };
+                        if let Some(v) = (!dir.is_empty()).then(|| guardrails::check_path(cfg, dir)).flatten() {
+                            results.push(format!("list {path} -> BLOCKED ({}): {}", v.rule, v.detail));
+                            action_failed = true;
+                            run.emit(EventBody::GuardrailBlocked {
+                                step_id: sid.to_string(),
+                                role: agent.clone(),
+                                rule: v.rule,
+                                target: path,
+                                detail: v.detail,
+                            });
+                            continue;
+                        }
+                        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+                        let mut entries = collapse(&run.files().unwrap_or_default(), &prefix, 1);
+                        if entries.is_empty() {
+                            action_failed = true;
+                            results.push(format!("list {path} -> ERROR: no such folder, or it has no files"));
+                            continue;
+                        }
+                        let hidden = entries.len().saturating_sub(LISTING_LIMIT);
+                        entries.truncate(LISTING_LIMIT);
+                        if hidden > 0 {
+                            entries.push(format!("… ({hidden} more entries)"));
+                        }
+                        let listing = entries.join("\n");
+                        run.emit(EventBody::ToolRead {
+                            step_id: sid.to_string(),
+                            role: agent.clone(),
+                            path: if prefix.is_empty() { "./".to_string() } else { prefix },
+                            bytes: listing.len(),
+                        });
+                        results.push(format!("list {} ->\n{listing}", if dir.is_empty() { "(root)" } else { dir }));
+                    }
+                    Action::Edit { path, find, replace } => {
+                        if let Some(v) = guardrails::check_path(cfg, &path) {
+                            results.push(format!("edit {path} -> BLOCKED ({}): {}", v.rule, v.detail));
+                            action_failed = true;
+                            run.emit(EventBody::GuardrailBlocked {
+                                step_id: sid.to_string(),
+                                role: agent.clone(),
+                                rule: v.rule,
+                                target: path,
+                                detail: v.detail,
+                            });
+                            continue;
+                        }
+                        let target = workspace.join(&path);
+                        let current = match std::fs::read_to_string(&target) {
+                            Ok(text) => text,
+                            Err(e) => {
+                                action_failed = true;
+                                results.push(format!("edit {path} -> ERROR: {e}"));
+                                continue;
+                            }
+                        };
+                        // 읽기 결과는 줄 끝을 LF 로 보여 주므로, CRLF 파일이면 찾을 문자열도 CRLF 로 맞춘다.
+                        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+                        let (find, replace) = if !current.contains(find.as_str()) && current.contains("\r\n") {
+                            (crlf(&find), crlf(&replace))
+                        } else {
+                            (find, replace)
+                        };
+                        let matches = if find.is_empty() { 0 } else { current.matches(find.as_str()).count() };
+                        if matches != 1 {
+                            action_failed = true;
+                            results.push(format!(
+                                "edit {path} -> ERROR: \"find\" matched {matches} places; it must match exactly once. Read the file and copy the exact text, with enough surrounding lines to be unique."
+                            ));
+                            continue;
+                        }
+                        let content = current.replacen(find.as_str(), &replace, 1);
+                        // 바뀐 뒤의 전체 내용으로 쓰기 검사(시크릿 스캔 포함)를 한다.
+                        if let Some(v) = guardrails::check_write(cfg, &path, &content) {
+                            results.push(format!("edit {path} -> BLOCKED ({}): {}", v.rule, v.detail));
+                            action_failed = true;
+                            run.emit(EventBody::GuardrailBlocked {
+                                step_id: sid.to_string(),
+                                role: agent.clone(),
+                                rule: v.rule,
+                                target: path,
+                                detail: v.detail,
+                            });
+                            continue;
+                        }
+                        match std::fs::write(&target, &content) {
+                            Ok(()) => {
+                                run.emit(EventBody::ToolWrite {
+                                    step_id: sid.to_string(),
+                                    role: agent.clone(),
+                                    path: path.clone(),
+                                    bytes: content.len(),
+                                });
+                                results.push(format!("edit {path} -> ok"));
+                                if !written.contains(&path) {
+                                    written.push(path);
+                                }
+                            }
+                            Err(e) => { action_failed = true; results.push(format!("edit {path} -> ERROR: {e}")); },
+                        }
+                    }
                     Action::Write { path, content } => {
+                        // 기존 저장소의 큰 파일은 일부만 읽은 채 통째로 덮어쓰면 잘린다. 부분 수정만 허용한다.
+                        let oversized = run.repo().is_some()
+                            && std::fs::read_to_string(workspace.join(&path)).is_ok_and(|old| old.chars().count() > READ_LIMIT);
+                        if oversized && guardrails::check_path(cfg, &path).is_none() {
+                            action_failed = true;
+                            results.push(format!(
+                                "write {path} -> ERROR: this existing file is too long to rewrite whole. Use \"edit\" to change the parts you need."
+                            ));
+                            continue;
+                        }
                         if let Some(v) = guardrails::check_write(cfg, &path, &content) {
                             results.push(format!("write {path} -> BLOCKED ({}): {}", v.rule, v.detail));
                             action_failed = true;
@@ -517,7 +784,7 @@ Now reply with the next JSON object."#,
                     kind: HandoffKind::Verify,
                 });
                 let mut hook = hooks::run_post_edit(cfg, sid, &workspace, &written).await;
-                hook.result.checkpoint_hash = checkpoint::hash_workspace(&workspace).map(|h| h.0).unwrap_or_default();
+                hook.result.checkpoint_hash = run.checkpoint_hash().map(|h| h.0).unwrap_or_default();
                 let passed = hook.result.passed;
                 let diagnostics = hook.result.diagnostics.clone();
                 let checked = !hook.result.commands.is_empty();
@@ -558,6 +825,11 @@ Now reply with the next JSON object."#,
             }
 
             let had_results = !results.is_empty();
+            {
+                // 결과의 첫 줄만 남긴다: "read docs/plan.md ->", "run `node --test` -> exit Some(0)", "checks -> PASSED".
+                let mut log = self.done_log.lock().unwrap();
+                log.extend(results.iter().filter_map(|r| r.lines().next()).map(|l| l.trim_end_matches("->").trim_end().chars().take(160).collect::<String>()));
+            }
             if had_results {
                 self.remember(format!("RESULTS:\n{}", results.join("\n")));
             }

@@ -1,4 +1,4 @@
-import type { ExitItem, HandoffKind, RunEvent, Sop } from './types';
+import type { ExitItem, HandoffKind, RepoLink, RunEvent, Sop } from './types';
 
 export type RoleStatus = 'idle' | 'active' | 'waiting' | 'done' | 'failed';
 export type StepStatus = 'pending' | 'active' | 'done' | 'failed';
@@ -26,6 +26,10 @@ export interface RunView {
   approval: { stepId: string; role: string; summary: string } | null;
   exit: { met: boolean; items: ExitItem[] } | null;
   loadedSkills: string[];
+  /** 작업 폴더가 기존 저장소에서 온 것이면 그 저장소 */
+  repo: RepoLink | null;
+  /** 이 실행에서 결과 브랜치에 올린 커밋(오래된 것부터) */
+  commits: { commit: string; files: number; message: string }[];
 }
 
 const emptyRole = (): RoleView => ({
@@ -51,6 +55,8 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
     approval: null,
     exit: null,
     loadedSkills: [],
+    repo: null,
+    commits: [],
   };
   const role = (id: string) => (view.roles[id] ??= emptyRole());
   const harnessId = sop.roles.find((r) => r.kind === 'harness')?.id;
@@ -182,6 +188,12 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
       case 'run.resumed':
         view.status = 'running';
         view.stoppedAt = null;
+        break;
+      case 'repo.attached':
+        view.repo = { source: e.source, base: e.base, baseBranch: e.baseBranch, branch: e.branch, dirty: e.dirty };
+        break;
+      case 'repo.committed':
+        view.commits.push({ commit: e.commit, files: e.files, message: e.message });
         break;
       case 'run.failed':
         view.status = 'failed';

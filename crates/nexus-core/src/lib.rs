@@ -1,5 +1,6 @@
 //! NexusForge 코어: SOP 오케스트레이터 + 결정론적 하네스 + 동적 스킬.
 
+pub mod brief;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
@@ -12,6 +13,7 @@ pub mod insights;
 pub mod memory;
 pub mod model;
 pub mod provider;
+pub mod repo;
 pub mod sandbox;
 pub mod skills;
 pub mod sop;

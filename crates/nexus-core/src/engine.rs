@@ -14,6 +14,7 @@ use crate::guardrails;
 use crate::hooks;
 use crate::model::*;
 use crate::provider::{AgentAction, AgentProvider, StepContext};
+use crate::repo::{self, RepoLink};
 use crate::skills::{Skill, SkillRegistry};
 
 struct RunInner {
@@ -31,6 +32,8 @@ pub struct Run {
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     /// 사용자의 중단 요청. 엔진은 안전한 지점(단계 사이, 승인 대기, 엔진 호출 대기)에서 이를 보고 멈춘다.
     stop: watch::Sender<bool>,
+    /// 작업 폴더가 기존 저장소의 worktree 이면 그 저장소. 없으면 빈 폴더에서 시작한 실행이다.
+    repo: Option<RepoLink>,
 }
 
 /// 중단 요청 때문에 단계를 끝내지 못했을 때 쓰는 사유. 실패와 구분하는 데는 `Run::stop_requested` 를 쓴다.
@@ -41,8 +44,36 @@ impl Run {
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let dir = data_root.join("runs").join(&id);
         std::fs::create_dir_all(dir.join("workspace"))?;
+        Ok(Self::build(id, sop_id, dir, None))
+    }
+
+    /// 기존 git 저장소의 현재 커밋을 작업 폴더로 꺼내 실행을 만든다. 원본 작업 트리는 건드리지 않는다.
+    pub fn with_repo(sop_id: &str, data_root: &Path, source: &Path) -> anyhow::Result<Arc<Self>> {
+        let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let dir = data_root.join("runs").join(&id);
+        std::fs::create_dir_all(&dir)?;
+        let link = match repo::attach(source, &dir, &id) {
+            Ok(link) => link,
+            Err(e) => {
+                // 방금 만든 빈 기록 폴더만 지운다.
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        };
+        let run = Self::build(id, sop_id, dir, Some(link.clone()));
+        run.emit(EventBody::RepoAttached {
+            source: link.source,
+            base: link.base,
+            base_branch: link.base_branch,
+            branch: link.branch,
+            dirty: link.dirty,
+        });
+        Ok(run)
+    }
+
+    fn build(id: String, sop_id: &str, dir: PathBuf, repo: Option<RepoLink>) -> Arc<Self> {
         let (tx, _) = broadcast::channel(1024);
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             id,
             sop_id: sop_id.to_string(),
             dir,
@@ -50,7 +81,40 @@ impl Run {
             tx,
             approvals: Mutex::new(HashMap::new()),
             stop: watch::Sender::new(false),
-        }))
+            repo,
+        })
+    }
+
+    pub fn repo(&self) -> Option<&RepoLink> {
+        self.repo.as_ref()
+    }
+
+    /// 작업 폴더의 파일 목록. 저장소를 연결했으면 `.gitignore` 로 무시되는 파일은 빠진다.
+    pub fn files(&self) -> anyhow::Result<Vec<String>> {
+        match &self.repo {
+            Some(repo) => repo.files(&self.workspace()),
+            None => checkpoint::list_files(&self.workspace()),
+        }
+    }
+
+    /// (작업 폴더 내용의 해시, 파일 수). 저장소를 연결했으면 파일 수는 가져온 뒤 바뀐 파일 수다.
+    pub fn checkpoint_hash(&self) -> anyhow::Result<(String, usize)> {
+        match &self.repo {
+            Some(repo) => repo.checkpoint(&self.workspace()),
+            None => checkpoint::hash_workspace(&self.workspace()),
+        }
+    }
+
+    /// 작업 폴더를 `checkpoints/<name>` 에 남긴다. 저장소를 연결했으면 바뀐 파일만 남긴다.
+    pub fn snapshot(&self, name: &str) -> anyhow::Result<()> {
+        let dest = self.dir.join("checkpoints").join(name);
+        match &self.repo {
+            Some(repo) => {
+                let workspace = self.workspace();
+                checkpoint::snapshot_files(&workspace, &repo.changed_paths(&workspace)?, &dest)
+            }
+            None => checkpoint::snapshot(&self.workspace(), &dest),
+        }
     }
 
     /// 이 실행의 기록 폴더 (작업공간, 체크포인트, 감사 로그의 부모)
@@ -268,7 +332,7 @@ impl Engine {
                 }
                 Some(Gate::Exit) => {
                     let mut hook = hooks::run_pre_exit(&self.config, &sid, &workspace).await;
-                    let (hash, _) = checkpoint::hash_workspace(&workspace).map_err(|e| e.to_string())?;
+                    let (hash, _) = run.checkpoint_hash().map_err(|e| e.to_string())?;
                     let criteria = &self.config.exit_criteria;
                     let mut items = Vec::new();
                     if criteria.require_hooks_pass {
@@ -314,8 +378,8 @@ impl Engine {
                     let attempts = self.agent_step(run, sop, step, role, goal, &loaded, &workspace, max_retries).await?;
                     worst_attempts = worst_attempts.max(attempts.0);
                     hooks_ok &= attempts.1;
-                    let (hash, files) = checkpoint::hash_workspace(&workspace).map_err(|e| e.to_string())?;
-                    let _ = checkpoint::snapshot(&workspace, &run.dir.join("checkpoints").join(&sid));
+                    let (hash, files) = run.checkpoint_hash().map_err(|e| e.to_string())?;
+                    let _ = run.snapshot(&sid);
                     run.emit(EventBody::CheckpointSaved { step_id: sid.clone(), role: rid.clone(), hash, files });
                 }
             }
@@ -438,7 +502,7 @@ impl Engine {
             });
             self.pace().await;
             let mut hook = hooks::run_post_edit(&self.config, &sid, workspace, &written).await;
-            hook.result.checkpoint_hash = checkpoint::hash_workspace(workspace).map(|h| h.0).unwrap_or_default();
+            hook.result.checkpoint_hash = run.checkpoint_hash().map(|h| h.0).unwrap_or_default();
             let passed = hook.result.passed;
             feedback = hook.result.diagnostics.clone();
             run.emit(EventBody::HookResult {

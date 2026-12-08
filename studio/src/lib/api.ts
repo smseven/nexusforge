@@ -1,9 +1,11 @@
 import type {
   Bootstrap,
+  Committed,
   Generated,
   InsightStats,
   MemoryEntry,
   Proposal,
+  RepoChanges,
   RunEvent,
   SandboxStatus,
   WorkspaceFile,
@@ -27,17 +29,22 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
-  startRun: (sopId: string, goal: string, harnessToml?: string, engine?: string) =>
-    request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine }),
+  startRun: (sopId: string, goal: string, harnessToml?: string, engine?: string, repoPath?: string) =>
+    request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine, repoPath }),
   stopRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/stop`, {}),
   resumeRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/resume`, {}),
   approve: (runId: string, stepId: string, approved: boolean) =>
     request<{ ok: boolean }>(`/api/runs/${runId}/approval`, { stepId, approved }),
-  startChat: (engine: string, harnessToml?: string) =>
+  startChat: (engine: string, harnessToml?: string, repoPath?: string, brief?: string) =>
     request<{ sessionId: string; engine: string; harness: string; workspace: string }>('/api/chat', {
       engine,
       harnessToml,
+      repoPath,
+      brief,
     }),
+  changes: (runId: string) => request<RepoChanges>(`/api/runs/${runId}/changes`),
+  commit: (runId: string, message: string, tree: string) =>
+    request<Committed>(`/api/runs/${runId}/commit`, { message, tree }),
   sendMessage: (sessionId: string, text: string) =>
     request<{ ok: boolean }>(`/api/chat/${sessionId}/messages`, { text }),
   stopChat: (sessionId: string) => request<{ ok: boolean }>(`/api/chat/${sessionId}/stop`, {}),
@@ -63,13 +70,21 @@ export const api = {
     request<{ path: string }>('/api/harness/save', { path, toml, overwrite }),
 };
 
-/** 실행 이벤트를 구독한다. 실행이 끝나면 스스로 닫는다. 돌려주는 함수로 직접 닫을 수도 있다. */
-export function subscribe(runId: string, onEvent: (e: RunEvent) => void, onError: () => void): () => void {
+/**
+ * 실행 이벤트를 구독한다. 실행이 끝나면 스스로 닫는다. 돌려주는 함수로 직접 닫을 수도 있다.
+ * `keepOpen` 이면 끝난 뒤에도 열어 둔다(저장소를 연결한 실행은 끝난 뒤에 커밋 이벤트가 온다).
+ */
+export function subscribe(
+  runId: string,
+  onEvent: (e: RunEvent) => void,
+  onError: () => void,
+  keepOpen = false,
+): () => void {
   const source = new EventSource(`${BASE}/api/runs/${runId}/events`);
   source.onmessage = (m) => {
     const event = JSON.parse(m.data) as RunEvent;
     onEvent(event);
-    if (event.type === 'run.completed' || event.type === 'run.failed') {
+    if (!keepOpen && (event.type === 'run.completed' || event.type === 'run.failed')) {
       source.close();
     }
   };

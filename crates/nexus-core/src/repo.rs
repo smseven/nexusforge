@@ -1,0 +1,338 @@
+//! 기존 git 저장소를 작업 폴더로 연결하고, 결과를 브랜치로 돌려보낸다.
+//!
+//! - 가져오기: 원본 저장소의 현재 커밋을 분리된(detached) worktree 로 꺼낸다. 원본 작업 트리와
+//!   현재 브랜치는 건드리지 않는다.
+//! - 돌려보내기: 사람이 변경 내용을 확인하고 요청했을 때만 worktree 에서 커밋하고, 원본 저장소의
+//!   `nexus/<실행 id>` 브랜치가 그 커밋을 가리키게 한다. push 와 병합은 사람이 한다.
+//!
+//! 여기서 실행하는 git 은 하네스 자신의 동작이다. 인자는 모두 고정돼 있고 셸을 거치지 않으며,
+//! 에이전트가 고친 스크립트가 호스트에서 실행되지 않도록 저장소의 git 훅을 끈다.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+
+use crate::config::HarnessConfig;
+
+/// 화면에 싣는 diff 의 최대 크기(바이트)
+const DIFF_LIMIT: usize = 200_000;
+
+/// 저장소를 연결한 실행에서 에이전트가 쓸 수 없는 git 명령. 커밋과 브랜치 조작은 하네스만 한다.
+const AGENT_BLOCKED_GIT: [&str; 14] = [
+    "git commit",
+    "git push",
+    "git reset",
+    "git checkout",
+    "git switch",
+    "git branch",
+    "git worktree",
+    "git config",
+    "git remote",
+    "git merge",
+    "git rebase",
+    "git stash",
+    "git tag",
+    "git update-ref",
+];
+
+/// 실행에 연결된 저장소
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoLink {
+    /// 원본 저장소의 최상위 폴더
+    pub source: String,
+    /// 가져온 시점의 커밋
+    pub base: String,
+    /// 가져온 시점에 원본이 있던 브랜치. 분리된 HEAD 였으면 없다.
+    pub base_branch: Option<String>,
+    /// 결과를 돌려보낼 브랜치
+    pub branch: String,
+    /// 가져온 시점에 원본 작업 트리에 있던 커밋되지 않은 변경 수. 작업 폴더에는 들어 있지 않다.
+    pub dirty: usize,
+    /// 비어 있는 폴더. git 의 훅 경로로 지정해 저장소의 훅을 끈다.
+    #[serde(skip)]
+    hooks_off: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangedFile {
+    pub path: String,
+    /// git 의 상태 글자: A(추가), M(수정), D(삭제), T(종류 변경)
+    pub status: String,
+}
+
+/// 아직 커밋하지 않은 변경
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Changes {
+    pub files: Vec<ChangedFile>,
+    pub diff: String,
+    pub truncated: bool,
+    /// 지금 작업 폴더 내용의 식별자. 커밋을 요청할 때 그대로 돌려보내, 확인한 내용과 커밋할 내용이 같은지 검사한다.
+    pub tree: String,
+    /// 작업 폴더의 현재 커밋
+    pub head: String,
+    /// 이 실행에서 이미 커밋한 것이 있는지
+    pub committed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Committed {
+    pub branch: String,
+    pub commit: String,
+    pub files: usize,
+}
+
+fn git(dir: &Path, hooks_off: Option<&Path>) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir);
+    if let Some(dir) = hooks_off {
+        c.arg("-c").arg(format!("core.hooksPath={}", dir.display()));
+    }
+    c.args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]);
+    c.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
+/// 명령을 실행하고 표준 출력을 돌려준다. 실패하면 git 이 낸 메시지를 오류로 돌려준다.
+fn output(mut cmd: Command) -> Result<String> {
+    let out = cmd.output().context("git 을 실행하지 못했습니다. git 이 설치돼 있는지 확인하세요")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("{}", err.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn line(cmd: Command) -> Result<String> {
+    Ok(output(cmd)?.trim().to_string())
+}
+
+/// 종료 코드로 답하는 명령(예/아니오)
+fn succeeds(mut cmd: Command) -> bool {
+    cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// `source` 저장소의 현재 커밋을 `run_dir/workspace` 에 worktree 로 꺼낸다.
+pub fn attach(source: &Path, run_dir: &Path, run_id: &str) -> Result<RepoLink> {
+    if !source.is_dir() {
+        bail!("저장소 폴더를 찾을 수 없습니다: {}", source.display());
+    }
+    let mut cmd = git(source, None);
+    cmd.args(["rev-parse", "--show-toplevel"]);
+    let top = line(cmd).map_err(|_| anyhow!("git 저장소가 아닙니다: {}", source.display()))?;
+    let top_dir = PathBuf::from(&top);
+    // 하위 폴더를 주면 바깥 저장소 전체가 조용히 연결된다. 무엇을 가져오는지 분명하도록 최상위 폴더만 받는다.
+    let same = match (std::fs::canonicalize(source), std::fs::canonicalize(&top_dir)) {
+        (Ok(given), Ok(found)) => given == found,
+        _ => false,
+    };
+    if !same {
+        bail!("저장소의 최상위 폴더를 지정하세요. '{}' 은(는) 저장소 '{top}' 의 하위 폴더입니다", source.display());
+    }
+
+    let mut cmd = git(&top_dir, None);
+    cmd.args(["rev-parse", "--verify", "HEAD"]);
+    let base = line(cmd).map_err(|_| anyhow!("저장소에 커밋이 하나도 없습니다. 먼저 커밋을 만드세요"))?;
+
+    let mut cmd = git(&top_dir, None);
+    cmd.args(["symbolic-ref", "--short", "-q", "HEAD"]);
+    let base_branch = line(cmd).ok().filter(|b| !b.is_empty());
+
+    let mut cmd = git(&top_dir, None);
+    cmd.args(["status", "--porcelain"]);
+    let dirty = output(cmd)?.lines().filter(|l| !l.trim().is_empty()).count();
+
+    let hooks_off = run_dir.join("git-hooks-off");
+    std::fs::create_dir_all(&hooks_off)?;
+    let mut cmd = git(&top_dir, Some(&hooks_off));
+    cmd.args(["worktree", "add", "--detach"]).arg(run_dir.join("workspace")).arg(&base);
+    output(cmd).context("저장소를 작업 폴더로 꺼내지 못했습니다")?;
+
+    Ok(RepoLink { source: top, base, base_branch, branch: format!("nexus/{run_id}"), dirty, hooks_off })
+}
+
+/// 저장소를 연결한 실행의 하네스 설정에 반드시 있어야 하는 규칙을 더한다.
+/// `.git` 은 읽기·쓰기 모두 막고, 커밋·브랜치를 바꾸는 git 명령을 차단 목록에 넣는다.
+pub fn harden(config: &mut HarnessConfig) {
+    let guard = &mut config.guardrails;
+    if !guard.blocked_paths.iter().any(|p| p.eq_ignore_ascii_case(".git")) {
+        guard.blocked_paths.push(".git".into());
+    }
+    for command in AGENT_BLOCKED_GIT {
+        if !guard.blocked_commands.iter().any(|c| c.eq_ignore_ascii_case(command)) {
+            guard.blocked_commands.push(command.into());
+        }
+    }
+}
+
+impl RepoLink {
+    fn git(&self, workspace: &Path) -> Command {
+        git(workspace, Some(&self.hooks_off))
+    }
+
+    /// 작업 폴더의 파일 목록. `.gitignore` 로 무시되는 파일(의존성, 빌드 산출물)은 빠진다.
+    pub fn files(&self, workspace: &Path) -> Result<Vec<String>> {
+        let mut cmd = self.git(workspace);
+        cmd.args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+        let mut files: Vec<String> = output(cmd)?
+            .split('\0')
+            .filter(|p| !p.is_empty() && workspace.join(p).is_file())
+            .map(String::from)
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
+    /// 작업 폴더의 변경을 모두 스테이징하고 그 내용의 식별자(tree)를 돌려준다.
+    fn stage(&self, workspace: &Path) -> Result<String> {
+        let mut cmd = self.git(workspace);
+        cmd.args(["add", "-A"]);
+        output(cmd)?;
+        let mut cmd = self.git(workspace);
+        cmd.arg("write-tree");
+        line(cmd)
+    }
+
+    fn head(&self, workspace: &Path) -> Result<String> {
+        let mut cmd = self.git(workspace);
+        cmd.args(["rev-parse", "HEAD"]);
+        line(cmd)
+    }
+
+    /// 스테이징된 내용과 `against` 커밋의 차이(파일 단위)
+    fn changed_since(&self, workspace: &Path, against: &str) -> Result<Vec<ChangedFile>> {
+        let mut cmd = self.git(workspace);
+        cmd.args(["diff", "--cached", "--no-renames", "--name-status", "-z", against]);
+        let text = output(cmd)?;
+        let mut parts = text.split('\0').filter(|p| !p.is_empty());
+        let mut files = Vec::new();
+        while let (Some(status), Some(path)) = (parts.next(), parts.next()) {
+            files.push(ChangedFile { path: path.to_string(), status: status.chars().take(1).collect() });
+        }
+        Ok(files)
+    }
+
+    /// 체크포인트용: (작업 폴더 내용의 해시 앞 12자리, 가져온 뒤 바뀐 파일 수)
+    pub fn checkpoint(&self, workspace: &Path) -> Result<(String, usize)> {
+        let tree = self.stage(workspace)?;
+        let changed = self.changed_since(workspace, &self.base)?.len();
+        Ok((tree.chars().take(12).collect(), changed))
+    }
+
+    /// 가져온 뒤 바뀐 파일 중 지금 있는 것(삭제된 것 제외)
+    pub fn changed_paths(&self, workspace: &Path) -> Result<Vec<String>> {
+        self.stage(workspace)?;
+        Ok(self
+            .changed_since(workspace, &self.base)?
+            .into_iter()
+            .filter(|f| f.status != "D")
+            .map(|f| f.path)
+            .collect())
+    }
+
+    /// 아직 커밋하지 않은 변경과 그 diff
+    pub fn changes(&self, workspace: &Path) -> Result<Changes> {
+        let tree = self.stage(workspace)?;
+        let head = self.head(workspace)?;
+        let files = self.changed_since(workspace, "HEAD")?;
+        let mut cmd = self.git(workspace);
+        cmd.args(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"]);
+        let mut diff = output(cmd)?;
+        let truncated = diff.len() > DIFF_LIMIT;
+        if truncated {
+            let mut cut = DIFF_LIMIT;
+            while !diff.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            diff.truncate(cut);
+        }
+        Ok(Changes { files, diff, truncated, tree, committed: head != self.base, head })
+    }
+
+    /// 확인한 내용(`expected_tree`)을 커밋하고, 원본 저장소의 결과 브랜치가 그 커밋을 가리키게 한다.
+    /// 사람의 요청으로만 호출한다.
+    pub fn commit(&self, workspace: &Path, message: &str, expected_tree: &str) -> Result<Committed> {
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("커밋 메시지를 입력하세요");
+        }
+        let tree = self.stage(workspace)?;
+        if tree != expected_tree {
+            bail!("확인한 뒤에 작업 폴더가 바뀌었습니다. 변경 내용을 다시 확인하세요");
+        }
+        let before = self.head(workspace)?;
+        let mut cmd = self.git(workspace);
+        cmd.args(["rev-parse", "HEAD^{tree}"]);
+        let head_tree = line(cmd)?;
+        let branch_ref = format!("refs/heads/{}", self.branch);
+        let mut cmd = self.git(workspace);
+        cmd.args(["rev-parse", "--verify", "-q", &branch_ref]);
+        let tip = line(cmd).ok().filter(|t| !t.is_empty());
+
+        let files = self.changed_since(workspace, "HEAD")?.len();
+        if tree == head_tree {
+            // 새로 커밋할 내용은 없다. 앞선 커밋을 브랜치에 반영하지 못한 경우만 이어서 처리한다.
+            if before == self.base || tip.as_deref() == Some(before.as_str()) {
+                bail!("커밋할 변경이 없습니다");
+            }
+        } else {
+            let mut cmd = self.git(workspace);
+            cmd.args(["commit", "-m", message]);
+            output(cmd).context("커밋하지 못했습니다")?;
+        }
+        let commit = self.head(workspace)?;
+
+        match tip {
+            Some(tip) if tip == commit => {}
+            Some(tip) => {
+                let mut cmd = self.git(workspace);
+                cmd.args(["merge-base", "--is-ancestor", &tip, &commit]);
+                if !succeeds(cmd) {
+                    bail!(
+                        "브랜치 '{}' 가 이 실행 밖에서 바뀌어 덮어쓰지 않았습니다. 커밋 {} 은(는) 작업 폴더에 남아 있습니다",
+                        self.branch,
+                        &commit[..commit.len().min(12)]
+                    );
+                }
+                let mut cmd = self.git(workspace);
+                cmd.args(["branch", "-f", &self.branch, &commit]);
+                output(cmd).with_context(|| {
+                    format!("브랜치 '{}' 를 갱신하지 못했습니다. 다른 곳에서 체크아웃 중이면 갱신할 수 없습니다", self.branch)
+                })?;
+            }
+            None => {
+                let mut cmd = self.git(workspace);
+                cmd.args(["branch", &self.branch, &commit]);
+                output(cmd).with_context(|| format!("브랜치 '{}' 를 만들지 못했습니다", self.branch))?;
+            }
+        }
+        Ok(Committed { branch: self.branch.clone(), commit, files })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harden_adds_git_protection_once() {
+        let mut config = HarnessConfig::default();
+        harden(&mut config);
+        harden(&mut config);
+        assert_eq!(config.guardrails.blocked_paths, [".git"]);
+        assert_eq!(config.guardrails.blocked_commands.len(), AGENT_BLOCKED_GIT.len());
+        assert!(crate::guardrails::check_command(&config, "git commit -m x").is_some());
+        assert!(crate::guardrails::check_command(&config, "git status").is_none());
+        assert!(crate::guardrails::check_path(&config, ".git").is_some());
+        assert!(crate::guardrails::check_path(&config, ".gitignore").is_none());
+    }
+}

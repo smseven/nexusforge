@@ -124,6 +124,62 @@ export interface WorkspaceFile {
   bytes: number;
 }
 
+/** 프로젝트 브리프의 항목. 순서대로 조립해 실행에 넘긴다. */
+export type BriefField = 'prd' | 'stack' | 'architecture' | 'convention';
+
+/** `templates/brief/<종류>/*.md` 에서 읽은 초안 템플릿 */
+export interface BriefTemplate {
+  id: string;
+  kind: 'industry' | 'architecture' | 'language';
+  name: string;
+  description: string;
+  /** 한 줄 요약 칸에 넣어 줄 예시 */
+  summary?: string | null;
+  /** 함께 적용하면 맞는 하네스 프리셋 id */
+  harness?: string | null;
+  sections: Record<BriefField, string>;
+}
+
+/** 실행에 연결한 기존 저장소 */
+export interface RepoLink {
+  /** 원본 저장소의 최상위 폴더 */
+  source: string;
+  /** 가져온 시점의 커밋 */
+  base: string;
+  baseBranch?: string | null;
+  /** 결과를 돌려보낼 브랜치 */
+  branch: string;
+  /** 가져올 때 원본에 있던 커밋되지 않은 변경 수. 작업 폴더에는 들어 있지 않다. */
+  dirty: number;
+}
+
+export interface ChangedFile {
+  path: string;
+  /** A(추가), M(수정), D(삭제), T(종류 변경) */
+  status: string;
+}
+
+export interface RepoChanges {
+  repo: RepoLink;
+  /** 에이전트가 아직 일하는 중이면 커밋할 수 없다 */
+  busy: boolean;
+  changes: {
+    files: ChangedFile[];
+    diff: string;
+    truncated: boolean;
+    /** 확인한 내용의 식별자. 커밋을 요청할 때 그대로 돌려보낸다. */
+    tree: string;
+    head: string;
+    committed: boolean;
+  };
+}
+
+export interface Committed {
+  branch: string;
+  commit: string;
+  files: number;
+}
+
 export interface Bootstrap {
   version: string;
   engines: EngineInfo[];
@@ -132,6 +188,7 @@ export interface Bootstrap {
   skills: SkillMeta[];
   harness: HarnessConfig;
   harnessPresets: HarnessPreset[];
+  briefTemplates: BriefTemplate[];
 }
 
 export interface Generated {
@@ -191,6 +248,8 @@ export type RunEventBody =
   | { type: 'run.completed' }
   | { type: 'run.failed'; reason: string }
   | { type: 'run.stopped'; stepId: string; role: string }
-  | { type: 'run.resumed'; stepId: string; role: string };
+  | { type: 'run.resumed'; stepId: string; role: string }
+  | { type: 'repo.attached'; source: string; base: string; baseBranch?: string | null; branch: string; dirty: number }
+  | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string };
 
 export type RunEvent = RunEventBody & { seq: number; ts: number; runId: string };

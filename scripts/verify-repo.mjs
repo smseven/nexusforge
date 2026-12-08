@@ -1,0 +1,187 @@
+// Real browser + subscribed CLI acceptance test for working on an existing repository.
+// A sample git repository is attached in chat mode and in SOP mode; the agent changes it, a human
+// reviews the diff in the "변경" tab and commits it to a nexus/<run id> branch. Host execution requires --host.
+// Install browser test tooling separately: npm install --prefix .nexus/browser-check --no-save playwright
+import assert from 'node:assert/strict';
+import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { execFileSync, spawn } from 'node:child_process';
+import { resolve, delimiter, join } from 'node:path';
+import { homedir } from 'node:os';
+import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
+
+const fixture = resolve('.nexus/repo-fixture');
+const sample = join(fixture, 'sample-repo');
+const runtime = process.argv.includes('--host') ? 'host' : 'docker';
+const git = (...args) => execFileSync('git', ['-C', sample, ...args], { encoding: 'utf8' }).trim();
+
+await rm(fixture, { recursive: true, force: true });
+await mkdir(join(sample, 'src'), { recursive: true });
+await mkdir(join(sample, 'test'), { recursive: true });
+for (const name of ['sops', 'skills', 'templates', 'engines.toml']) await cp(name, join(fixture, name), { recursive: true });
+await writeFile(join(fixture, 'harness.toml'), `[sandbox]
+runtime = "${runtime}"
+image = "node:24-alpine"
+network = "none"
+allowed_commands = ["node"]
+[guardrails]
+blocked_paths = [".env"]
+scan_secrets = true
+[hooks.post_edit]
+javascript = ["node --check {file}"]
+[hooks]
+pre_exit = ["node --test"]
+[exit_criteria]
+require_hooks_pass = true
+max_self_heal_retries = 3
+`);
+await writeFile(join(fixture, 'sops/repo-fixture.yaml'), `id: repo-fixture
+name: Existing repository fixture
+description: Real AI change to an existing repository with design approval
+roles:
+  - { id: planner, name: Planner, title: Plan the change, kind: orchestrator }
+  - { id: human, name: Reviewer, title: Approve plan, kind: human }
+  - { id: builder, name: Builder, title: Implement and test, kind: agent }
+  - { id: harness, name: Harness, title: Verify, kind: harness }
+steps:
+  - id: plan
+    role: planner
+    title: Plan
+    goal: Read the existing source and test files. Write plan.md naming the files to change and the test cases to add. Do not change code yet.
+    handoff: [{ to: human, artifact: plan.md }]
+  - { id: approve, role: human, title: Review, gate: approval, goal: Review plan.md before approving., handoff: [{ to: builder, artifact: approved plan }] }
+  - id: build
+    role: builder
+    title: Implement and test
+    goal: Read plan.md and the existing files. Make the change in the existing files following their style, add the tests, run node --test and report the result. Do not use packages.
+    verify: harness
+  - { id: exit, role: harness, title: Final check, gate: exit }
+`);
+// 기존 코드와 테스트가 있는 작은 저장소. 무시되는 폴더와 커밋되지 않은 변경도 하나씩 둔다.
+await writeFile(join(sample, '.gitignore'), 'node_modules/\n');
+await writeFile(join(sample, 'src/math.mjs'), `// 작은 계산 모듈
+export function add(a, b) {
+  return a + b;
+}
+`);
+await writeFile(join(sample, 'test/math.test.mjs'), `import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { add } from '../src/math.mjs';
+
+test('add: 두 수를 더한다', () => {
+  assert.equal(add(2, 3), 5);
+  assert.equal(add(-1, 1), 0);
+});
+`);
+await writeFile(join(sample, 'README.md'), '# sample\n');
+execFileSync('git', ['init', '-q', '-b', 'main', sample]);
+git('config', 'user.name', 'NexusForge Fixture');
+git('config', 'user.email', 'fixture@example.invalid');
+git('config', 'commit.gpgsign', 'false');
+git('add', '-A');
+git('commit', '-q', '-m', 'first');
+await writeFile(join(sample, 'README.md'), '# sample\n\nuncommitted note\n');
+const head = git('rev-parse', 'HEAD');
+
+const serverEnv = { ...process.env, PATH: join(homedir(), '.local', 'bin') + delimiter + process.env.PATH,
+  NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: '4779', NEXUS_PACE_MS: '0' };
+delete serverEnv.CLAUDECODE;
+const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true, env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+server.stdout.on('data', (data) => process.stdout.write(data));
+server.stderr.on('data', (data) => process.stderr.write(data));
+
+/** 원본 저장소는 그대로여야 한다: 같은 브랜치와 커밋, 건드리지 않은 작업 트리. */
+function assertSourceUntouched() {
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(git('rev-parse', '--abbrev-ref', 'HEAD'), 'main');
+  assert.equal(git('status', '--porcelain'), 'M README.md');
+}
+const branches = () => git('branch', '--list', 'nexus/*', '--format=%(refname:short)').split('\n').filter(Boolean);
+
+let browser;
+try {
+  for (let i = 0; i < 100; i++) {
+    try { if ((await fetch('http://127.0.0.1:4779/api/bootstrap')).ok) break; } catch {}
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  const probe = await fetch('http://127.0.0.1:4779/api/sandbox/status', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  });
+  const sandbox = await probe.json();
+  assert.equal(sandbox.runtime, runtime);
+  assert(sandbox.ready, sandbox.detail);
+  // 저장소가 아닌 폴더는 거절한다.
+  const refused = await fetch('http://127.0.0.1:4779/api/chat', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ engine: 'claude', repoPath: fixture + '/sops' }),
+  });
+  assert.equal(refused.status, 400);
+
+  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const tab = (name) => page.locator('nav.tabs').getByRole('button', { name });
+  await page.goto('http://127.0.0.1:4779');
+
+  // 1) 대화형 개발: 기존 저장소에 함수와 테스트를 추가한다.
+  await page.getByRole('tab', { name: '대화형 개발', exact: true }).click();
+  await page.getByLabel('AI 엔진 선택', { exact: true }).selectOption('claude');
+  await page.getByLabel('기존 저장소 경로').fill(sample);
+  await page.getByLabel('지시 입력').fill('Add a multiply(a, b) function to the existing src/math.mjs and add tests for it to the existing test/math.test.mjs. Keep the existing add function and its test. Run node --test and report the actual result. No dependencies.');
+  await page.getByRole('button', { name: '보내기', exact: true }).click();
+  await page.getByRole('button', { name: '중단', exact: true }).waitFor();
+  await page.getByRole('button', { name: '보내기', exact: true }).waitFor({ timeout: 300_000 });
+  assert.equal(await page.locator('.bubble-error').count(), 0);
+  await page.locator('.badge-repo').waitFor();
+  assert.deepEqual(branches(), [], '에이전트의 작업만으로는 브랜치가 생기지 않는다');
+  await tab(/^변경/).click();
+  await page.locator('.change-list li').first().waitFor();
+  const chatFiles = await page.locator('.change-list code').allTextContents();
+  assert(chatFiles.includes('src/math.mjs') && chatFiles.includes('test/math.test.mjs'), chatFiles.join(', '));
+  assert((await page.locator('.diff').textContent()).includes('multiply'));
+  assert((await page.locator('.changes-warn').textContent()).includes('1개'));
+  await page.screenshot({ path: '.nexus/repo-chat-changes.png', fullPage: true });
+  await page.getByLabel('커밋 메시지').fill('multiply 함수와 테스트 추가');
+  await page.getByRole('button', { name: '브랜치에 커밋', exact: true }).click();
+  await page.locator('.changes-done').waitFor({ timeout: 30_000 });
+  await page.screenshot({ path: '.nexus/repo-chat-committed.png', fullPage: true });
+  const [chatBranch] = branches();
+  assert(chatBranch, '커밋하면 결과 브랜치가 생긴다');
+  assert.equal(git('rev-parse', `${chatBranch}~1`), head);
+  assert.equal(git('log', '-1', '--format=%s', chatBranch), 'multiply 함수와 테스트 추가');
+  assert(git('show', `${chatBranch}:src/math.mjs`).includes('multiply') && git('show', `${chatBranch}:src/math.mjs`).includes('export function add'));
+  assertSourceUntouched();
+
+  // 2) SOP 실행: 같은 저장소에서 계획 승인 → 구현 → 완료 조건 → 커밋.
+  await page.getByRole('tab', { name: 'SOP 실행', exact: true }).click();
+  await page.getByLabel('SOP 선택').selectOption('repo-fixture');
+  await page.getByLabel('SOP AI 엔진 선택').selectOption('claude');
+  await page.getByLabel('목표', { exact: true }).fill('Add a subtract(a, b) function to the existing src/math.mjs with tests in the existing test/math.test.mjs. No dependencies.');
+  assert.equal(await page.getByLabel('기존 저장소 경로').inputValue(), sample);
+  await page.getByRole('button', { name: '실행', exact: true }).click();
+  await page.locator('.approval').waitFor({ timeout: 240_000 });
+  await page.locator('.approval').getByRole('button', { name: '승인', exact: true }).click();
+  await page.locator('.run-status.rs-completed').waitFor({ timeout: 300_000 });
+  await tab(/^변경/).click();
+  await page.locator('.change-list li').first().waitFor();
+  const sopFiles = await page.locator('.change-list code').allTextContents();
+  assert(sopFiles.includes('src/math.mjs'), sopFiles.join(', '));
+  assert((await page.locator('.diff').textContent()).includes('subtract'));
+  await page.screenshot({ path: '.nexus/repo-sop-changes.png', fullPage: true });
+  await page.getByRole('button', { name: '브랜치에 커밋', exact: true }).click();
+  await page.locator('.changes-done').waitFor({ timeout: 30_000 });
+  await tab(/^타임라인/).click();
+  await page.locator('.tl-row', { hasText: '커밋' }).last().waitFor();
+  await page.screenshot({ path: '.nexus/repo-sop-committed.png', fullPage: true });
+  const sopBranch = branches().find((b) => b !== chatBranch);
+  assert(sopBranch, 'SOP 실행도 자기 브랜치에 커밋한다');
+  assert.equal(git('rev-parse', `${sopBranch}~1`), head);
+  assert(git('show', `${sopBranch}:src/math.mjs`).includes('subtract'));
+  assert(!git('show', `${sopBranch}:src/math.mjs`).includes('multiply'), '두 실행은 서로의 변경을 보지 않는다');
+  assertSourceUntouched();
+  assert.deepEqual(errors, []);
+  console.log(`PASS: existing repository in chat and SOP (${runtime}); reviewed diff, human commit to ${chatBranch} and ${sopBranch}; source branch and working tree untouched; no browser errors.`);
+} finally {
+  await browser?.close();
+  server.kill();
+}

@@ -688,12 +688,17 @@ select:focus-visible,
   gap: 2px;
   padding: 8px 10px 0;
   border-bottom: 1px solid var(--line);
+  /* 탭이 많아져도 글자가 꺾이지 않게 하고, 넘치면 옆으로 민다. */
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 .tabs button {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
-  padding: 8px 12px 10px;
+  white-space: nowrap;
+  padding: 8px 10px 10px;
   border: 0;
   border-bottom: 2px solid transparent;
   background: none;
@@ -1755,3 +1760,186 @@ select:focus-visible,
 /* 이벤트 타임스탬프에서 계산하는 개발 경과 시간 */
 .elapsed-time { display: inline-flex; flex: none; align-items: center; gap: 8px; white-space: nowrap; font-size: 12px; }
 .elapsed-time b { font-variant-numeric: tabular-nums; font-family: monospace; }
+
+/* ---------- 프로젝트 설정(브리프) ---------- */
+
+.modal-wide {
+  width: min(1240px, 100%);
+}
+.field-hint {
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.brief-pick {
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+}
+.brief-restored {
+  margin: 0;
+  color: var(--amber);
+}
+.brief-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  padding: 18px 20px;
+  overflow-y: auto;
+}
+.brief-form textarea {
+  width: 100%;
+  min-height: 120px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2);
+  background: var(--bg);
+  color: inherit;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+}
+.brief-form textarea::placeholder {
+  color: var(--text-3);
+}
+.brief-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ember-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.brief-harness {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.brief-harness input {
+  accent-color: var(--ember);
+}
+.msg-dim {
+  color: var(--text-3);
+}
+.goal[readonly] {
+  cursor: pointer;
+  border-color: rgba(111, 224, 160, 0.45);
+}
+
+/* ---------- 기존 저장소 연결과 변경 탭 ---------- */
+
+.repo-input {
+  flex: 0 1 230px;
+  min-width: 130px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.badge-repo {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--violet);
+  border: 1px solid rgba(185, 160, 255, 0.45);
+  border-radius: 999px;
+  padding: 2px 10px;
+  cursor: help;
+  white-space: nowrap;
+}
+.changes h4 {
+  margin: 14px 0 8px;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: var(--text-3);
+}
+.changes .rules {
+  margin-bottom: 10px;
+}
+.changes .rule {
+  overflow-wrap: anywhere;
+}
+.changes-warn {
+  color: var(--amber);
+}
+.changes-done {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(111, 224, 160, 0.4);
+  background: rgba(111, 224, 160, 0.08);
+  font-size: 12.5px;
+}
+.changes-done b {
+  color: var(--green);
+}
+.changes-done span {
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.change-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.change-list code {
+  overflow-wrap: anywhere;
+}
+.change-status {
+  flex: none;
+  min-width: 34px;
+  font-size: 11px;
+  text-align: center;
+  color: var(--amber);
+}
+.change-status.cs-A {
+  color: var(--green);
+}
+.change-status.cs-D {
+  color: var(--red);
+}
+.diff {
+  flex: none;
+  max-height: 46vh;
+  margin-top: 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+}
+.diff .df-add {
+  color: var(--green);
+}
+.diff .df-del {
+  color: var(--red);
+}
+.diff .df-hunk {
+  color: var(--cyan);
+}
+.diff .df-meta {
+  color: var(--text-3);
+}
+.commit-form {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.commit-form .goal {
+  min-width: 0;
+}

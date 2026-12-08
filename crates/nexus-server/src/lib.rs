@@ -12,8 +12,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::{self, Stream, StreamExt};
+use nexus_core::brief::{load_briefs, BRIEF_LIMIT};
 use nexus_core::chat::ChatSession;
-use nexus_core::checkpoint::list_files;
 use nexus_core::config::HarnessConfig;
 use nexus_core::engine::{Engine, Run};
 use nexus_core::engines::{is_available, load_engines, CliModel};
@@ -21,6 +21,8 @@ use nexus_core::generator::{self, GenerateRequest};
 use nexus_core::guardrails;
 use nexus_core::insights::{self, ProposalStore};
 use nexus_core::memory::MemoryStore;
+use nexus_core::model::{EventBody, RunStatus};
+use nexus_core::repo::{self, RepoLink};
 use nexus_core::provider::{AgentProvider, LlmProvider, SimulatedProvider};
 use nexus_core::sandbox;
 use nexus_core::skills::SkillRegistry;
@@ -75,6 +77,7 @@ async fn bootstrap(State(state): State<Shared>) -> Result<Json<Value>, ApiError>
     let skills = SkillRegistry::load(root).map_err(fail)?;
     let harness = HarnessConfig::load(root).map_err(fail)?;
     let templates = load_templates(root).map_err(fail)?;
+    let briefs = load_briefs(root).map_err(fail)?;
     let engines: Vec<Value> = load_engines(root)
         .map_err(fail)?
         .iter()
@@ -96,6 +99,7 @@ async fn bootstrap(State(state): State<Shared>) -> Result<Json<Value>, ApiError>
         "skills": skills.meta(),
         "harness": harness,
         "harnessPresets": templates,
+        "briefTemplates": briefs,
     })))
 }
 
@@ -109,6 +113,27 @@ struct StartRun {
     harness_toml: Option<String>,
     #[serde(default)]
     engine: Option<String>,
+    /// 작업 대상인 기존 git 저장소 경로. 없으면 빈 작업 폴더에서 시작한다.
+    #[serde(default)]
+    repo_path: Option<String>,
+}
+
+/// 실행을 만든다. 저장소 경로가 있으면 그 저장소를 작업 폴더로 꺼내고, 하네스에 `.git` 보호 규칙을 더한다.
+async fn create_run(
+    state: &Shared,
+    sop_id: &str,
+    repo_path: Option<&str>,
+    config: &mut HarnessConfig,
+) -> Result<Arc<Run>, ApiError> {
+    let Some(path) = repo_path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Run::new(sop_id, &state.cfg.data).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e));
+    };
+    repo::harden(config);
+    let (sop_id, data, source) = (sop_id.to_string(), state.cfg.data.clone(), PathBuf::from(path));
+    tokio::task::spawn_blocking(move || Run::with_repo(&sop_id, &data, &source))
+        .await
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))
 }
 
 async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Result<Json<Value>, ApiError> {
@@ -126,7 +151,8 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
     if goal.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "목표를 입력하세요"));
     }
-    let (harness_name, config) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
+    too_long(&goal)?;
+    let (harness_name, mut config) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
         Some(text) => ("generated".to_string(), HarnessConfig::parse(text).map_err(bad)?),
         None => ("project".to_string(), HarnessConfig::load(&root).map_err(bad)?),
     };
@@ -140,19 +166,21 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         std::fs::create_dir_all(&cwd).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         Arc::new(LlmProvider(Arc::new(CliModel { spec, cwd })))
     } else { Arc::new(SimulatedProvider::new(&root)) };
+    let skills = SkillRegistry::load(&root).map_err(bad)?;
+    let run = create_run(&state, &sop.id, req.repo_path.as_deref(), &mut config).await?;
     let engine = Arc::new(Engine {
         harness_name,
         config,
-        skills: SkillRegistry::load(&root).map_err(bad)?,
+        skills,
         provider,
         pace_ms: state.cfg.pace_ms,
     });
-    let run = Run::new(&sop.id, &state.cfg.data).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.runs.lock().unwrap().insert(run.id.clone(), run.clone());
     state.sop_runs.lock().unwrap().insert(run.id.clone(), SopRun { engine: engine.clone(), sop: sop.clone(), goal: goal.clone() });
     let id = run.id.clone();
+    let repo = run.repo().cloned();
     tokio::spawn(async move { engine.execute(run, sop, goal).await });
-    Ok(Json(json!({ "runId": id })))
+    Ok(Json(json!({ "runId": id, "repo": repo })))
 }
 
 fn find_sop_run(state: &Shared, id: &str) -> Result<(Arc<Run>, SopRun), ApiError> {
@@ -276,6 +304,23 @@ struct StartChat {
     /// 이 대화에만 적용할 하네스 설정(TOML). 없으면 프로젝트의 harness.toml.
     #[serde(default)]
     harness_toml: Option<String>,
+    /// 작업 대상인 기존 git 저장소 경로. 없으면 빈 작업 폴더에서 시작한다.
+    #[serde(default)]
+    repo_path: Option<String>,
+    /// 이 대화 내내 지킬 프로젝트 브리프(PRD, design stack, 아키텍처, 코딩 컨벤션).
+    #[serde(default)]
+    brief: Option<String>,
+}
+
+fn too_long(text: &str) -> Result<(), ApiError> {
+    let length = text.chars().count();
+    if length > BRIEF_LIMIT {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("프로젝트 브리프가 너무 깁니다({length}자). {BRIEF_LIMIT}자 이하로 줄이세요"),
+        ));
+    }
+    Ok(())
 }
 
 /// 대화 세션을 만든다. 세션마다 격리된 작업 폴더가 하나씩 생긴다.
@@ -298,7 +343,7 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
             format!("'{}' CLI 가 설치돼 있지 않습니다. {}", spec.id, spec.login_hint.clone().unwrap_or_default()),
         ));
     }
-    let (harness_name, config) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
+    let (harness_name, mut config) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
         Some(text) => ("generated", HarnessConfig::parse(text).map_err(bad)?),
         None => ("project", HarnessConfig::load(&root).map_err(bad)?),
     };
@@ -308,7 +353,11 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
     let engine_name = spec.name.clone();
     let model = Arc::new(CliModel { spec, cwd: engine_cwd });
     let skills = SkillRegistry::load(&root).map_err(bad)?;
-    let session = ChatSession::new(&sop, model, config, skills, &state.cfg.data).map_err(bad)?;
+    let brief = req.brief.as_deref().unwrap_or_default();
+    too_long(brief)?;
+    let run = create_run(&state, &sop.id, req.repo_path.as_deref(), &mut config).await?;
+    let session = ChatSession::with_run(run, &sop, model, config, skills, &state.cfg.data).map_err(bad)?;
+    session.set_brief(brief);
     let id = session.run.id.clone();
     state.runs.lock().unwrap().insert(id.clone(), session.run.clone());
     state.chats.lock().unwrap().insert(id.clone(), session.clone());
@@ -317,6 +366,7 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
         "engine": engine_name,
         "harness": harness_name,
         "workspace": session.run.workspace().to_string_lossy(),
+        "repo": session.run.repo(),
     })))
 }
 
@@ -361,8 +411,12 @@ async fn chat_stop(State(state): State<Shared>, Path(id): Path<String>) -> Resul
 async fn run_files(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let run = find_run(&state, &id)?;
     let workspace = run.workspace();
-    let files: Vec<Value> = list_files(&workspace)
-        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    let listed = {
+        let run = run.clone();
+        tokio::task::spawn_blocking(move || run.files()).await.map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    };
+    let files: Vec<Value> = listed
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
         .into_iter()
         .map(|path| {
             let bytes = std::fs::metadata(workspace.join(&path)).map(|m| m.len()).unwrap_or(0);
@@ -392,6 +446,70 @@ async fn run_file(
     let truncated = bytes.len() > LIMIT;
     let content = String::from_utf8_lossy(&bytes[..bytes.len().min(LIMIT)]).into_owned();
     Ok(Json(json!({ "path": q.path, "content": content, "truncated": truncated })))
+}
+
+/// 실행이 아직 일하는 중인지. 대화는 턴이 진행 중일 때, SOP 는 끝나거나 멈추기 전까지다.
+fn run_busy(state: &Shared, run: &Run) -> bool {
+    match state.chats.lock().unwrap().get(&run.id) {
+        Some(chat) => chat.is_busy(),
+        None => run.status() == RunStatus::Running,
+    }
+}
+
+fn repo_of(run: &Run) -> Result<RepoLink, ApiError> {
+    run.repo().cloned().ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "저장소를 연결한 실행이 아닙니다"))
+}
+
+/// 저장소를 연결한 실행에서 아직 커밋하지 않은 변경과 diff
+async fn run_changes(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    let link = repo_of(&run)?;
+    let busy = run_busy(&state, &run);
+    let workspace = run.workspace();
+    let changes = {
+        let link = link.clone();
+        tokio::task::spawn_blocking(move || link.changes(&workspace))
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+    };
+    Ok(Json(json!({ "repo": link, "busy": busy, "changes": changes })))
+}
+
+#[derive(Deserialize)]
+struct CommitRequest {
+    message: String,
+    /// 사람이 확인한 변경의 식별자(`changes.tree`). 그 뒤에 작업 폴더가 바뀌었으면 커밋하지 않는다.
+    tree: String,
+}
+
+/// 사람이 확인한 변경을 커밋해 원본 저장소의 결과 브랜치에 올린다. 에이전트는 이 경로를 부를 수 없다.
+async fn run_commit(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<CommitRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    let link = repo_of(&run)?;
+    if run_busy(&state, &run) {
+        return Err(api_error(StatusCode::CONFLICT, "에이전트가 아직 작업 중입니다. 끝난 뒤에 커밋하세요"));
+    }
+    let workspace = run.workspace();
+    let message = req.message.trim().to_string();
+    let done = {
+        let message = message.clone();
+        tokio::task::spawn_blocking(move || link.commit(&workspace, &message, &req.tree))
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?
+    };
+    run.emit(EventBody::RepoCommitted {
+        branch: done.branch.clone(),
+        commit: done.commit.clone(),
+        files: done.files,
+        message,
+    });
+    Ok(Json(json!(done)))
 }
 
 /// 장기 메모리 목록
@@ -511,6 +629,8 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/runs/{id}/files", get(run_files))
         .route("/api/runs/{id}/file", get(run_file))
+        .route("/api/runs/{id}/changes", get(run_changes))
+        .route("/api/runs/{id}/commit", post(run_commit))
         .route("/api/memory", get(memory_list))
         .route("/api/memory/{id}/delete", post(memory_delete))
         .route("/api/insights", get(insights_get))

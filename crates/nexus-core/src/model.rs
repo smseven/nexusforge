@@ -195,6 +195,13 @@ pub enum EventBody {
     /// 멈춘 실행을 `step_id` 단계부터 다시 시작했다.
     #[serde(rename = "run.resumed", rename_all = "camelCase")]
     RunResumed { step_id: String, role: String },
+    /// 기존 저장소 `source` 의 커밋 `base` 를 작업 폴더로 꺼냈다. 결과는 `branch` 로 돌려보낸다.
+    /// `dirty` 는 원본에 있던 커밋되지 않은 변경 수로, 작업 폴더에는 들어 있지 않다.
+    #[serde(rename = "repo.attached", rename_all = "camelCase")]
+    RepoAttached { source: String, base: String, base_branch: Option<String>, branch: String, dirty: usize },
+    /// 사람의 요청으로 작업 폴더의 변경을 커밋해 원본 저장소의 `branch` 에 올렸다.
+    #[serde(rename = "repo.committed", rename_all = "camelCase")]
+    RepoCommitted { branch: String, commit: String, files: usize, message: String },
 }
 
 #[derive(Debug, Clone, Serialize)]

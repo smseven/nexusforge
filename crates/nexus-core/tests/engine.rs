@@ -173,6 +173,31 @@ fn every_preset_parses_and_node_preset_matches_project_default() {
     assert_eq!(node, project);
 }
 
+#[test]
+fn every_brief_template_parses_and_points_to_an_existing_harness_preset() {
+    use nexus_core::brief::{load_briefs, BriefKind};
+    let briefs = load_briefs(&root()).unwrap();
+    let presets: Vec<String> = nexus_core::templates::load_templates(&root()).unwrap().into_iter().map(|t| t.id).collect();
+    for kind in [BriefKind::Industry, BriefKind::Architecture, BriefKind::Language] {
+        assert!(briefs.iter().filter(|b| b.kind == kind).count() >= 4, "{kind:?} 템플릿이 4개 이상 있어야 한다");
+    }
+    for brief in &briefs {
+        if let Some(harness) = &brief.harness {
+            assert!(presets.contains(harness), "{} 의 하네스 프리셋 '{harness}' 이(가) 없습니다", brief.id);
+        }
+        match brief.kind {
+            // 업종은 요구사항을, 아키텍처는 구조를, 언어는 스택·컨벤션·하네스를 채운다.
+            BriefKind::Industry => assert!(!brief.sections.prd.is_empty() && brief.summary.is_some(), "{}", brief.id),
+            BriefKind::Architecture => assert!(!brief.sections.architecture.is_empty(), "{}", brief.id),
+            BriefKind::Language => assert!(
+                !brief.sections.stack.is_empty() && !brief.sections.convention.is_empty() && brief.harness.is_some(),
+                "{}",
+                brief.id
+            ),
+        }
+    }
+}
+
 #[tokio::test]
 async fn generated_strict_harness_blocks_what_the_default_allows() {
     use nexus_core::generator::{generate, GenerateRequest, Level};
@@ -263,6 +288,10 @@ mod chat {
         let prompts = model.prompts.lock().unwrap();
         assert!(prompts[1].contains("checks -> FAILED") && prompts[1].contains("src/add.mjs:2"), "진단이 엔진에 전달돼야 한다");
         assert!(prompts[2].contains("BLOCKED (blocked_command)"));
+        // 이미 한 행동은 한 줄 요약으로 따로 실린다(자세한 결과가 대화 기록에서 밀려나도 남는다).
+        assert!(!prompts[0].contains("## What you already did"));
+        assert!(prompts[1].contains("## What you already did") && prompts[1].contains("\nwrite src/add.mjs -> ok\nchecks -> FAILED\n"));
+        assert!(prompts[2].contains("\nread src/add.mjs\nrun `git push --force` -> BLOCKED (blocked_command)"), "{}", prompts[2]);
         assert!(prompts[2].contains("src/add.mjs"), "작업공간 파일 목록이 프롬프트에 있어야 한다");
         assert_eq!(std::fs::read_to_string(s.run.workspace().join("src/add.mjs")).unwrap(), "export const add = (a, b) => a + b;\n");
     }
@@ -278,6 +307,31 @@ mod chat {
         s.clone().run_turn("밖을 읽어봐".into()).await;
         assert_eq!(blocked_rules(&s.run.events()), ["path_escape", "path_escape", "protected_path"]);
         assert!(checkpoint_is_empty(&s));
+    }
+
+    #[tokio::test]
+    async fn project_brief_stays_in_every_prompt() {
+        let long = format!(r#"{{"actions":[{{"type":"say","text":"{}"}}],"done":true}}"#, "가".repeat(5_000));
+        let replies: Vec<&str> = std::iter::repeat_n(long.as_str(), 8).collect();
+        let model = Scripted::new(&replies);
+        let s = session(model.clone(), "chat-brief");
+        s.set_brief("  ## Coding convention\n- 모든 함수 이름은 camelCase\n  ");
+        // 대화 기록이 한도를 넘어 오래된 것부터 버려져도 브리프는 남아야 한다.
+        for i in 0..8 {
+            assert!(s.try_begin());
+            s.clone().run_turn(format!("지시 {i}")).await;
+        }
+        let prompts = model.prompts.lock().unwrap().clone();
+        assert!(!prompts[7].contains("USER: 지시 0"), "오래된 대화는 버려진다");
+        for prompt in prompts.iter() {
+            assert!(prompt.contains("## Project brief") && prompt.contains("모든 함수 이름은 camelCase"));
+        }
+        // 브리프가 없는 대화의 프롬프트에는 그 절이 없다.
+        let plain = Scripted::new(&[r#"{"actions":[{"type":"say","text":"ok"}],"done":true}"#]);
+        let s = session(plain.clone(), "chat-no-brief");
+        assert!(s.try_begin());
+        s.clone().run_turn("안녕".into()).await;
+        assert!(!plain.prompts.lock().unwrap()[0].contains("## Project brief"));
     }
 
     fn checkpoint_is_empty(s: &ChatSession) -> bool {

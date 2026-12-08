@@ -28,7 +28,14 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
     case 'run.started':
       return (
         <Row tone="info" tag="시작">
-          <b>{e.goal}</b>
+          <b>{e.goal.split(/\r?\n/)[0]}</b>
+          {/* 프로젝트 브리프처럼 여러 줄인 목표는 첫 줄만 보이고, 나머지는 펼쳐서 본다. */}
+          {/\n/.test(e.goal.trim()) && (
+            <details>
+              <summary>브리프 전체 보기</summary>
+              <pre>{e.goal}</pre>
+            </details>
+          )}
           <small>
             에이전트: {e.provider === 'simulated' ? '시뮬레이션(대본)' : e.provider} · 하네스:{' '}
             {e.harness === 'project' ? '프로젝트 harness.toml' : '생성기 결과'}
@@ -185,6 +192,26 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
       return (
         <Row tone="ok" tag="재개">
           <b>멈춘 단계부터 다시 실행합니다</b>
+        </Row>
+      );
+    case 'repo.attached':
+      return (
+        <Row tone="info" tag="저장소">
+          <code>{e.source}</code>
+          <small>
+            {e.baseBranch ? `${e.baseBranch} @ ` : ''}
+            {e.base.slice(0, 12)} 을(를) 작업 폴더로 가져왔습니다 · 결과 브랜치 {e.branch}
+            {e.dirty > 0 && ` · 원본의 커밋되지 않은 변경 ${e.dirty}개는 포함되지 않았습니다`}
+          </small>
+        </Row>
+      );
+    case 'repo.committed':
+      return (
+        <Row tone="ok" tag="커밋">
+          <b>{e.message.split(/\r?\n/)[0]}</b>
+          <small>
+            {e.branch} · {e.commit.slice(0, 12)} · 파일 {e.files}개
+          </small>
         </Row>
       );
     case 'run.failed':

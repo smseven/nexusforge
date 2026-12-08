@@ -1,0 +1,158 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+
+import { api } from '@/lib/api';
+import type { RepoChanges } from '@/lib/types';
+
+const STATUS_LABEL: Record<string, string> = { A: '추가', M: '수정', D: '삭제', T: '종류 변경' };
+
+function diffLineClass(line: string): string {
+  if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ')) return 'df-meta';
+  if (line.startsWith('@@')) return 'df-hunk';
+  if (line.startsWith('+')) return 'df-add';
+  if (line.startsWith('-')) return 'df-del';
+  return '';
+}
+
+/**
+ * 기존 저장소에서 가져온 작업 폴더의 변경을 보여 주고, 사람이 확인한 뒤 결과 브랜치에 커밋한다.
+ * `version` 이 바뀌면 변경을 다시 읽는다. 커밋은 이 화면의 버튼으로만 일어난다.
+ */
+export function Changes({
+  runId,
+  version,
+  busy,
+  defaultMessage,
+  commits,
+}: {
+  runId: string;
+  version: number;
+  busy: boolean;
+  defaultMessage: string;
+  commits: { commit: string; files: number; message: string }[];
+}) {
+  const [data, setData] = useState<RepoChanges | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState('');
+  const [committing, setCommitting] = useState(false);
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    let stale = false;
+    api
+      .changes(runId)
+      .then((r) => {
+        if (stale) return;
+        setData(r);
+        setError(null);
+      })
+      .catch((e: Error) => !stale && setError(e.message));
+    return () => {
+      stale = true;
+    };
+  }, [runId, version, busy, reload]);
+
+  const commit = async () => {
+    if (!data) return;
+    setCommitting(true);
+    setError(null);
+    try {
+      await api.commit(runId, message.trim() || defaultMessage, data.changes.tree);
+      setMessage('');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setCommitting(false);
+      setReload((n) => n + 1);
+    }
+  };
+
+  if (!data) {
+    return <div className="files">{error ? <p className="msg-bad">{error}</p> : <p className="panel-note">변경을 읽는 중…</p>}</div>;
+  }
+
+  const { repo, changes } = data;
+  const working = busy || data.busy;
+  const last = commits[commits.length - 1];
+
+  return (
+    <div className="files changes">
+      <dl className="rules">
+        <dt>저장소</dt>
+        <dd><code className="rule">{repo.source}</code></dd>
+        <dt>가져온 지점</dt>
+        <dd>
+          <code className="rule">{repo.baseBranch ? `${repo.baseBranch} @ ` : ''}{repo.base.slice(0, 12)}</code>
+        </dd>
+        <dt>결과 브랜치</dt>
+        <dd><code className="rule ok">{repo.branch}</code></dd>
+      </dl>
+      {repo.dirty > 0 && (
+        <p className="panel-note changes-warn">
+          가져올 때 원본에 커밋되지 않은 변경이 {repo.dirty}개 있었습니다. 그 변경은 작업 폴더에 들어 있지 않습니다.
+        </p>
+      )}
+      <p className="panel-note">
+        에이전트는 커밋할 수 없습니다. 아래 변경을 확인하고 커밋하면 원본 저장소의 <code>{repo.branch}</code> 브랜치에만 올라갑니다.
+        원본의 현재 브랜치와 작업 트리는 바뀌지 않고, push 와 병합은 직접 합니다.
+      </p>
+
+      {last && (
+        <div className="changes-done">
+          <b>커밋했습니다</b>
+          <span>
+            <code>{last.commit.slice(0, 12)}</code> · 파일 {last.files}개 · {last.message.split(/\r?\n/)[0]}
+          </span>
+          <span>
+            반영하려면 원본 저장소에서 <code>git merge {repo.branch}</code>
+          </span>
+        </div>
+      )}
+      {error && <p className="msg-bad">{error}</p>}
+
+      <h4>커밋하지 않은 변경 {changes.files.length}개</h4>
+      {changes.files.length === 0 ? (
+        <p className="panel-note">{working ? '에이전트가 작업 중입니다.' : changes.committed ? '모두 커밋했습니다.' : '아직 바뀐 파일이 없습니다.'}</p>
+      ) : (
+        <>
+          <ul className="file-list change-list">
+            {changes.files.map((f) => (
+              <li key={f.path}>
+                <span className={`change-status cs-${f.status}`}>{STATUS_LABEL[f.status] ?? f.status}</span>
+                <code>{f.path}</code>
+              </li>
+            ))}
+          </ul>
+          <pre className="file-content diff" aria-label="변경 내용">
+            {changes.diff.split('\n').map((line, i) => (
+              <span key={i} className={diffLineClass(line)}>
+                {line}
+                {'\n'}
+              </span>
+            ))}
+          </pre>
+          {changes.truncated && <p className="panel-note">변경이 커서 앞부분만 표시했습니다. 커밋에는 전체가 들어갑니다.</p>}
+          <div className="commit-form">
+            <input
+              className="goal"
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              placeholder={defaultMessage || '커밋 메시지'}
+              aria-label="커밋 메시지"
+              disabled={working || committing}
+            />
+            <button
+              className="btn btn-primary"
+              onClick={commit}
+              disabled={working || committing || !(message.trim() || defaultMessage)}
+              title={working ? '에이전트가 작업을 끝낸 뒤에 커밋할 수 있습니다.' : `원본 저장소의 ${repo.branch} 브랜치에 커밋합니다.`}
+            >
+              {committing ? '커밋하는 중…' : '브랜치에 커밋'}
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

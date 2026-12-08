@@ -62,3 +62,20 @@ pub fn snapshot(workspace: &Path, dest: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// 작업공간에서 지정한 파일(상대 경로)만 `dest` 로 복사한다. 저장소를 연결한 실행은 바뀐 파일만 남긴다.
+pub fn snapshot_files(workspace: &Path, files: &[String], dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for rel in files {
+        let source = workspace.join(rel);
+        if !source.is_file() {
+            continue;
+        }
+        let target = dest.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&source, &target)?;
+    }
+    Ok(())
+}
