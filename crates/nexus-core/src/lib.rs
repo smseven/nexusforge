@@ -8,6 +8,7 @@ pub mod engine;
 pub mod engines;
 pub mod generator;
 pub mod guardrails;
+pub mod history;
 pub mod hooks;
 pub mod insights;
 pub mod memory;

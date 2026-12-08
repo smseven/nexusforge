@@ -8,6 +8,7 @@ import type {
   RepoChanges,
   RepoLink,
   RunEvent,
+  RunSummary,
   SandboxStatus,
   WorkspaceFile,
 } from './types';
@@ -32,6 +33,8 @@ export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
   startRun: (sopId: string, goal: string, harnessToml?: string, engine?: string, repoPath?: string) =>
     request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine, repoPath }),
+  /** 지난 실행 목록(최근 것부터) */
+  runs: () => request<{ runs: RunSummary[] }>('/api/runs'),
   stopRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/stop`, {}),
   resumeRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/resume`, {}),
   approve: (runId: string, stepId: string, approved: boolean) =>

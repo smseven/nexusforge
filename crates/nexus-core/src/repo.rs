@@ -194,6 +194,14 @@ pub fn harden(config: &mut HarnessConfig) {
 }
 
 impl RepoLink {
+    /// 기록(`repo.attached` 이벤트)에 남은 정보로 지난 실행의 저장소 연결을 다시 만든다.
+    /// 새로 꺼내지 않는다. 그 실행의 작업 폴더(worktree)가 남아 있어야 쓸 수 있다.
+    pub fn restore(source: String, base: String, base_branch: Option<String>, branch: String, dirty: usize, run_dir: &Path) -> Self {
+        let hooks_off = run_dir.join("git-hooks-off");
+        let _ = std::fs::create_dir_all(&hooks_off);
+        Self { source, base, base_branch, branch, dirty, hooks_off }
+    }
+
     fn git(&self, workspace: &Path) -> Command {
         git(workspace, Some(&self.hooks_off))
     }

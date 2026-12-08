@@ -19,6 +19,7 @@ use nexus_core::engine::{Engine, Run};
 use nexus_core::engines::{is_available, load_engines, CliModel};
 use nexus_core::generator::{self, GenerateRequest};
 use nexus_core::guardrails;
+use nexus_core::history;
 use nexus_core::insights::{self, ProposalStore};
 use nexus_core::memory::MemoryStore;
 use nexus_core::model::{EventBody, RunStatus};
@@ -186,8 +187,29 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
 fn find_sop_run(state: &Shared, id: &str) -> Result<(Arc<Run>, SopRun), ApiError> {
     let run = find_run(state, id)?;
     let ctx = state.sop_runs.lock().unwrap().get(id).cloned()
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "SOP 실행이 아닙니다"))?;
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "이 실행은 이어서 실행할 수 없습니다. 지난 기록으로 다시 연 실행이거나 SOP 실행이 아닙니다"))?;
     Ok((run, ctx))
+}
+
+/// 지난 실행 목록(최근 것부터). `live` 는 이 서버가 아직 기억하고 있어 이어서 쓸 수 있는 실행이다:
+/// 대화는 계속 지시할 수 있고, SOP 실행은 중단·재개할 수 있다. 그 밖의 실행은 읽기 전용으로 열린다.
+async fn list_runs(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let data = state.cfg.data.clone();
+    let runs = tokio::task::spawn_blocking(move || history::list(&data, 100))
+        .await
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let chats = state.chats.lock().unwrap();
+    let sops = state.sop_runs.lock().unwrap();
+    let runs: Vec<Value> = runs
+        .into_iter()
+        .map(|run| {
+            let live = chats.contains_key(&run.id) || sops.contains_key(&run.id);
+            let mut value = json!(run);
+            value["live"] = json!(live);
+            value
+        })
+        .collect();
+    Ok(Json(json!({ "runs": runs })))
 }
 
 /// 진행 중인 SOP 실행을 멈춘다. 엔진은 다음 안전한 지점에서 멈추고 `run.stopped` 를 남긴다.
@@ -208,14 +230,15 @@ async fn resume_run(State(state): State<Shared>, Path(id): Path<String>) -> Resu
     Ok(Json(json!({ "ok": true })))
 }
 
+/// 이 서버가 기억하는 실행을 찾고, 없으면 디스크에 남은 지난 실행을 읽기 전용으로 다시 연다.
 fn find_run(state: &Shared, id: &str) -> Result<Arc<Run>, ApiError> {
-    state
-        .runs
-        .lock()
-        .unwrap()
-        .get(id)
-        .cloned()
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "실행을 찾을 수 없습니다"))
+    let mut runs = state.runs.lock().unwrap();
+    if let Some(run) = runs.get(id) {
+        return Ok(run.clone());
+    }
+    let run = Run::open(&state.cfg.data, id).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    runs.insert(id.to_string(), run.clone());
+    Ok(run)
 }
 
 async fn run_events(
@@ -644,7 +667,7 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/repo/inspect", post(repo_inspect))
         .route("/api/harness/generate", post(harness_generate))
         .route("/api/harness/save", post(harness_save))
-        .route("/api/runs", post(start_run))
+        .route("/api/runs", post(start_run).get(list_runs))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/approval", post(approve))
         .route("/api/runs/{id}/stop", post(stop_run))

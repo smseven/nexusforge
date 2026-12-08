@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, subscribe } from '@/lib/api';
 import { deriveRun, edgeId } from '@/lib/runState';
-import type { Bootstrap, HarnessConfig, RepoLink, RunEvent, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
+import type { Bootstrap, HarnessConfig, RepoLink, RunEvent, RunSummary, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
 import { clipLine } from '@/lib/ui';
 
 import { Changes } from './Changes';
@@ -13,6 +13,7 @@ import { ElapsedTime } from './ElapsedTime';
 import { Files } from './Files';
 import { Graph, type Pulse } from './Graph';
 import { HarnessGenerator, type AppliedHarness } from './HarnessGenerator';
+import { History } from './History';
 import { Insights } from './Insights';
 import { Memory } from './Memory';
 import { ProjectBrief, assembleBrief, loadDraft, saveDraft, type ProjectBriefValue } from './ProjectBrief';
@@ -40,7 +41,11 @@ interface SavedSession {
   sop: { runId: string; sopId: string; sopEngine: string; goal: string } | null;
 }
 
+/** 여러 줄 글의 첫 줄 */
+const firstLine = (text: string) => text.split('\n')[0].trimEnd();
+
 const SESSION_KEY = 'nexusforge.session';
+const ARCHIVED_NOTE = '끝나지 않고 중단됨';
 
 function loadSession(): SavedSession | null {
   try {
@@ -169,6 +174,10 @@ export function Studio() {
   // 커밋하지 않은 변경을 두고 떠나려 할 때, 사용자가 확인할 때까지 미뤄 둔 동작
   const [pendingLeave, setPendingLeave] = useState<{ label: string; count: number; go: () => void } | null>(null);
   const [checkingSandbox, setCheckingSandbox] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  // 지난 실행을 읽기 전용으로 연 상태. 서버가 기억하지 못하는 실행이라 이어서 지시하거나 재개할 수 없다.
+  const [chatArchived, setChatArchived] = useState(false);
+  const [sopArchived, setSopArchived] = useState(false);
 
   // SOP 실행
   const [sopId, setSopId] = useState('');
@@ -214,19 +223,26 @@ export function Studio() {
    */
   const restoreSession = async (b: Bootstrap): Promise<boolean> => {
     const saved = loadSession();
-    const id = saved?.chat?.id ?? saved?.sop?.runId;
-    if (!saved || !id) return false;
+    if (!saved || (!saved.chat && !saved.sop)) return false;
+    // 기록이 남아 있는 실행만 돌아갈 수 있다. 서버가 기억하지 못하는 실행은 읽기 전용으로 연다.
+    let known: RunSummary[];
     try {
-      await api.files(id);
+      known = (await api.runs()).runs;
     } catch {
+      return false;
+    }
+    const chatRun = known.find((r) => r.id === saved.chat?.id);
+    const sopRun = known.find((r) => r.id === saved.sop?.runId);
+    if (!chatRun && !sopRun) {
       sessionStorage.removeItem(SESSION_KEY);
       return false;
     }
     setRepoPath(saved.repoPath);
     setApplied(saved.applied);
     setBrief(saved.brief);
-    if (saved.sop && b.sops.some((s) => s.id === saved.sop?.sopId)) {
+    if (saved.sop && sopRun && b.sops.some((s) => s.id === saved.sop?.sopId)) {
       const { runId, sopId, sopEngine, goal } = saved.sop;
+      setSopArchived(!sopRun.live);
       latestSop.current = sopId;
       setSopId(sopId);
       setSopEngine(sopEngine);
@@ -242,8 +258,9 @@ export function Studio() {
         true,
       );
     }
-    if (saved.chat) {
+    if (saved.chat && chatRun) {
       const { id: chatId, workspace, harness, engineId } = saved.chat;
+      setChatArchived(!chatRun.live);
       setEngineId(engineId);
       setChat({ id: chatId, workspace, harness });
       chatStream.current = subscribe(
@@ -377,7 +394,24 @@ export function Studio() {
   const interactiveSop = boot?.sops.find((s) => s.interactive) ?? null;
   const sop = mode === 'chat' ? interactiveSop : (boot?.sops.find((s) => s.id === sopId) ?? null);
   const events = mode === 'chat' ? chatEvents : sopEvents;
-  const run = useMemo(() => (sop ? deriveRun(sop, events) : null), [sop, events]);
+  const archived = mode === 'chat' ? chatArchived : sopArchived;
+  const run = useMemo(() => {
+    if (!sop) return null;
+    const view = deriveRun(sop, events);
+    // 읽기 전용으로 연 지난 실행은 더 진행되지 않는다. 끝나지 않은 채 남았어도 진행 중이나 승인 대기로 보이지 않게 한다.
+    if (archived) {
+      view.approval = null;
+      view.activeStep = null;
+      if (view.status === 'running') view.status = 'stopped';
+      for (const id of Object.keys(view.steps)) if (view.steps[id] === 'active') view.steps[id] = 'pending';
+      for (const role of Object.values(view.roles)) {
+        if (role.status === 'active' || role.status === 'waiting') {
+          Object.assign(role, { status: 'idle', activity: ARCHIVED_NOTE, tone: 'warn' });
+        }
+      }
+    }
+    return view;
+  }, [sop, events, archived]);
   const usedEdges = useMemo(() => {
     const set = new Set<string>();
     for (const e of events) if (e.type === 'handoff') set.add(edgeId(e.from, e.to, e.kind));
@@ -430,6 +464,7 @@ export function Studio() {
     setError(null);
     setStopRequested(false);
     setPendingLeave(null);
+    setSopArchived(false);
     setTab((t) => (t === 'changes' ? 'timeline' : t));
   };
 
@@ -517,7 +552,64 @@ export function Studio() {
     setError(null);
     setSelected(null);
     setPendingLeave(null);
+    setChatArchived(false);
     setTab((t) => (t === 'changes' ? 'chat' : t));
+  };
+
+  /** 지난 실행 목록에서 고른 실행을 연다. 지금 보던 실행은 멈추지 않고 그대로 둔다(목록에서 다시 열 수 있다). */
+  const openRun = (picked: RunSummary) => {
+    setHistoryOpen(false);
+    setPulses([]);
+    setSelected(null);
+    setError(null);
+    setPendingLeave(null);
+    if (picked.kind === 'chat') {
+      chatStream.current?.();
+      setChatEvents([]);
+      setChat({ id: picked.id, workspace: picked.workspace, harness: '' });
+      setChatArchived(!picked.live);
+      chatStream.current = subscribe(
+        picked.id,
+        (event) => {
+          setChatEvents((list) => [...list, event]);
+          pulse(event);
+        },
+        () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
+      );
+      setMode('chat');
+      setTab('chat');
+      return;
+    }
+    const sopId = picked.sopId ?? '';
+    if (!boot?.sops.some((s) => s.id === sopId)) {
+      setError(`이 실행의 SOP '${sopId}' 정의가 더 이상 없어 열 수 없습니다. 작업 폴더는 ${picked.workspace} 에 남아 있습니다.`);
+      return;
+    }
+    sopStream.current?.();
+    setSopEvents([]);
+    setStopRequested(false);
+    latestSop.current = sopId;
+    setSopId(sopId);
+    // 목표 칸에는 그 실행의 목표를 그대로 보여 준다. 적용해 둔 브리프는 이 실행의 것이 아니므로 뗀다.
+    setBrief(null);
+    setGoal(picked.goal ?? '');
+    // 실제 엔진으로 돌린 실행인지 시뮬레이션인지 표시를 맞춘다.
+    const engines = boot?.engines ?? [];
+    const used = engines.find((e) => e.name === picked.provider || e.id === picked.provider);
+    setSopEngine(picked.provider === 'simulated' ? '' : (used?.id ?? engines[0]?.id ?? ''));
+    setRunId(picked.id);
+    setSopArchived(!picked.live);
+    sopStream.current = subscribe(
+      picked.id,
+      (event) => {
+        setSopEvents((list) => [...list, event]);
+        pulse(event);
+      },
+      () => setError('서버와의 연결이 끊겼습니다. 실행 기록은 여기까지입니다.'),
+      true,
+    );
+    setMode('sop');
+    setTab('timeline');
   };
 
   const sendChat = async (text: string) => {
@@ -576,14 +668,16 @@ export function Studio() {
 
   const isChat = mode === 'chat';
   const running = run.status === 'running';
-  const chatBusy = isChat && (running || sending);
+  const chatBusy = isChat && !chatArchived && (running || sending);
   const engine = boot.engines.find((e) => e.id === engineId) ?? null;
   const usedSkills = new Set(sop.steps.flatMap((s) => s.skills));
   const selectedRole = sop.roles.find((r) => r.id === selected) ?? null;
   const done = sop.steps.filter((s) => run.steps[s.id] === 'done').length;
   const turns = chatEvents.filter((e) => e.type === 'chat.user').length;
   const sandboxDown = sandbox !== null && !sandbox.ready;
-  const chatBlocked = !engine
+  const chatBlocked = chatArchived
+    ? '지난 대화를 읽기 전용으로 열었습니다. 기록과 파일을 볼 수 있고 저장소 변경은 커밋할 수 있지만, 이어서 지시할 수는 없습니다. 새로 시작하려면 "새 대화"를 누르세요.'
+    : !engine
     ? 'engines.toml 에 등록된 AI 엔진이 없습니다.'
     : !engine.available
       ? `${engine.name} CLI 가 설치돼 있지 않습니다. ${engine.loginHint ?? ''}`
@@ -793,7 +887,7 @@ export function Studio() {
             </select>
             <input
               className="goal"
-              value={brief ? brief.summary : goal}
+              value={brief ? brief.summary : firstLine(goal)}
               onChange={(e) => !brief && setGoal(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && !running && goal.trim() && !repoBad && void leave('새로 실행', startSop)}
               placeholder="무엇을 만들까요? 한 문장으로 적거나, 프로젝트 설정에서 템플릿으로 작성하세요"
@@ -836,6 +930,9 @@ export function Studio() {
           </button>
         )}
 
+        <button className="btn" onClick={() => setHistoryOpen(true)} title="지난 대화와 SOP 실행을 다시 엽니다. 기록과 파일을 보고, 저장소 변경을 커밋할 수 있습니다.">
+          지난 실행
+        </button>
         <button className="btn" onClick={() => setInsightsOpen(true)} title="실행 기록의 실패 패턴에서 스킬·하네스 개선안을 제안받습니다">
           개선 제안
         </button>
@@ -852,7 +949,7 @@ export function Studio() {
                 {stopRequested ? '멈추는 중…' : '중단'}
               </button>
             )}
-            {(run.status === 'stopped' || (run.status === 'failed' && runId)) && (
+            {!sopArchived && (run.status === 'stopped' || (run.status === 'failed' && runId)) && (
               <button className="btn btn-primary run-btn" onClick={resumeSop} disabled={sandboxDown}
                 title={run.status === 'failed'
                   ? '실패한 단계부터 같은 작업 폴더에서 다시 실행합니다. 끝낸 단계는 다시 하지 않습니다.'
@@ -874,7 +971,12 @@ export function Studio() {
       </header>
 
       <div className="stepper">
-        <ElapsedTime events={events} interactive={isChat} />
+        <ElapsedTime events={events} interactive={isChat} frozen={archived} />
+        {archived && (
+          <span className="badge-archived" role="status" title="서버가 기억하지 못하는 지난 실행입니다. 기록과 파일을 볼 수 있고 저장소 변경은 커밋할 수 있지만, 이어서 실행하거나 지시할 수는 없습니다.">
+            지난 실행 · 읽기 전용
+          </span>
+        )}
         {isChat ? (
           <>
             <span className="badge-real" title="선택한 AI 엔진을 구독 계정으로 호출합니다. 엔진에는 도구가 없고, 모든 행동은 하네스를 거쳐 격리 작업 폴더에서 수행됩니다.">
@@ -906,7 +1008,7 @@ export function Studio() {
               {run.status === 'running' && (run.approval ? '승인 대기' : `진행 ${done}/${sop.steps.length}`)}
               {run.status === 'completed' && '완료'}
               {run.status === 'failed' && '실패'}
-              {run.status === 'stopped' && '멈춤'}
+              {run.status === 'stopped' && (sopArchived ? '끝나지 않고 중단됨' : '멈춤')}
             </span>
           </>
         )}
@@ -932,7 +1034,7 @@ export function Studio() {
           {pendingLeave && (
             <div className="banner banner-warn banner-ask" role="alertdialog" aria-label="커밋하지 않은 변경">
               <span>
-                커밋하지 않은 변경이 {pendingLeave.count}개 있습니다. 떠나면 이 화면에서는 더 이상 커밋할 수 없습니다. 작업 폴더는 지워지지 않고 남습니다.
+                커밋하지 않은 변경이 {pendingLeave.count}개 있습니다. 지금 떠나도 작업 폴더는 남고, "지난 실행"에서 다시 열어 커밋할 수 있습니다.
               </span>
               <div>
                 <button
@@ -952,7 +1054,7 @@ export function Studio() {
                     go();
                   }}
                 >
-                  버리고 {pendingLeave.label}
+                  두고 {pendingLeave.label}
                 </button>
                 <button className="btn btn-ghost" onClick={() => setPendingLeave(null)}>
                   취소
@@ -962,7 +1064,7 @@ export function Studio() {
           )}
           {!pendingLeave && (error || (!isChat && run.failReason)) && <div className="banner banner-bad">{error ?? run.failReason}</div>}
           {!pendingLeave && !isChat && run.status === 'completed' && <div className="banner banner-ok">완료 조건을 충족해 실행을 마쳤습니다</div>}
-          {!pendingLeave && !isChat && !error && run.status === 'stopped' && (
+          {!pendingLeave && !isChat && !error && !sopArchived && run.status === 'stopped' && (
             <div className="banner banner-warn">
               실행을 멈췄습니다{run.stoppedAt ? ` · 재개하면 '${sop.steps.find((s) => s.id === run.stoppedAt)?.title ?? run.stoppedAt}' 단계부터 다시 합니다` : ''}
             </div>
@@ -1053,6 +1155,9 @@ export function Studio() {
           onClose={() => setInsightsOpen(false)}
           onApplied={reloadBoot}
         />
+      )}
+      {historyOpen && (
+        <History sops={boot.sops} currentId={activeRunId} onOpen={openRun} onClose={() => setHistoryOpen(false)} />
       )}
       {briefOpen && (
         <ProjectBrief

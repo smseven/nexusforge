@@ -71,6 +71,50 @@ impl Run {
         Ok(run)
     }
 
+    /// 디스크에 남은 지난 실행을 다시 연다: 감사 로그의 이벤트, 작업 폴더, 저장소 연결.
+    /// 기록을 보고 파일을 읽고 저장소 변경을 커밋할 수 있다. 이어서 실행하거나 지시할 수는 없다.
+    /// 아무것도 기록에 덧붙이지 않는다. 끝나지 않은 채 남은 실행은 이 프로세스 안에서만 "멈춤"으로 본다.
+    pub fn open(data_root: &Path, id: &str) -> anyhow::Result<Arc<Self>> {
+        // 실행 id 는 16진수 12자리다. 그 밖의 값은 경로로 쓰지 않는다.
+        if id.len() != 12 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("실행 id 형식이 아닙니다");
+        }
+        let dir = data_root.join("runs").join(id);
+        let text = std::fs::read_to_string(dir.join("audit.jsonl")).map_err(|_| anyhow::anyhow!("실행 기록을 찾을 수 없습니다"))?;
+        // 예전 형식이거나 쓰다 끊긴 줄은 건너뛴다.
+        let events: Vec<RunEvent> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        let mut status = RunStatus::Stopped;
+        let mut sop_id = String::from("interactive");
+        let mut repo = None;
+        for event in &events {
+            match &event.body {
+                EventBody::RunStarted { sop_id: id, .. } => {
+                    sop_id = id.clone();
+                    status = RunStatus::Running;
+                }
+                EventBody::RunResumed { .. } => status = RunStatus::Running,
+                EventBody::RunCompleted {} => status = RunStatus::Completed,
+                EventBody::RunFailed { .. } => status = RunStatus::Failed,
+                EventBody::RunStopped { .. } => status = RunStatus::Stopped,
+                EventBody::RepoAttached { source, base, base_branch, branch, dirty } => {
+                    repo = Some(RepoLink::restore(source.clone(), base.clone(), base_branch.clone(), branch.clone(), *dirty, &dir));
+                }
+                _ => {}
+            }
+        }
+        // 이 실행을 돌리던 프로세스는 없다. 끝나지 않은 채 남았으면 멈춘 것으로 본다.
+        if status == RunStatus::Running {
+            status = RunStatus::Stopped;
+        }
+        let run = Self::build(id.to_string(), &sop_id, dir, repo);
+        {
+            let mut inner = run.inner.lock().unwrap();
+            inner.events = events;
+            inner.status = status;
+        }
+        Ok(run)
+    }
+
     fn build(id: String, sop_id: &str, dir: PathBuf, repo: Option<RepoLink>) -> Arc<Self> {
         let (tx, _) = broadcast::channel(1024);
         Arc::new(Self {
@@ -154,7 +198,8 @@ impl Run {
             _ => {}
         }
         let event = RunEvent {
-            seq: inner.events.len() as u64 + 1,
+            // 다시 연 기록은 건너뛴 줄이 있을 수 있어, 개수가 아니라 마지막 번호에서 이어 간다.
+            seq: inner.events.last().map(|e| e.seq).unwrap_or(0) + 1,
             ts: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
             run_id: self.id.clone(),
             body,

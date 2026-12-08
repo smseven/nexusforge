@@ -212,6 +212,33 @@ async fn agent_edits_the_checkout_and_only_a_human_commit_reaches_the_branch() {
     assert_eq!(git(&source, &["rev-parse", &link.branch]), second.commit);
     assert_eq!(git(&source, &["rev-parse", &format!("{}~1", link.branch)]), done.commit);
 
+    // 지난 실행으로 다시 열어도(서버를 다시 시작한 뒤와 같다) 기록이 그대로이고, 남은 변경을 커밋할 수 있다.
+    write(&workspace, "src/pow.mjs", "export const pow = (a, b) => a ** b;\n");
+    let reopened = Run::open(&data, &s.run.id).unwrap();
+    assert_eq!(reopened.events().len(), s.run.events().len());
+    assert_eq!(reopened.status(), nexus_core::model::RunStatus::Stopped, "다시 연 실행은 진행 중이 아니다");
+    let relink = reopened.repo().unwrap();
+    assert_eq!((relink.branch.as_str(), relink.base.as_str()), (link.branch.as_str(), head.as_str()));
+    let pending = relink.changes(&reopened.workspace()).unwrap();
+    assert_eq!(pending.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["src/pow.mjs"]);
+    let later = relink.commit(&reopened.workspace(), "pow 추가", &pending.tree).unwrap();
+    assert_eq!(git(&source, &["rev-parse", &link.branch]), later.commit);
+    assert!(!source.join("hook-ran").exists(), "다시 연 실행에서도 저장소의 훅을 실행하지 않는다");
+    // 다시 열어도 기록에는 아무것도 덧붙이지 않는다.
+    assert_eq!(Run::open(&data, &s.run.id).unwrap().events().len(), s.run.events().len());
+    // 실행 id 가 아닌 값은 경로로 쓰지 않는다.
+    assert!(Run::open(&data, "../../secret").is_err());
+    assert!(Run::open(&data, "0123456789ab").is_err(), "없는 실행");
+
+    // 지난 실행 목록은 기록만으로 만들어진다.
+    let listed = nexus_core::history::list(&data, 10);
+    assert_eq!(listed.len(), 1);
+    let item = &listed[0];
+    assert_eq!((item.id.as_str(), item.kind, item.status, item.turns), (s.run.id.as_str(), "chat", "idle", 1));
+    assert_eq!(item.title, "sub 함수 추가");
+    assert_eq!(item.repo.as_ref().map(|r| r.branch.as_str()), Some(link.branch.as_str()));
+    assert!(nexus_core::history::list(&data, 0).is_empty());
+
     // 누군가 브랜치를 다른 곳으로 옮겼으면 덮어쓰지 않는다.
     git(&source, &["branch", "-f", &link.branch, &head]);
     git(&source, &["commit", "-q", "--allow-empty", "-m", "elsewhere", "--no-verify"]);

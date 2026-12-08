@@ -19,18 +19,30 @@ await writeFile(join(fixture, 'harness.toml'), harness);
 // 파일을 추가하면 목록에 나타나는지 확인할 템플릿
 await writeFile(join(fixture, 'templates/brief/industry/zz-fixture.md'), '---\nname: 검증용 업종\ndescription: 파일 추가 확인\nsummary: 검증용 요약\n---\n\n## PRD\n- 검증용 요구사항\n');
 
-const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true,
-  env: { ...process.env, NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: '4780', NEXUS_PACE_MS: '0' },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-server.stdout.on('data', (data) => process.stdout.write(data));
-server.stderr.on('data', (data) => process.stderr.write(data));
-let browser;
-try {
+/** 서버를 띄우고 응답할 때까지 기다린다. 다시 시작해도 같은 데이터 폴더를 쓴다. */
+async function startServer() {
+  const child = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true,
+    env: { ...process.env, NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: '4780', NEXUS_PACE_MS: '0' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', (data) => process.stdout.write(data));
+  child.stderr.on('data', (data) => process.stderr.write(data));
   for (let i = 0; i < 100; i++) {
-    try { if ((await fetch('http://127.0.0.1:4780/api/bootstrap')).ok) break; } catch {}
+    try { if ((await fetch('http://127.0.0.1:4780/api/bootstrap')).ok) return child; } catch {}
     await new Promise((done) => setTimeout(done, 100));
   }
+  child.kill();
+  throw new Error('서버가 응답하지 않습니다');
+}
+async function stopServer(child) {
+  const exited = new Promise((done) => child.once('exit', done));
+  child.kill();
+  await exited;
+}
+
+let server = await startServer();
+let browser;
+try {
   const boot = await (await fetch('http://127.0.0.1:4780/api/bootstrap')).json();
   const kinds = (kind) => boot.briefTemplates.filter((t) => t.kind === kind);
   assert(kinds('industry').length >= 5 && kinds('architecture').length >= 4 && kinds('language').length >= 5);
@@ -139,6 +151,56 @@ try {
   await page.locator('.harness-btn.is-applied', { hasText: 'Node.js' }).waitFor();
   assert.equal(await page.getByLabel('SOP 선택').inputValue(), 'fullstack-feature');
 
+  // 지난 실행 목록: 지금 보는 실행이 맨 위에 "이어서 가능"으로 나온다.
+  const history = page.getByRole('dialog', { name: '지난 실행' });
+  const rows = history.locator('.history-list li');
+  await page.getByRole('button', { name: '지난 실행', exact: true }).click();
+  await rows.first().waitFor();
+  assert.equal(await rows.count(), 1);
+  assert((await rows.first().textContent()).includes('동네 빵집 온라인 주문 MVP') && (await rows.first().textContent()).includes('이어서 가능'));
+  assert(await rows.first().getByRole('button', { name: /열기$/ }).isDisabled(), '지금 열려 있는 실행은 다시 열 필요가 없다');
+  await page.keyboard.press('Escape');
+  await history.waitFor({ state: 'detached' });
+
+  // 서버를 다시 시작해도 기록은 남는다. 새로 고치면 같은 실행이 읽기 전용으로 열리고, 승인·재개는 할 수 없다.
+  await stopServer(server);
+  server = await startServer();
+  await page.reload();
+  await page.locator('.badge-archived').waitFor();
+  await page.locator('.tl-row', { hasText: '동네 빵집 온라인 주문 MVP' }).first().waitFor();
+  assert.equal(await page.locator('.approval').count(), 0, '읽기 전용 실행에는 승인 버튼이 없다');
+  assert.equal(await page.getByRole('button', { name: '재개', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('timer').textContent(), await (async () => { await page.waitForTimeout(1200); return page.getByRole('timer').textContent(); })(), '읽기 전용 실행의 경과 시간은 흐르지 않는다');
+  const oldRunId = (await (await fetch('http://127.0.0.1:4780/api/runs')).json()).runs[0].id;
+  // 읽기 전용 실행을 재개하려 하면 서버도 거절한다. 없는 실행과 id 가 아닌 값은 찾지 못한다.
+  assert.equal((await fetch(`http://127.0.0.1:4780/api/runs/${oldRunId}/resume`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 400);
+  assert.equal((await fetch('http://127.0.0.1:4780/api/runs/0123456789ab/files')).status, 404);
+  assert.equal((await fetch('http://127.0.0.1:4780/api/runs/..%2F..%2Fharness/files')).status, 404);
+
+  // 새 실행을 시작한 뒤에도, 목록에서 앞선 실행을 다시 열 수 있다.
+  await page.getByRole('button', { name: '새로 실행', exact: true }).click();
+  await page.locator('.badge-archived').waitFor({ state: 'detached' });
+  await page.locator('.tl-row').first().waitFor({ timeout: 60_000 });
+  await page.getByRole('button', { name: '지난 실행', exact: true }).click();
+  await rows.nth(1).waitFor();
+  assert.equal(await rows.count(), 2);
+  assert((await rows.nth(0).textContent()).includes('이어서 가능'));
+  assert((await rows.nth(1).textContent()).includes('읽기 전용') && (await rows.nth(1).textContent()).includes('중단됨'));
+  await page.waitForTimeout(400); // 대화상자가 나타나는 움직임이 끝난 뒤에 찍는다
+  await page.screenshot({ path: '.nexus/history-list.png', fullPage: true });
+  await rows.nth(1).getByRole('button', { name: /열기$/ }).click();
+  await history.waitFor({ state: 'detached' });
+  await page.locator('.badge-archived').waitFor();
+  await page.locator('.tl-row', { hasText: '동네 빵집 온라인 주문 MVP' }).first().waitFor();
+  // 읽기 전용 실행은 진행 중인 것처럼 보이지 않는다: 활성 단계가 없고, 목표 칸에는 목표의 첫 줄만 나온다.
+  assert.equal(await page.locator('.stepper li.st-active').count(), 0);
+  assert.equal(await page.getByLabel('목표', { exact: true }).inputValue(), '동네 빵집 온라인 주문 MVP');
+  await page.screenshot({ path: '.nexus/history-opened.png', fullPage: true });
+  // 다시 목록을 열어 진행 중이던 새 실행으로 돌아간다.
+  await page.getByRole('button', { name: '지난 실행', exact: true }).click();
+  await rows.nth(0).getByRole('button', { name: /열기$/ }).click();
+  await page.locator('.badge-archived').waitFor({ state: 'detached' });
+
   // 새 탭에서 열면 새로 시작하되, 프로젝트 설정은 지난번에 적용한 내용을 불러온다.
   const fresh = await context.newPage();
   fresh.on('pageerror', (error) => errors.push(error.message));
@@ -150,7 +212,7 @@ try {
   assert.equal(await again.getByLabel('한 줄 요약', { exact: true }).inputValue(), '동네 빵집 온라인 주문 MVP');
   assert(await again.getByRole('group', { name: '업종', exact: true }).getByRole('button', { name: /커머스/ }).getAttribute('aria-pressed') === 'true');
   assert.deepEqual(errors, []);
-  console.log(`PASS: project brief (${runtime}); fits 1366px, repo check suggests a harness, Esc closes dialogs, templates fill the form, manual edits survive, brief becomes the goal with the matching harness, reload returns to the run, draft is restored; no browser errors.`);
+  console.log(`PASS: project brief (${runtime}); fits 1366px, repo check suggests a harness, Esc closes dialogs, templates fill the form, manual edits survive, brief becomes the goal with the matching harness, reload returns to the run, past runs are listed and reopen read-only after a server restart, draft is restored; no browser errors.`);
 } finally {
   await browser?.close();
   server.kill();

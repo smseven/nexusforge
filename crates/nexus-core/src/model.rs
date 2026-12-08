@@ -124,14 +124,14 @@ pub struct HookExecutionResult {
     pub commands: Vec<HookCommandResult>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExitItem {
     pub label: String,
     pub ok: bool,
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HandoffKind {
     Artifact,
@@ -139,14 +139,14 @@ pub enum HandoffKind {
     Feedback,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookPhase {
     PostEdit,
     PreExit,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum EventBody {
     #[serde(rename = "run.started", rename_all = "camelCase")]
@@ -210,7 +210,7 @@ pub enum EventBody {
     RepoCommitted { branch: String, commit: String, files: usize, message: String },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunEvent {
     pub seq: u64,
     pub ts: u64,

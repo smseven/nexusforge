@@ -1771,6 +1771,78 @@ select:focus-visible,
 .elapsed-time { display: inline-flex; flex: none; align-items: center; gap: 8px; white-space: nowrap; font-size: 12px; }
 .elapsed-time b { font-variant-numeric: tabular-nums; font-family: monospace; }
 
+/* ---------- 지난 실행 ---------- */
+
+.badge-archived {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--amber);
+  border: 1px dashed rgba(245, 193, 92, 0.5);
+  border-radius: 999px;
+  padding: 2px 10px;
+  cursor: help;
+  white-space: nowrap;
+}
+.history {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+}
+.history-filter {
+  flex: none;
+  width: 100%;
+}
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.history-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.history-list li.is-current {
+  border-color: rgba(255, 138, 76, 0.6);
+}
+.history-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.history-main b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.history-main small {
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.history-main .history-repo {
+  color: var(--violet);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.history-list .chip,
+.history-list .btn {
+  flex: none;
+}
+
 /* ---------- 프로젝트 설정(브리프) ---------- */
 
 .modal-wide {

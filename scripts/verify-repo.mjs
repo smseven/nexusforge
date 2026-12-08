@@ -160,6 +160,17 @@ try {
   await page.locator('.badge-repo').waitFor();
   assert.equal(await page.getByLabel('기존 저장소 경로').inputValue(), sample);
   assert(await page.getByLabel('기존 저장소 경로').isDisabled(), '돌아온 대화의 저장소는 바꿀 수 없다');
+  // 변경을 커밋하지 않은 채 새 대화로 떠나도, 지난 실행 목록에서 다시 열어 커밋할 수 있다.
+  await page.getByRole('button', { name: '새 대화', exact: true }).click();
+  await ask.getByRole('button', { name: '두고 새 대화 시작', exact: true }).click();
+  await page.locator('.bubble-user').waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: '지난 실행', exact: true }).click();
+  const past = page.getByRole('dialog', { name: '지난 실행' }).locator('.history-list li').first();
+  await past.waitFor();
+  assert((await past.textContent()).includes('multiply') && (await past.textContent()).includes('커밋 없음') && (await past.textContent()).includes('이어서 가능'));
+  await past.getByRole('button', { name: /열기$/ }).click();
+  await page.locator('.bubble-user').first().waitFor();
+  await page.locator('.badge-repo').waitFor();
   await tab(/^변경/).click();
   await page.locator('.change-list li').first().waitFor();
   const chatFiles = await page.locator('.change-list code').allTextContents();

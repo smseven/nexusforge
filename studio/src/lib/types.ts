@@ -144,6 +144,29 @@ export interface BriefTemplate {
   sections: Record<BriefField, string>;
 }
 
+/** 지난 실행 목록의 한 줄. 감사 로그에서 만든 요약이다. */
+export interface RunSummary {
+  id: string;
+  kind: 'sop' | 'chat';
+  sopId?: string | null;
+  /** SOP 는 목표의 첫 줄, 대화는 첫 지시의 첫 줄 */
+  title: string;
+  goal?: string | null;
+  /** SOP 실행의 에이전트: "simulated" 또는 엔진 이름 */
+  provider?: string | null;
+  startedTs: number;
+  lastTs: number;
+  /** 기록에 남은 마지막 상태. running 인데 live 가 아니면 끝나지 않은 채 남은 실행이다. */
+  status: 'running' | 'completed' | 'failed' | 'stopped' | 'idle';
+  events: number;
+  turns: number;
+  repo?: { source: string; branch: string } | null;
+  commits: number;
+  workspace: string;
+  /** 서버가 아직 기억하고 있어 이어서 쓸 수 있는지. 아니면 읽기 전용으로 열린다. */
+  live: boolean;
+}
+
 /** 실행에 연결한 기존 저장소 */
 export interface RepoLink {
   /** 원본 저장소의 최상위 폴더 */

@@ -20,9 +20,13 @@ export function elapsedTime(events: RunEvent[], interactive: boolean, now: numbe
   return { ms: ms + (started === null ? 0 : Math.max(0, now - started)), active: started !== null };
 }
 
-export function ElapsedTime({ events, interactive }: { events: RunEvent[]; interactive: boolean }) {
+/** `frozen` 이면(지난 실행을 읽기 전용으로 연 경우) 끝나지 않은 구간도 마지막 기록 시각까지만 센다. */
+export function ElapsedTime({ events, interactive, frozen = false }: { events: RunEvent[]; interactive: boolean; frozen?: boolean }) {
   const [now, setNow] = useState(() => Date.now());
-  const { ms, active } = elapsedTime(events, interactive, now);
+  const lastTs = events.length > 0 ? events[events.length - 1].ts : 0;
+  const measured = elapsedTime(events, interactive, frozen ? lastTs : now);
+  const ms = measured.ms;
+  const active = measured.active && !frozen;
   useEffect(() => {
     if (!active) return;
     setNow(Date.now());
