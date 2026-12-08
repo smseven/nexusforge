@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 
 import type { RunEvent, Sop } from '@/lib/types';
+import { useStickToBottom } from '@/lib/ui';
 
 import { EventRow } from './Timeline';
 
@@ -44,16 +45,15 @@ export function Chat({
   onStop: () => void;
 }) {
   const [text, setText] = useState('');
-  const end = useRef<HTMLDivElement>(null);
   const roleName = (id: string) => sop.roles.find((r) => r.id === id)?.name ?? id;
-
-  useEffect(() => {
-    end.current?.scrollIntoView({ block: 'end' });
-  }, [events.length, busy]);
+  // 새 활동이 오면 맨 아래를 따라가되, 위로 올려 읽는 중이면 그대로 둔다.
+  const scroll = useStickToBottom<HTMLDivElement>(`${events.length}:${busy}`);
 
   const send = (value: string) => {
     const trimmed = value.trim();
     if (!trimmed || busy || blocked) return;
+    // 직접 보낸 지시는 항상 보이게 맨 아래로 간다.
+    scroll.stick();
     onSend(trimmed);
     setText('');
   };
@@ -64,7 +64,7 @@ export function Chat({
 
   return (
     <div className="chat">
-      <div className="chat-thread">
+      <div className="chat-thread" ref={scroll.ref} onScroll={scroll.onScroll}>
         {items.length === 0 && (
           <div className="chat-empty">
             <b>무엇을 만들까요?</b>
@@ -117,7 +117,6 @@ export function Chat({
             <span>{engineName} 작업 중</span>
           </div>
         )}
-        <div ref={end} />
       </div>
 
       <form

@@ -6,6 +6,7 @@ import type {
   MemoryEntry,
   Proposal,
   RepoChanges,
+  RepoLink,
   RunEvent,
   SandboxStatus,
   WorkspaceFile,
@@ -62,6 +63,9 @@ export const api = {
     request<{ proposal: Proposal; proposals: Proposal[] }>(`/api/insights/proposals/${id}`, { approve }),
   sandboxStatus: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/status', { harnessToml }),
   sandboxPull: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/pull', { harnessToml }),
+  /** 연결하려는 저장소를 시작 전에 확인한다. 저장소가 아니면 이유와 함께 실패한다. */
+  inspectRepo: (path: string) =>
+    request<{ repo: Omit<RepoLink, 'branch'>; stacks: string[]; presets: string[] }>('/api/repo/inspect', { path }),
   detect: (path: string) =>
     request<{ stacks: string[]; presets: string[]; hasHarness: boolean }>('/api/harness/detect', { path }),
   generate: (presets: string[], level: string, minCoverage?: number) =>

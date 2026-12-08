@@ -3,6 +3,7 @@
 import { useState } from 'react';
 
 import type { BriefField, BriefTemplate, HarnessPreset } from '@/lib/types';
+import { useEscape } from '@/lib/ui';
 
 type Kind = BriefTemplate['kind'];
 
@@ -90,6 +91,7 @@ export function ProjectBrief({
 }) {
   const [value, setValue] = useState<ProjectBriefValue>(() => initial ?? emptyBrief());
   const [withHarness, setWithHarness] = useState(true);
+  useEscape(onClose);
 
   const pick = (kind: Kind, id: string) => templates.find((t) => t.kind === kind && t.id === id) ?? null;
   /** 고른 템플릿들의 같은 항목을 업종 → 아키텍처 → 언어 순으로 이어 붙인다. */

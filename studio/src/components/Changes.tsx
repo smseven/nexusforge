@@ -37,6 +37,7 @@ export function Changes({
   const [message, setMessage] = useState('');
   const [committing, setCommitting] = useState(false);
   const [reload, setReload] = useState(0);
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     let stale = false;
@@ -104,8 +105,18 @@ export function Changes({
           <span>
             <code>{last.commit.slice(0, 12)}</code> · 파일 {last.files}개 · {last.message.split(/\r?\n/)[0]}
           </span>
-          <span>
+          <span className="changes-next">
             반영하려면 원본 저장소에서 <code>git merge {repo.branch}</code>
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                void navigator.clipboard.writeText(`git -C "${repo.source}" merge ${repo.branch}`).then(() => setCopied(true));
+              }}
+              title="원본 저장소 경로를 포함한 병합 명령을 복사합니다."
+            >
+              {copied ? '복사했습니다' : '명령 복사'}
+            </button>
           </span>
         </div>
       )}

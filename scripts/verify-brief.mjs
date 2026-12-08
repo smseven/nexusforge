@@ -40,9 +40,25 @@ try {
   assert.equal(long.status, 400);
 
   browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
-  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+  // 탭을 하나 더 열어야 하므로 컨텍스트를 직접 만든다(같은 컨텍스트의 탭끼리는 브라우저 저장소를 함께 쓴다).
+  const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
+  const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  // 흔한 노트북 폭에서도 화면이 옆으로 넘치지 않고, 실행 버튼이 화면 안에 있다.
+  const narrow = await browser.newPage({ viewport: { width: 1366, height: 768 } });
+  await narrow.goto('http://127.0.0.1:4780');
+  for (const mode of ['대화형 개발', 'SOP 실행']) {
+    await narrow.getByRole('tab', { name: mode, exact: true }).click();
+    const fit = await narrow.evaluate(() => ({
+      page: document.documentElement.scrollWidth <= innerWidth,
+      controls: [...document.querySelectorAll('.topbar button, .topbar input, .topbar select')]
+        .every((el) => el.getBoundingClientRect().left >= 0 && el.getBoundingClientRect().right <= innerWidth),
+    }));
+    assert.deepEqual(fit, { page: true, controls: true }, `${mode} 화면이 1366 폭에 들어가야 한다`);
+  }
+  await narrow.close();
+
   await page.goto('http://127.0.0.1:4780');
   await page.getByRole('tab', { name: 'SOP 실행', exact: true }).click();
   await page.getByLabel('SOP 선택').selectOption('fullstack-feature');
@@ -51,6 +67,21 @@ try {
   const dialog = page.getByRole('dialog', { name: '프로젝트 설정' });
   const field = (name) => dialog.getByLabel(name, { exact: true });
   const pickIn = (group, name) => dialog.getByRole('group', { name: group, exact: true }).getByRole('button', { name });
+  // 저장소 경로를 적으면 시작 전에 확인하고, 스택에 맞는 하네스를 한 번에 적용할 수 있다(이 저장소 자신은 Rust).
+  await page.getByLabel('기존 저장소 경로').fill(resolve('.'));
+  const repoBadge = page.locator('.badge-repo', { hasText: '저장소 확인됨' });
+  await repoBadge.waitFor();
+  assert((await repoBadge.textContent()).includes('rust'));
+  await repoBadge.getByRole('button', { name: '맞는 하네스 적용' }).click();
+  await page.locator('.harness-btn.is-applied', { hasText: '저장소 감지' }).waitFor();
+  await page.getByLabel('기존 저장소 경로').fill('');
+  await repoBadge.waitFor({ state: 'detached' });
+
+  await page.getByRole('button', { name: /^프로젝트 설정/ }).click();
+  await dialog.waitFor();
+  // Esc 로 닫을 수 있다.
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'detached' });
   await page.getByRole('button', { name: /^프로젝트 설정/ }).click();
   await dialog.waitFor();
   assert(await pickIn('업종', /검증용 업종/).isVisible(), '추가한 템플릿 파일이 목록에 나타난다');
@@ -101,15 +132,25 @@ try {
   assert(sent.startsWith('동네 빵집 온라인 주문 MVP\n'));
   await page.screenshot({ path: '.nexus/brief-run.png', fullPage: true });
 
-  // 새로 열어도 지난번 내용을 불러온다.
+  // 새로 고쳐도 진행 중이던 실행으로 돌아온다: 같은 기록, 같은 목표, 같은 하네스.
   await page.reload();
-  await page.getByRole('button', { name: /^프로젝트 설정/ }).click();
-  await dialog.waitFor();
-  assert((await dialog.locator('.brief-restored').textContent()).includes('불러왔습니다'));
-  assert.equal(await field('한 줄 요약').inputValue(), '동네 빵집 온라인 주문 MVP');
-  assert(await pickIn('업종', /커머스/).getAttribute('aria-pressed') === 'true');
+  await page.locator('.tl-row', { hasText: '동네 빵집 온라인 주문 MVP' }).first().waitFor();
+  assert.equal(await page.getByLabel('목표', { exact: true }).inputValue(), '동네 빵집 온라인 주문 MVP');
+  await page.locator('.harness-btn.is-applied', { hasText: 'Node.js' }).waitFor();
+  assert.equal(await page.getByLabel('SOP 선택').inputValue(), 'fullstack-feature');
+
+  // 새 탭에서 열면 새로 시작하되, 프로젝트 설정은 지난번에 적용한 내용을 불러온다.
+  const fresh = await context.newPage();
+  fresh.on('pageerror', (error) => errors.push(error.message));
+  await fresh.goto('http://127.0.0.1:4780');
+  await fresh.getByRole('button', { name: /^프로젝트 설정/ }).click();
+  const again = fresh.getByRole('dialog', { name: '프로젝트 설정' });
+  await again.waitFor();
+  assert((await again.locator('.brief-restored').textContent()).includes('불러왔습니다'));
+  assert.equal(await again.getByLabel('한 줄 요약', { exact: true }).inputValue(), '동네 빵집 온라인 주문 MVP');
+  assert(await again.getByRole('group', { name: '업종', exact: true }).getByRole('button', { name: /커머스/ }).getAttribute('aria-pressed') === 'true');
   assert.deepEqual(errors, []);
-  console.log(`PASS: project brief (${runtime}); templates fill the form, manual edits survive, brief becomes the goal with the matching harness, draft is restored; no browser errors.`);
+  console.log(`PASS: project brief (${runtime}); fits 1366px, repo check suggests a harness, Esc closes dialogs, templates fill the form, manual edits survive, brief becomes the goal with the matching harness, reload returns to the run, draft is restored; no browser errors.`);
 } finally {
   await browser?.close();
   server.kill();

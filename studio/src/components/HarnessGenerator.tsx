@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 
 import { api } from '@/lib/api';
 import type { Generated, HarnessConfig, HarnessPreset } from '@/lib/types';
+import { useEscape } from '@/lib/ui';
 
 export type Level = 'relaxed' | 'standard' | 'strict';
 
@@ -19,6 +20,8 @@ export interface AppliedHarness {
   config: HarnessConfig;
   /** SOP 의 권장 프리셋으로 자동 적용했으면 그 SOP id. 사용자가 직접 고른 하네스는 비어 있다. */
   fromSop?: string;
+  /** 연결할 저장소에서 감지한 스택으로 적용한 것이면 그 저장소 경로 */
+  fromRepo?: string;
 }
 
 export function HarnessGenerator({
@@ -39,6 +42,7 @@ export function HarnessGenerator({
   const [notice, setNotice] = useState<string | null>(null);
   const [hasHarness, setHasHarness] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  useEscape(onClose);
 
   // 선택이 바뀔 때마다 미리보기를 다시 만든다.
   useEffect(() => {

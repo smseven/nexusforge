@@ -1,8 +1,7 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
-
 import type { RunEvent, Sop } from '@/lib/types';
+import { useStickToBottom } from '@/lib/ui';
 
 const RULE_LABEL: Record<string, string> = {
   blocked_command: '차단 명령',
@@ -226,12 +225,9 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
 }
 
 export function Timeline({ sop, events, filterRole }: { sop: Sop; events: RunEvent[]; filterRole: string | null }) {
-  const end = useRef<HTMLDivElement>(null);
   const roleName = (id: string) => sop.roles.find((r) => r.id === id)?.name ?? id;
-
-  useEffect(() => {
-    end.current?.scrollIntoView({ block: 'end' });
-  }, [events.length]);
+  // 새 이벤트가 오면 맨 아래를 따라가되, 위로 올려 읽는 중이면 그대로 둔다.
+  const scroll = useStickToBottom<HTMLDivElement>(events.length);
 
   const visible = events.filter((e) => {
     if (e.type === 'step.completed') return false;
@@ -250,7 +246,7 @@ export function Timeline({ sop, events, filterRole }: { sop: Sop; events: RunEve
   }
 
   return (
-    <div className="timeline">
+    <div className="timeline" ref={scroll.ref} onScroll={scroll.onScroll}>
       {visible.map((e) =>
         e.type === 'step.started' ? (
           <div key={e.seq} className="tl-step">
@@ -262,7 +258,6 @@ export function Timeline({ sop, events, filterRole }: { sop: Sop; events: RunEve
           <EventRow key={e.seq} e={e} roleName={roleName} />
         ),
       )}
-      <div ref={end} />
     </div>
   );
 }

@@ -106,6 +106,10 @@ fn blocked(events: &[RunEvent]) -> Vec<String> {
 fn attach_checks_out_the_commit_without_touching_the_source() {
     let source = source_repo("attach");
     let head = git(&source, &["rev-parse", "HEAD"]);
+    // 시작하기 전에 확인만 할 수 있다. 확인은 저장소에 아무것도 남기지 않는다.
+    let info = repo::inspect(&source).unwrap();
+    assert_eq!((info.base.as_str(), info.base_branch.as_deref(), info.dirty), (head.as_str(), Some("main"), 1));
+    assert_eq!(git(&source, &["worktree", "list"]).lines().count(), 1);
     let run = Run::with_repo("interactive", &temp("attach-data"), &source).unwrap();
     let link = run.repo().unwrap();
 

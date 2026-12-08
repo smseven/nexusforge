@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, subscribe } from '@/lib/api';
 import { deriveRun, edgeId } from '@/lib/runState';
-import type { Bootstrap, HarnessConfig, RunEvent, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
+import type { Bootstrap, HarnessConfig, RepoLink, RunEvent, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
+import { clipLine } from '@/lib/ui';
 
 import { Changes } from './Changes';
 import { Chat } from './Chat';
@@ -22,6 +23,33 @@ type Tab = 'chat' | 'files' | 'changes' | 'timeline' | 'harness' | 'skills' | 'm
 
 /** SOP 파일에 적힌 예시 목표. 없으면 빈칸으로 두고 placeholder 가 안내한다. */
 const exampleGoal = (sops: Sop[], id: string) => sops.find((s) => s.id === id)?.example_goal ?? '';
+
+/** 적어 둔 저장소 경로를 시작 전에 확인한 결과 */
+type RepoCheck =
+  | { path: string; state: 'checking' }
+  | { path: string; state: 'bad'; error: string }
+  | { path: string; state: 'ok'; repo: Omit<RepoLink, 'branch'>; stacks: string[]; presets: string[] };
+
+/** 새로 고쳐도 진행 중인 대화와 실행으로 돌아올 수 있게 탭에 저장해 두는 것 */
+interface SavedSession {
+  mode: Mode;
+  repoPath: string;
+  applied: AppliedHarness | null;
+  brief: ProjectBriefValue | null;
+  chat: { id: string; workspace: string; harness: string; engineId: string } | null;
+  sop: { runId: string; sopId: string; sopEngine: string; goal: string } | null;
+}
+
+const SESSION_KEY = 'nexusforge.session';
+
+function loadSession(): SavedSession | null {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? 'null') as SavedSession | null;
+    return saved && (saved.mode === 'chat' || saved.mode === 'sop') ? saved : null;
+  } catch {
+    return null;
+  }
+}
 
 function HarnessSummary({ config, source }: { config: HarnessConfig; source: string }) {
   const hooks = Object.entries(config.hooks.post_edit);
@@ -136,6 +164,11 @@ export function Studio() {
   // 프로젝트 설정에서 작성한 브리프. 적용하면 SOP 의 목표와 대화의 프로젝트 브리프가 된다.
   const [brief, setBrief] = useState<ProjectBriefValue | null>(null);
   const [briefOpen, setBriefOpen] = useState(false);
+  // 적어 둔 저장소 경로를 시작 전에 확인한 결과
+  const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
+  // 커밋하지 않은 변경을 두고 떠나려 할 때, 사용자가 확인할 때까지 미뤄 둔 동작
+  const [pendingLeave, setPendingLeave] = useState<{ label: string; count: number; go: () => void } | null>(null);
+  const [checkingSandbox, setCheckingSandbox] = useState(false);
 
   // SOP 실행
   const [sopId, setSopId] = useState('');
@@ -175,21 +208,75 @@ export function Studio() {
     }
   };
 
+  /**
+   * 새로 고치기 전에 하던 대화나 실행으로 돌아간다. 서버가 그 실행을 기억하고 있을 때만 된다
+   * (서버를 다시 시작했으면 조용히 새로 시작한다). 돌아갔으면 true.
+   */
+  const restoreSession = async (b: Bootstrap): Promise<boolean> => {
+    const saved = loadSession();
+    const id = saved?.chat?.id ?? saved?.sop?.runId;
+    if (!saved || !id) return false;
+    try {
+      await api.files(id);
+    } catch {
+      sessionStorage.removeItem(SESSION_KEY);
+      return false;
+    }
+    setRepoPath(saved.repoPath);
+    setApplied(saved.applied);
+    setBrief(saved.brief);
+    if (saved.sop && b.sops.some((s) => s.id === saved.sop?.sopId)) {
+      const { runId, sopId, sopEngine, goal } = saved.sop;
+      latestSop.current = sopId;
+      setSopId(sopId);
+      setSopEngine(sopEngine);
+      setGoal(goal);
+      setRunId(runId);
+      sopStream.current = subscribe(
+        runId,
+        (event) => {
+          setSopEvents((list) => [...list, event]);
+          pulse(event);
+        },
+        () => setError('서버와의 연결이 끊겼습니다. 실행 기록은 여기까지입니다.'),
+        true,
+      );
+    }
+    if (saved.chat) {
+      const { id: chatId, workspace, harness, engineId } = saved.chat;
+      setEngineId(engineId);
+      setChat({ id: chatId, workspace, harness });
+      chatStream.current = subscribe(
+        chatId,
+        (event) => {
+          setChatEvents((list) => [...list, event]);
+          pulse(event);
+        },
+        () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
+      );
+    }
+    setMode(saved.mode);
+    setTab(saved.mode === 'chat' ? 'chat' : 'timeline');
+    return true;
+  };
+
   useEffect(() => {
     api
       .bootstrap()
-      .then((b) => {
-        setBoot(b);
+      .then(async (b) => {
         const first = b.sops.find((s) => !s.interactive)?.id ?? '';
         setSopId(first);
         setGoal(exampleGoal(b.sops, first));
-        void applySopHarness(b.sops.find((s) => s.id === first), b.harnessPresets, null);
         setEngineId(b.engines.find((e) => e.available)?.id ?? b.engines[0]?.id ?? '');
         setSopEngine(b.engines.find((e) => e.available)?.id ?? '');
         if (!b.sops.some((s) => s.interactive) || b.engines.length === 0) {
           setMode('sop');
           setTab('timeline');
         }
+        const restored = await restoreSession(b);
+        // 돌아간 실행에는 그때 쓰던 하네스가 이미 정해져 있다. 새로 시작할 때만 SOP 권장 하네스를 적용한다.
+        if (!restored) void applySopHarness(b.sops.find((s) => s.id === first), b.harnessPresets, null);
+        setBoot(b);
       })
       .catch((e: Error) => setBootError(e.message));
     return () => {
@@ -211,6 +298,69 @@ export function Studio() {
       stale = true;
     };
   }, [appliedToml]);
+
+  /** Docker 를 켰거나 이미지를 받은 뒤, 새로 고치지 않고 샌드박스 상태를 다시 묻는다. */
+  const recheckSandbox = async () => {
+    setCheckingSandbox(true);
+    try {
+      setSandbox(await api.sandboxStatus(appliedToml));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setCheckingSandbox(false);
+    }
+  };
+
+  // 진행 중인 대화와 실행을 탭에 적어 둔다. 새로 고치면 `restoreSession` 이 여기서 읽는다.
+  useEffect(() => {
+    if (!boot) return;
+    const session: SavedSession = {
+      mode,
+      repoPath,
+      applied,
+      brief,
+      chat: chat ? { ...chat, engineId } : null,
+      sop: runId ? { runId, sopId, sopEngine, goal } : null,
+    };
+    try {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    } catch {
+      // 저장하지 못해도 화면은 그대로 쓸 수 있다.
+    }
+  }, [boot, mode, repoPath, applied, brief, chat, engineId, runId, sopId, sopEngine, goal]);
+
+  // 저장소 경로를 적으면 시작하기 전에 확인해 둔다: 저장소가 맞는지, 어디서 가져오는지, 어떤 스택인지.
+  const repoLocked = mode === 'chat' && chat !== null;
+  useEffect(() => {
+    const path = repoPath.trim();
+    if (!path || repoLocked) {
+      setRepoCheck(null);
+      return;
+    }
+    let stale = false;
+    setRepoCheck({ path, state: 'checking' });
+    const timer = setTimeout(() => {
+      api
+        .inspectRepo(path)
+        .then((r) => !stale && setRepoCheck({ path, state: 'ok', ...r }))
+        .catch((e: Error) => !stale && setRepoCheck({ path, state: 'bad', error: e.message }));
+    }, 500);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [repoPath, repoLocked]);
+
+  /** 저장소에서 감지한 스택에 맞는 하네스 프리셋을 적용한다. */
+  const applyRepoHarness = async (check: Extract<RepoCheck, { state: 'ok' }>) => {
+    try {
+      const generated = await api.generate(check.presets, 'standard');
+      const names = check.presets.map((id) => boot?.harnessPresets.find((p) => p.id === id)?.name ?? id).join(' + ');
+      setApplied({ toml: generated.toml, label: `${names} · 저장소 감지`, config: generated.config, fromRepo: check.path });
+    } catch (e) {
+      setError(`하네스 프리셋을 적용하지 못했습니다: ${(e as Error).message}`);
+    }
+  };
 
   const pullImage = async () => {
     setPulling(true);
@@ -250,7 +400,8 @@ export function Studio() {
   }, []);
 
   const pulse = useCallback((event: RunEvent) => {
-    if (event.type !== 'handoff') return;
+    // 방금 일어난 전달만 움직임으로 보여 준다. 다시 불러온 지난 기록은 한꺼번에 깜빡이지 않게 건너뛴다.
+    if (event.type !== 'handoff' || Date.now() - event.ts > 5000) return;
     const p: Pulse = {
       id: event.seq,
       edgeId: edgeId(event.from, event.to, event.kind),
@@ -278,6 +429,8 @@ export function Studio() {
     setRunId(null);
     setError(null);
     setStopRequested(false);
+    setPendingLeave(null);
+    setTab((t) => (t === 'changes' ? 'timeline' : t));
   };
 
   const stopSop = async () => {
@@ -363,6 +516,7 @@ export function Studio() {
     setPulses([]);
     setError(null);
     setSelected(null);
+    setPendingLeave(null);
     setTab((t) => (t === 'changes' ? 'chat' : t));
   };
 
@@ -435,8 +589,14 @@ export function Studio() {
       ? `${engine.name} CLI 가 설치돼 있지 않습니다. ${engine.loginHint ?? ''}`
       : sandboxDown
         ? `샌드박스를 쓸 수 없습니다. ${sandbox.detail}`
-        : null;
-  const sandboxBadge = sandbox && (
+        : !chat && repoCheck?.state === 'bad'
+          ? `저장소 경로를 확인하세요. ${repoCheck.error}`
+          : null;
+  const sandboxBadge = !sandbox ? (
+    <span className="badge-sandbox" role="status">
+      샌드박스 확인 중…
+    </span>
+  ) : (
     <span className={`badge-sandbox ${!sandbox.ready ? 'is-down' : sandbox.runtime === 'docker' ? 'is-docker' : 'is-host'}`} title={sandbox.detail}>
       {!sandbox.ready
         ? 'Docker 샌드박스 사용 불가'
@@ -446,6 +606,11 @@ export function Studio() {
       {sandbox.problem === 'image' && (
         <button onClick={pullImage} disabled={pulling}>
           {pulling ? '받는 중…' : '이미지 받기'}
+        </button>
+      )}
+      {!sandbox.ready && (
+        <button onClick={recheckSandbox} disabled={checkingSandbox} title="Docker 를 켰거나 이미지를 받았으면 눌러서 다시 확인합니다.">
+          {checkingSandbox ? '확인 중…' : '다시 확인'}
         </button>
       )}
     </span>
@@ -474,7 +639,7 @@ export function Studio() {
   const activeRunId = isChat ? (chat?.id ?? null) : runId;
   // 커밋 메시지의 기본값: SOP 는 목표, 대화는 첫 지시의 첫 줄.
   const firstAsk = chatEvents.find((e) => e.type === 'chat.user');
-  const commitDefault = (isChat ? (firstAsk?.type === 'chat.user' ? firstAsk.text : '') : goal).split(/\r?\n/)[0].slice(0, 72);
+  const commitDefault = clipLine(isChat ? (firstAsk?.type === 'chat.user' ? firstAsk.text : '') : goal, 72);
   const repoBadge = run.repo && (
     <span className="badge-repo" title={`${run.repo.source} 의 ${run.repo.base.slice(0, 12)} 에서 가져온 작업 폴더입니다. 결과는 ${run.repo.branch} 브랜치로 돌려보냅니다.`}>
       기존 저장소 · {run.repo.baseBranch ?? run.repo.base.slice(0, 8)} → {run.repo.branch}
@@ -493,6 +658,50 @@ export function Studio() {
   );
   // 대화가 시작된 뒤에는 그 대화에 묶인 엔진과 하네스를 바꿀 수 없다.
   const locked = isChat ? chat !== null : running;
+  const repoBad = !locked && repoCheck?.state === 'bad';
+  // 저장소에서 감지한 스택과 지금 하네스가 다를 수 있다. 사용자가 직접 고른 하네스가 없을 때만 권한다.
+  const suggestHarness =
+    repoCheck?.state === 'ok' &&
+    repoCheck.presets.length > 0 &&
+    applied?.fromRepo !== repoCheck.path &&
+    (applied === null || applied.fromSop !== undefined || applied.fromRepo !== undefined);
+  const repoCheckBadge =
+    !locked && repoCheck ? (
+      repoCheck.state === 'checking' ? (
+        <span className="badge-repo is-checking">저장소 확인 중…</span>
+      ) : repoCheck.state === 'bad' ? (
+        <span className="badge-repo is-bad" title={repoCheck.error} role="status">
+          저장소를 쓸 수 없습니다 · {repoCheck.error}
+        </span>
+      ) : (
+        <span
+          className="badge-repo"
+          role="status"
+          title={`${repoCheck.repo.source} 의 ${repoCheck.repo.base.slice(0, 12)} 을(를) 작업 폴더로 가져옵니다. 원본은 건드리지 않습니다.`}
+        >
+          저장소 확인됨 · {repoCheck.repo.baseBranch ?? repoCheck.repo.base.slice(0, 8)}
+          {repoCheck.repo.dirty > 0 && ` · 커밋 안 된 변경 ${repoCheck.repo.dirty}개는 제외`}
+          {repoCheck.stacks.length > 0 && ` · ${repoCheck.stacks.join(', ')}`}
+          {suggestHarness && (
+            <button onClick={() => applyRepoHarness(repoCheck)} title="이 저장소의 스택에 맞는 하네스 프리셋을 표준 수준으로 적용합니다.">
+              맞는 하네스 적용
+            </button>
+          )}
+        </span>
+      )
+    ) : null;
+
+  /** 커밋하지 않은 변경이 있는 실행을 떠나기 전에 확인을 받는다. 변경이 없으면 바로 진행한다. */
+  const leave = async (label: string, go: () => void) => {
+    if (!run.repo || !activeRunId) return go();
+    try {
+      const { changes } = await api.changes(activeRunId);
+      if (changes.files.length === 0) return go();
+      setPendingLeave({ label, count: changes.files.length, go });
+    } catch {
+      go();
+    }
+  };
 
   return (
     <div className="app">
@@ -548,11 +757,32 @@ export function Studio() {
           </>
         ) : (
           <>
-            <select className="select" value={sopEngine} onChange={(e) => { resetSop(); setSopEngine(e.target.value); }} disabled={running} aria-label="SOP AI 엔진 선택">
+            <select
+              className="select"
+              value={sopEngine}
+              onChange={(e) => {
+                const next = e.target.value;
+                void leave('엔진 변경', () => {
+                  resetSop();
+                  setSopEngine(next);
+                });
+              }}
+              disabled={running}
+              aria-label="SOP AI 엔진 선택"
+            >
               <option value="">시뮬레이션 에이전트</option>
               {boot.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available}>{e.name}{e.available ? '' : ' (미설치)'}</option>)}
             </select>
-            <select className="select" value={sopId} onChange={(e) => changeSop(e.target.value)} disabled={running} aria-label="SOP 선택">
+            <select
+              className="select"
+              value={sopId}
+              onChange={(e) => {
+                const next = e.target.value;
+                void leave('SOP 변경', () => changeSop(next));
+              }}
+              disabled={running}
+              aria-label="SOP 선택"
+            >
               {boot.sops
                 .filter((s) => !s.interactive)
                 .map((s) => (
@@ -565,7 +795,7 @@ export function Studio() {
               className="goal"
               value={brief ? brief.summary : goal}
               onChange={(e) => !brief && setGoal(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && !running && goal.trim() && startSop()}
+              onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && !running && goal.trim() && !repoBad && void leave('새로 실행', startSop)}
               placeholder="무엇을 만들까요? 한 문장으로 적거나, 프로젝트 설정에서 템플릿으로 작성하세요"
               disabled={running}
               readOnly={brief !== null}
@@ -577,6 +807,7 @@ export function Studio() {
           </>
         )}
 
+        <div className="topbar-actions">
         <button
           className={`btn harness-btn${brief ? ' is-applied' : ''}`}
           onClick={() => setBriefOpen(true)}
@@ -610,7 +841,7 @@ export function Studio() {
         </button>
 
         {isChat ? (
-          <button className="btn run-btn" onClick={newChat} disabled={!chat}>
+          <button className="btn run-btn" onClick={() => void leave('새 대화 시작', newChat)} disabled={!chat}>
             새 대화
           </button>
         ) : (
@@ -629,11 +860,17 @@ export function Studio() {
                 {run.status === 'failed' ? '실패한 단계부터 다시' : '재개'}
               </button>
             )}
-            <button className={`btn run-btn${run.status === 'stopped' || run.status === 'failed' ? '' : ' btn-primary'}`} onClick={startSop} disabled={running || !goal.trim() || sandboxDown} title={sandboxDown ? sandbox.detail : undefined}>
+            <button
+              className={`btn run-btn${run.status === 'stopped' || run.status === 'failed' ? '' : ' btn-primary'}`}
+              onClick={() => void leave('새로 실행', startSop)}
+              disabled={running || !goal.trim() || sandboxDown || repoBad}
+              title={sandboxDown ? sandbox.detail : repoBad && repoCheck?.state === 'bad' ? `저장소 경로를 확인하세요. ${repoCheck.error}` : undefined}
+            >
               {running ? '실행 중…' : events.length > 0 ? '새로 실행' : '실행'}
             </button>
           </>
         )}
+        </div>
       </header>
 
       <div className="stepper">
@@ -645,6 +882,7 @@ export function Studio() {
             </span>
             {sandboxBadge}
             {repoBadge}
+            {repoCheckBadge}
             <p className="mode-note">{engine?.description ?? sop.description}</p>
             <span className={`run-status rs-${chatBusy ? 'running' : 'idle'}`}>{chatBusy ? '작업 중' : turns > 0 ? `지시 ${turns}건` : '대기'}</span>
           </>
@@ -654,7 +892,7 @@ export function Studio() {
               {sopEngine ? '실제 AI 역할자 · 실제 하네스' : '시뮬레이션 에이전트 · 실제 하네스'}
             </span>
             {sandboxBadge}
-            {repoBadge}
+            {run.repo ? repoBadge : repoCheckBadge}
             <ol>
               {sop.steps.map((s, i) => (
                 <li key={s.id} className={`st-${run.steps[s.id]}`} title={sop.roles.find((r) => r.id === s.role)?.name}>
@@ -691,9 +929,40 @@ export function Studio() {
             <span><i className="lg-verify" />검증 요청</span>
             <span><i className="lg-feedback" />진단 반환</span>
           </div>
-          {(error || (!isChat && run.failReason)) && <div className="banner banner-bad">{error ?? run.failReason}</div>}
-          {!isChat && run.status === 'completed' && <div className="banner banner-ok">완료 조건을 충족해 실행을 마쳤습니다</div>}
-          {!isChat && !error && run.status === 'stopped' && (
+          {pendingLeave && (
+            <div className="banner banner-warn banner-ask" role="alertdialog" aria-label="커밋하지 않은 변경">
+              <span>
+                커밋하지 않은 변경이 {pendingLeave.count}개 있습니다. 떠나면 이 화면에서는 더 이상 커밋할 수 없습니다. 작업 폴더는 지워지지 않고 남습니다.
+              </span>
+              <div>
+                <button
+                  className="btn btn-primary"
+                  onClick={() => {
+                    setTab('changes');
+                    setPendingLeave(null);
+                  }}
+                >
+                  변경 보기
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    const go = pendingLeave.go;
+                    setPendingLeave(null);
+                    go();
+                  }}
+                >
+                  버리고 {pendingLeave.label}
+                </button>
+                <button className="btn btn-ghost" onClick={() => setPendingLeave(null)}>
+                  취소
+                </button>
+              </div>
+            </div>
+          )}
+          {!pendingLeave && (error || (!isChat && run.failReason)) && <div className="banner banner-bad">{error ?? run.failReason}</div>}
+          {!pendingLeave && !isChat && run.status === 'completed' && <div className="banner banner-ok">완료 조건을 충족해 실행을 마쳤습니다</div>}
+          {!pendingLeave && !isChat && !error && run.status === 'stopped' && (
             <div className="banner banner-warn">
               실행을 멈췄습니다{run.stoppedAt ? ` · 재개하면 '${sop.steps.find((s) => s.id === run.stoppedAt)?.title ?? run.stoppedAt}' 단계부터 다시 합니다` : ''}
             </div>

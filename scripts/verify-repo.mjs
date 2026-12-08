@@ -110,6 +110,11 @@ try {
   const sandbox = await probe.json();
   assert.equal(sandbox.runtime, runtime);
   assert(sandbox.ready, sandbox.detail);
+  // 시작 전 확인은 가져올 지점과 스택에 맞는 하네스 프리셋을 알려 준다(이 저장소 자신은 Rust).
+  const inspected = await (await fetch('http://127.0.0.1:4779/api/repo/inspect', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: resolve('.') }),
+  })).json();
+  assert(inspected.repo.base && inspected.stacks.includes('rust') && inspected.presets.includes('rust'), JSON.stringify(inspected));
   // 저장소가 아닌 폴더는 거절한다.
   const refused = await fetch('http://127.0.0.1:4779/api/chat', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ engine: 'claude', repoPath: fixture + '/sops' }),
@@ -126,7 +131,15 @@ try {
   // 1) 대화형 개발: 기존 저장소에 함수와 테스트를 추가한다.
   await page.getByRole('tab', { name: '대화형 개발', exact: true }).click();
   await page.getByLabel('AI 엔진 선택', { exact: true }).selectOption('claude');
+  // 시작하기 전에 저장소를 확인해 보여 준다. 쓸 수 없는 경로면 지시를 보내기 전에 알려 준다.
+  await page.getByLabel('기존 저장소 경로').fill(join(sample, 'src'));
+  await page.locator('.badge-repo.is-bad', { hasText: '최상위 폴더' }).waitFor();
+  assert(await page.getByLabel('지시 입력').isDisabled(), '쓸 수 없는 저장소 경로로는 시작할 수 없다');
   await page.getByLabel('기존 저장소 경로').fill(sample);
+  const checked = page.locator('.badge-repo', { hasText: '저장소 확인됨' });
+  await checked.waitFor();
+  assert((await checked.textContent()).includes('main') && (await checked.textContent()).includes('1개는 제외'));
+  assert.deepEqual(execFileSync('git', ['-C', sample, 'worktree', 'list'], { encoding: 'utf8' }).trim().split('\n').length, 1, '확인만으로는 아무것도 만들지 않는다');
   await page.getByLabel('지시 입력').fill('Add a multiply(a, b) function to the existing src/math.mjs and add tests for it to the existing test/math.test.mjs. Keep the existing add function and its test. Run node --test and report the actual result. No dependencies.');
   await page.getByRole('button', { name: '보내기', exact: true }).click();
   await page.getByRole('button', { name: '중단', exact: true }).waitFor();
@@ -134,6 +147,19 @@ try {
   assert.equal(await page.locator('.bubble-error').count(), 0);
   await page.locator('.badge-repo').waitFor();
   assert.deepEqual(branches(), [], '에이전트의 작업만으로는 브랜치가 생기지 않는다');
+  // 커밋하지 않은 변경을 두고 새 대화로 떠나려 하면 먼저 묻는다.
+  await page.getByRole('button', { name: '새 대화', exact: true }).click();
+  const ask = page.getByRole('alertdialog', { name: '커밋하지 않은 변경' });
+  await ask.waitFor();
+  assert((await ask.textContent()).includes('2개'));
+  await ask.getByRole('button', { name: '취소', exact: true }).click();
+  assert.equal(await page.locator('.bubble-user').count(), 1, '취소하면 대화가 그대로 남는다');
+  // 새로 고쳐도 같은 대화와 작업 폴더로 돌아온다.
+  await page.reload();
+  await page.locator('.bubble-user').first().waitFor();
+  await page.locator('.badge-repo').waitFor();
+  assert.equal(await page.getByLabel('기존 저장소 경로').inputValue(), sample);
+  assert(await page.getByLabel('기존 저장소 경로').isDisabled(), '돌아온 대화의 저장소는 바꿀 수 없다');
   await tab(/^변경/).click();
   await page.locator('.change-list li').first().waitFor();
   const chatFiles = await page.locator('.change-list code').allTextContents();
@@ -160,9 +186,15 @@ try {
   assert.equal(await page.getByLabel('기존 저장소 경로').inputValue(), sample);
   await page.getByRole('button', { name: '실행', exact: true }).click();
   await page.locator('.approval').waitFor({ timeout: 240_000 });
+  // 승인을 기다리는 중에 새로 고쳐도 같은 실행으로 돌아와 승인할 수 있다.
+  await page.reload();
+  await page.locator('.approval').waitFor({ timeout: 30_000 });
+  assert.equal(await page.getByLabel('SOP 선택').inputValue(), 'repo-fixture');
   await page.locator('.approval').getByRole('button', { name: '승인', exact: true }).click();
   await page.locator('.run-status.rs-completed').waitFor({ timeout: 300_000 });
-  await tab(/^변경/).click();
+  // 커밋하지 않은 변경이 있으면 새로 실행하기 전에 묻고, "변경 보기"로 변경 탭에 간다.
+  await page.getByRole('button', { name: '새로 실행', exact: true }).click();
+  await page.getByRole('alertdialog', { name: '커밋하지 않은 변경' }).getByRole('button', { name: '변경 보기', exact: true }).click();
   await page.locator('.change-list li').first().waitFor();
   const sopFiles = await page.locator('.change-list code').allTextContents();
   assert(sopFiles.includes('src/math.mjs'), sopFiles.join(', '));

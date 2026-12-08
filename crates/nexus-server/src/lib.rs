@@ -257,6 +257,27 @@ struct DetectRequest {
     path: String,
 }
 
+/// 연결하려는 저장소를 시작하기 전에 확인한다: 가져올 지점, 커밋되지 않은 변경 수, 감지한 스택과 맞는 하네스 프리셋.
+/// 아무것도 바꾸지 않는다. 저장소가 아니거나 하위 폴더면 400 과 이유를 돌려준다.
+async fn repo_inspect(State(state): State<Shared>, Json(req): Json<DetectRequest>) -> Result<Json<Value>, ApiError> {
+    let dir = PathBuf::from(req.path.trim());
+    let info = {
+        let dir = dir.clone();
+        tokio::task::spawn_blocking(move || repo::inspect(&dir))
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?
+    };
+    let stacks = generator::detect_stacks(&dir);
+    let presets = load_templates(&state.cfg.root).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let matched: Vec<&str> = presets
+        .iter()
+        .filter(|p| p.stack.as_ref().is_some_and(|s| stacks.contains(s)))
+        .map(|p| p.id.as_str())
+        .collect();
+    Ok(Json(json!({ "repo": info, "stacks": stacks, "presets": matched })))
+}
+
 /// 프로젝트 폴더의 스택을 감지하고, 맞는 프리셋 id 를 함께 돌려준다.
 async fn harness_detect(State(state): State<Shared>, Json(req): Json<DetectRequest>) -> Result<Json<Value>, ApiError> {
     let dir = PathBuf::from(req.path.trim());
@@ -620,6 +641,7 @@ pub fn router(cfg: AppConfig) -> Router {
     Router::new()
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/harness/detect", post(harness_detect))
+        .route("/api/repo/inspect", post(repo_inspect))
         .route("/api/harness/generate", post(harness_generate))
         .route("/api/harness/save", post(harness_save))
         .route("/api/runs", post(start_run))

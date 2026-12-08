@@ -149,13 +149,16 @@ select:focus-visible,
   height: 100vh;
   display: grid;
   grid-template-rows: auto auto 1fr;
+  /* 내용이 넓어도 화면 폭을 넘지 않게 한다. 넘치는 것은 각 줄 안에서 접거나 민다. */
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
+  gap: 8px 10px;
+  padding: 10px 16px;
   border-bottom: 1px solid var(--line);
   background: linear-gradient(180deg, #0f131b, var(--bg-2));
 }
@@ -219,6 +222,13 @@ select:focus-visible,
 }
 .run-btn {
   min-width: 96px;
+}
+/* 설정·실행 버튼은 한 묶음으로 오른쪽에 둔다. 좁은 화면에서는 묶음째 다음 줄로 내려간다. */
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
 }
 
 .stepper {
@@ -1856,6 +1866,72 @@ select:focus-visible,
   padding: 2px 10px;
   cursor: help;
   white-space: nowrap;
+}
+.badge-repo {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 60vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.badge-repo.is-checking {
+  color: var(--text-3);
+  border-color: var(--line-2);
+}
+.badge-repo.is-bad {
+  color: var(--red);
+  border-color: rgba(255, 107, 122, 0.5);
+}
+.badge-repo button,
+.badge-sandbox button {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.badge-repo button:disabled,
+.badge-sandbox button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.banner-ask {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(560px, 80%);
+  z-index: 5;
+  background: #2a2313;
+}
+.banner-ask div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.file-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.file-filter .goal {
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.file-filter small {
+  flex: none;
+  color: var(--text-3);
+}
+.changes-next {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 .changes h4 {
   margin: 14px 0 8px;

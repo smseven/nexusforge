@@ -120,8 +120,21 @@ fn succeeds(mut cmd: Command) -> bool {
     cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// `source` 저장소의 현재 커밋을 `run_dir/workspace` 에 worktree 로 꺼낸다.
-pub fn attach(source: &Path, run_dir: &Path, run_id: &str) -> Result<RepoLink> {
+/// 연결하기 전에 확인한 저장소 상태. 아무것도 바꾸지 않는다.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoInfo {
+    /// 저장소의 최상위 폴더
+    pub source: String,
+    /// 지금 가져오면 기준이 될 커밋
+    pub base: String,
+    pub base_branch: Option<String>,
+    /// 커밋되지 않은 변경 수. 가져와도 작업 폴더에는 들어가지 않는다.
+    pub dirty: usize,
+}
+
+/// `source` 가 연결할 수 있는 저장소인지 확인하고 현재 상태를 돌려준다.
+pub fn inspect(source: &Path) -> Result<RepoInfo> {
     if !source.is_dir() {
         bail!("저장소 폴더를 찾을 수 없습니다: {}", source.display());
     }
@@ -149,6 +162,13 @@ pub fn attach(source: &Path, run_dir: &Path, run_id: &str) -> Result<RepoLink> {
     let mut cmd = git(&top_dir, None);
     cmd.args(["status", "--porcelain"]);
     let dirty = output(cmd)?.lines().filter(|l| !l.trim().is_empty()).count();
+    Ok(RepoInfo { source: top, base, base_branch, dirty })
+}
+
+/// `source` 저장소의 현재 커밋을 `run_dir/workspace` 에 worktree 로 꺼낸다.
+pub fn attach(source: &Path, run_dir: &Path, run_id: &str) -> Result<RepoLink> {
+    let RepoInfo { source: top, base, base_branch, dirty } = inspect(source)?;
+    let top_dir = PathBuf::from(&top);
 
     let hooks_off = run_dir.join("git-hooks-off");
     std::fs::create_dir_all(&hooks_off)?;
