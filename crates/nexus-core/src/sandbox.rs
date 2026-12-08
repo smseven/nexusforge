@@ -168,21 +168,22 @@ pub async fn status(cfg: &HarnessConfig) -> SandboxStatus {
     if sb.runtime == Runtime::Host {
         return base(true, None, "명령을 이 PC 에서 직접 실행합니다. 컨테이너 격리가 없습니다.".into());
     }
+    let ready = || {
+        base(
+            true,
+            None,
+            format!(
+                "작업 폴더만 마운트한 컨테이너에서 실행합니다. 네트워크: {}, 메모리 {}MB, CPU {}.",
+                sb.network, sb.memory_mb, sb.cpus
+            ),
+        )
+    };
     // Docker Desktop 이 바쁠 때 있는 이미지를 "없다"고 답하는 일이 있어, 없다는 답은 몇 번 더 확인한다.
-    const ATTEMPTS: u32 = 4;
+    const ATTEMPTS: u32 = 10;
     for attempt in 1..=ATTEMPTS {
         let probe = docker().args(["image", "inspect", "--format", "{{.Id}}", &sb.image]).stdin(Stdio::null()).output();
         match tokio::time::timeout(Duration::from_secs(15), probe).await {
-            Ok(Ok(out)) if out.status.success() => {
-                return base(
-                    true,
-                    None,
-                    format!(
-                        "작업 폴더만 마운트한 컨테이너에서 실행합니다. 네트워크: {}, 메모리 {}MB, CPU {}.",
-                        sb.network, sb.memory_mb, sb.cpus
-                    ),
-                )
-            }
+            Ok(Ok(out)) if out.status.success() => return ready(),
             Ok(Ok(out)) => {
                 let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
                 if !err.contains("no such image") {
@@ -196,7 +197,36 @@ pub async fn status(cfg: &HarnessConfig) -> SandboxStatus {
             Err(_) => return base(false, Some("daemon"), "Docker 가 응답하지 않습니다.".into()),
         }
     }
+    // inspect 가 계속 "없다"고 해도 이미지 목록에는 보이는 일이 있어, 없다고 판정하기 전에 목록과 대조한다.
+    let list = docker().args(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"]).stdin(Stdio::null()).output();
+    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(15), list).await {
+        if out.status.success() && image_listed(&String::from_utf8_lossy(&out.stdout), &sb.image) {
+            return ready();
+        }
+    }
     base(false, Some("image"), format!("이미지 '{}' 이(가) 이 PC 에 없습니다. 받아야 실행할 수 있습니다.", sb.image))
+}
+
+/// `docker image ls` 의 `저장소:태그` 목록에 이 이미지가 있는지. 태그를 생략한 이름은 `latest` 로 본다.
+fn image_listed(list: &str, image: &str) -> bool {
+    fn normalize(name: &str) -> String {
+        let name = name.trim();
+        let name = name.strip_prefix("docker.io/").unwrap_or(name);
+        let name = name.strip_prefix("library/").unwrap_or(name);
+        // 마지막 '/' 뒤에 ':' 이 없으면 태그가 없는 이름이다(레지스트리 포트의 ':' 과 구분).
+        let last = name.rsplit('/').next().unwrap_or(name);
+        if last.contains(':') {
+            name.to_string()
+        } else {
+            format!("{name}:latest")
+        }
+    }
+    // 다이제스트로 고정한 이미지는 이름 목록으로 확인할 수 없다.
+    if image.contains('@') {
+        return false;
+    }
+    let wanted = normalize(image);
+    list.lines().any(|line| normalize(line) == wanted)
 }
 
 /// 샌드박스 이미지를 받는다. 성공하면 Ok, 실패하면 Docker 가 낸 메시지.
@@ -231,6 +261,19 @@ mod tests {
         assert!(joined.contains("-v D:/ws:/workspace node:24-alpine sh -c node --test"));
         // 명령은 셸 문자열 하나로 전달된다(인자로 쪼개지지 않는다).
         assert_eq!(args.last().unwrap(), "node --test");
+    }
+
+    #[test]
+    fn image_list_matches_only_the_same_repository_and_tag() {
+        let list = "node:24-alpine\npostgres:16-alpine\nlocalhost:5000/tools/build:latest\n<none>:<none>\n";
+        assert!(image_listed(list, "node:24-alpine"));
+        assert!(image_listed(list, "docker.io/library/node:24-alpine"));
+        assert!(image_listed(list, "localhost:5000/tools/build"));
+        assert!(!image_listed(list, "node:24"));
+        assert!(!image_listed(list, "node"));
+        assert!(!image_listed(list, "alpine"));
+        assert!(!image_listed(list, "node@sha256:abc"));
+        assert!(!image_listed("", "node:24-alpine"));
     }
 
     #[tokio::test]
