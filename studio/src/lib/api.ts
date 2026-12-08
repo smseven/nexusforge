@@ -50,8 +50,11 @@ export const api = {
   changes: (runId: string) => request<RepoChanges>(`/api/runs/${runId}/changes`),
   commit: (runId: string, message: string, tree: string) =>
     request<Committed>(`/api/runs/${runId}/commit`, { message, tree }),
-  sendMessage: (sessionId: string, text: string) =>
-    request<{ ok: boolean }>(`/api/chat/${sessionId}/messages`, { text }),
+  /** 지시를 보낸다. `attachments` 의 `data` 는 base64(또는 data URL)다. */
+  sendMessage: (sessionId: string, text: string, attachments: { name: string; data: string }[] = []) =>
+    request<{ ok: boolean }>(`/api/chat/${sessionId}/messages`, { text, attachments }),
+  /** 대화에 붙인 자료의 내용을 볼 주소 */
+  attachmentUrl: (runId: string, name: string) => `${BASE}/api/runs/${runId}/attachment?name=${encodeURIComponent(name)}`,
   stopChat: (sessionId: string) => request<{ ok: boolean }>(`/api/chat/${sessionId}/stop`, {}),
   files: (runId: string) => request<{ workspace: string; files: WorkspaceFile[] }>(`/api/runs/${runId}/files`),
   file: (runId: string, path: string) =>

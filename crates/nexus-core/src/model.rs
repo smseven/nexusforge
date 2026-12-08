@@ -182,7 +182,14 @@ pub enum EventBody {
     #[serde(rename = "step.completed", rename_all = "camelCase")]
     StepCompleted { step_id: String, role: String },
     #[serde(rename = "chat.user", rename_all = "camelCase")]
-    ChatUser { step_id: String, role: String, text: String },
+    ChatUser {
+        step_id: String,
+        role: String,
+        text: String,
+        /// 이 지시에 붙인 자료. 내용은 싣지 않고, 실행 기록 폴더의 `attachments` 에서 이름으로 읽는다.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<crate::attachments::Attachment>,
+    },
     #[serde(rename = "tool.read", rename_all = "camelCase")]
     ToolRead { step_id: String, role: String, path: String, bytes: usize },
     #[serde(rename = "engine.call", rename_all = "camelCase")]

@@ -8,7 +8,7 @@ import type { Bootstrap, HarnessConfig, RepoLink, RunEvent, RunSummary, SandboxS
 import { clipLine } from '@/lib/ui';
 
 import { Changes } from './Changes';
-import { Chat } from './Chat';
+import { Chat, type PendingFile } from './Chat';
 import { ElapsedTime } from './ElapsedTime';
 import { Files } from './Files';
 import { FolderPicker } from './FolderPicker';
@@ -427,6 +427,18 @@ export function Studio() {
 
   const memoryVersion = useMemo(() => chatEvents.filter((e) => e.type === 'memory.saved').length, [chatEvents]);
 
+  // 보낸 지시가 이벤트로 도착하면 "보내는 중"을 끈다. 그때부터는 이벤트가 진행 상태를 알려 준다.
+  const chatAsks = useMemo(() => chatEvents.filter((e) => e.type === 'chat.user').length, [chatEvents]);
+  useEffect(() => {
+    setSending(false);
+  }, [chatAsks]);
+  // 이벤트가 끝내 오지 않으면(연결이 끊긴 경우) 화면이 "작업 중"에 갇히지 않게 잠시 뒤에 끈다.
+  useEffect(() => {
+    if (!sending) return;
+    const timer = setTimeout(() => setSending(false), 10_000);
+    return () => clearTimeout(timer);
+  }, [sending]);
+
   // 승인으로 스킬이나 하네스가 바뀌면 목록을 다시 읽는다.
   const reloadBoot = useCallback(() => {
     api
@@ -614,7 +626,16 @@ export function Studio() {
     setTab('timeline');
   };
 
-  const sendChat = async (text: string) => {
+  /** 파일 내용을 base64(data URL)로 읽는다. 서버가 머리를 떼고 내용으로 형식을 판정한다. */
+  const readFile = (file: File) =>
+    new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error(`${file.name} 을(를) 읽지 못했습니다`));
+      reader.readAsDataURL(file);
+    });
+
+  const sendChat = async (text: string, files: PendingFile[] = []): Promise<boolean> => {
     setError(null);
     setSending(true);
     try {
@@ -637,12 +658,16 @@ export function Studio() {
           () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
         );
       }
-      await api.sendMessage(session.id, text);
+      const attachments = await Promise.all(files.map(async (f) => ({ name: f.name, data: await readFile(f.file) })));
+      await api.sendMessage(session.id, text, attachments);
+      return true;
     } catch (e) {
       setError((e as Error).message);
-    } finally {
       setSending(false);
+      return false;
     }
+    // 서버가 받았다. 그 지시가 화면에 나타날 때까지는 "작업 중"으로 둔다(아래 효과가 끈다).
+    // 그러지 않으면 응답과 첫 이벤트 사이에 잠깐 "보내기"로 되돌아갔다가 다시 "중단"으로 바뀐다.
   };
 
   const approve = useCallback(
@@ -1102,6 +1127,8 @@ export function Studio() {
               busy={chatBusy}
               engineName={engine?.name ?? 'AI 엔진'}
               blocked={chatBlocked}
+              mediaKinds={engine?.attachments ?? []}
+              attachmentUrl={chat ? (name) => api.attachmentUrl(chat.id, name) : null}
               onSend={sendChat}
               onStop={() => chat && api.stopChat(chat.id).catch((e: Error) => setError(e.message))}
             />

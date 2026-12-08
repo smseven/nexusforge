@@ -121,6 +121,8 @@ export interface EngineInfo {
   loginHint?: string | null;
   /** CLI 가 설치돼 있는지. 로그인 여부는 호출해 봐야 안다. */
   available: boolean;
+  /** 글과 함께 받는 자료 종류(image, pdf). 비어 있으면 글만 받는다. */
+  attachments: string[];
 }
 
 export interface WorkspaceFile {
@@ -142,6 +144,15 @@ export interface BriefTemplate {
   /** 함께 적용하면 맞는 하네스 프리셋 id */
   harness?: string | null;
   sections: Record<BriefField, string>;
+}
+
+/** 대화에 붙인 자료 하나. 내용은 `api.attachmentUrl` 로 읽는다. */
+export interface AttachmentInfo {
+  /** 서버가 보관한 이름 */
+  name: string;
+  kind: 'image' | 'pdf' | 'text';
+  mediaType: string;
+  bytes: number;
 }
 
 /** 폴더 고르는 창에 보여 줄 폴더 하나 */
@@ -287,7 +298,7 @@ export type RunEventBody =
   | { type: 'checkpoint.saved'; stepId: string; role: string; hash: string; files: number }
   | { type: 'exit.checked'; stepId: string; role: string; met: boolean; items: ExitItem[] }
   | { type: 'step.completed'; stepId: string; role: string }
-  | { type: 'chat.user'; stepId: string; role: string; text: string }
+  | { type: 'chat.user'; stepId: string; role: string; text: string; attachments?: AttachmentInfo[] }
   | { type: 'tool.read'; stepId: string; role: string; path: string; bytes: number }
   | { type: 'engine.call'; stepId: string; role: string; engine: string; durationMs: number; ok: boolean }
   | { type: 'memory.saved'; stepId: string; role: string; text: string }

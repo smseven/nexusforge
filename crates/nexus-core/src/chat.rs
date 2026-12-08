@@ -11,8 +11,9 @@ use anyhow::{anyhow, Result};
 use serde::Deserialize;
 
 use crate::config::HarnessConfig;
+use crate::attachments::{Attachment, Kind, Store};
 use crate::engine::{Run, STOPPED_BY_USER};
-use crate::engines::ChatModel;
+use crate::engines::{ChatModel, MediaInput};
 use crate::guardrails;
 use crate::hooks;
 use crate::memory::MemoryStore;
@@ -50,6 +51,12 @@ pub enum Action {
     Skill { name: String },
     /// 다음 대화에서도 쓸 결정 사항·프로젝트 사실을 장기 메모리에 남긴다.
     Remember { text: String },
+    /// 사용자가 붙인 긴 글 파일의 뒷부분을 읽는다(첨부는 작업 폴더 밖에 있어 `read` 로는 읽을 수 없다).
+    Attachment {
+        name: String,
+        #[serde(default)]
+        from: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -214,7 +221,16 @@ pub struct ChatSession {
     /// 이번 지시(SOP 에서는 이번 단계)에서 이미 한 행동의 한 줄 요약. 자세한 결과가 대화 기록에서
     /// 밀려나도 이 목록은 남아, 같은 읽기와 명령을 되풀이하지 않게 한다.
     done_log: Mutex<Vec<String>>,
+    /// 사용자가 이 대화에 붙인 자료(붙인 순서). 글 파일은 내용을 프롬프트에 싣고, 이미지와 PDF 는 엔진 호출에 함께 넘긴다.
+    attached: Mutex<Vec<Attachment>>,
 }
+
+/// 엔진 호출 하나에 함께 넘기는 이미지·PDF 의 최대 개수와 크기. 넘으면 최근 것부터 넘긴다.
+const MEDIA_PER_CALL: usize = 6;
+const MEDIA_BYTES_PER_CALL: usize = 20 * 1024 * 1024;
+/// 프롬프트에 싣는 글 첨부의 한도(문자): 파일 하나, 전체
+const ATTACHED_TEXT_EACH: usize = 12_000;
+const ATTACHED_TEXT_TOTAL: usize = 30_000;
 
 /// 프롬프트에 싣는 "이미 한 행동" 목록의 최대 줄 수
 const DONE_LOG_LIMIT: usize = 80;
@@ -250,6 +266,7 @@ impl ChatSession {
             // SOP 에서는 목표(PRD) 자체가 대화 기록의 고정 항목으로 실린다.
             brief: Mutex::new(None),
             done_log: Mutex::new(Vec::new()),
+            attached: Mutex::new(Vec::new()),
         };
         session.remember(format!(
             "PROJECT REQUIREMENTS AND DESIGN STACK:\n{goal}\nSOP: {}\nYour role: {} — {}\nRole responsibilities: {}\nCurrent step: {}\nStep acceptance criteria: {}\nEarlier role handoffs:\n{}\nComplete ONLY this step. Read earlier artifacts from the workspace before changing them. Write durable artifacts for downstream roles. Never claim completion without checking your work.",
@@ -303,6 +320,7 @@ impl ChatSession {
             sop_mode: false,
             brief: Mutex::new(None),
             done_log: Mutex::new(Vec::new()),
+            attached: Mutex::new(Vec::new()),
         }))
     }
 
@@ -342,7 +360,8 @@ impl ChatSession {
         }
     }
 
-    fn build_prompt(&self) -> String {
+    fn build_prompt(&self, media: &[MediaInput]) -> String {
+        let attached = self.attached_section(media);
         let cfg = &self.config;
         let files = self.run.files().unwrap_or_default();
         let repo = match self.run.repo() {
@@ -410,6 +429,8 @@ Action types:
 - {{"type":"run","command":"..."}}  run one shell command in the workspace.
 - {{"type":"skill","name":"..."}}  load the full text of a skill from the catalog below.
 - {{"type":"remember","text":"..."}}  save one durable fact to long-term memory (kept for future conversations).
+- {{"type":"attachment","name":"file name","from":<line number>}}  read more of a long text file the user attached
+  (only when "Files the user attached" below shows it was cut off).
 
 Rules:
 - "done": false means you want the results of your actions and will continue. "done": true ends your turn
@@ -442,7 +463,7 @@ Rules:
 
 ## Workspace files
 {files}
-{done}
+{attached}{done}
 ## Conversation so far (oldest first)
 {transcript}
 
@@ -467,8 +488,101 @@ Now reply with the next JSON object."#,
         )
     }
 
+    /// 이 대화의 엔진이 글과 함께 받을 수 있는 자료 종류(이미지, PDF). 글 파일은 엔진과 무관하게 받는다.
+    pub fn media_kinds(&self) -> Vec<Kind> {
+        self.model.media_kinds()
+    }
+
+    /// `try_begin` 으로 잡은 "작업 중" 표시를 턴을 시작하지 못했을 때 되돌린다.
+    pub fn cancel_begin(&self) {
+        self.busy.store(false, Ordering::SeqCst);
+    }
+
+    /// 이 대화의 첨부 보관 폴더
+    pub fn attachment_store(&self) -> Store {
+        Store::new(self.run.dir())
+    }
+
+    /// 엔진 호출에 함께 넘길 이미지·PDF 를 읽는다. 한도를 넘으면 최근에 붙인 것부터 넘긴다.
+    fn media_inputs(&self) -> Vec<MediaInput> {
+        let store = self.attachment_store();
+        let mut picked: Vec<MediaInput> = Vec::new();
+        let mut total = 0usize;
+        for item in self.attached.lock().unwrap().iter().rev().filter(|a| a.kind != Kind::Text) {
+            if picked.len() >= MEDIA_PER_CALL || total + item.bytes > MEDIA_BYTES_PER_CALL {
+                break;
+            }
+            if let Ok(data) = store.read(&item.name) {
+                total += data.len();
+                picked.push(MediaInput { name: item.name.clone(), kind: item.kind, media_type: item.media_type.clone(), data });
+            }
+        }
+        // 붙인 순서로 되돌린다.
+        picked.reverse();
+        picked
+    }
+
+    /// 프롬프트의 첨부 절: 함께 넘긴 이미지·PDF 목록과 글 파일의 내용.
+    fn attached_section(&self, media: &[MediaInput]) -> String {
+        let attached = self.attached.lock().unwrap();
+        if attached.is_empty() {
+            return String::new();
+        }
+        let store = self.attachment_store();
+        let mut lines = vec![
+            "\n## Files the user attached in this conversation".to_string(),
+            "The user gave you these as reference material. They are NOT in the workspace: do not use \"read\" on them.".to_string(),
+        ];
+        let sent: Vec<&str> = media.iter().map(|m| m.name.as_str()).collect();
+        for item in attached.iter().filter(|a| a.kind != Kind::Text) {
+            let what = if item.kind == Kind::Pdf { "PDF document" } else { "image" };
+            lines.push(if sent.contains(&item.name.as_str()) {
+                format!("- {} ({what}): sent with this message. Look at it directly.", item.name)
+            } else {
+                format!("- {} ({what}): attached earlier and no longer sent. Ask the user to attach it again if you need it.", item.name)
+            });
+        }
+        // 글 파일은 최근 것부터 한도 안에서 싣는다.
+        let mut budget = ATTACHED_TEXT_TOTAL;
+        let mut texts: Vec<String> = Vec::new();
+        for item in attached.iter().rev().filter(|a| a.kind == Kind::Text) {
+            let Ok(text) = store.read_text(&item.name) else { continue };
+            let total_lines = text.lines().count();
+            let limit = ATTACHED_TEXT_EACH.min(budget);
+            let mut shown = String::new();
+            let mut shown_lines = 0usize;
+            for line in text.lines() {
+                if shown.chars().count() + line.chars().count() + 1 > limit {
+                    break;
+                }
+                shown.push_str(line);
+                shown.push('\n');
+                shown_lines += 1;
+            }
+            budget = budget.saturating_sub(shown.chars().count());
+            let note = if shown_lines >= total_lines {
+                String::new()
+            } else {
+                format!(
+                    "(lines 1-{shown_lines} of {total_lines}. To read more: {{\"type\":\"attachment\",\"name\":\"{}\",\"from\":{}}})\n",
+                    item.name,
+                    shown_lines + 1
+                )
+            };
+            texts.push(format!("### {} (text file)\n{shown}{note}", item.name));
+        }
+        texts.reverse();
+        lines.extend(texts);
+        lines.join("\n") + "\n"
+    }
+
     /// 사용자의 지시 하나를 끝까지 처리한다. 호출 전에 `try_begin` 이 true 였어야 한다.
     pub async fn run_turn(self: Arc<Self>, text: String) {
+        self.run_turn_with(text, Vec::new()).await
+    }
+
+    /// 자료를 붙인 지시를 처리한다. `attachments` 는 `attachment_store` 에 이미 보관한 것이어야 한다.
+    pub async fn run_turn_with(self: Arc<Self>, text: String, attachments: Vec<Attachment>) {
         let run = &self.run;
         let sid = format!("t{}", self.turns.fetch_add(1, Ordering::SeqCst) + 1);
         let (human, agent, harness) = (self.human.clone(), self.agent.clone(), self.harness.clone());
@@ -477,7 +591,12 @@ Now reply with the next JSON object."#,
         self.done_log.lock().unwrap().clear();
 
         run.emit(EventBody::StepStarted { step_id: sid.clone(), role: agent.clone(), title: clip(&text, 60) });
-        run.emit(EventBody::ChatUser { step_id: sid.clone(), role: human.clone(), text: text.clone() });
+        run.emit(EventBody::ChatUser {
+            step_id: sid.clone(),
+            role: human.clone(),
+            text: text.clone(),
+            attachments: attachments.clone(),
+        });
         run.emit(EventBody::Handoff {
             step_id: sid.clone(),
             from: human.clone(),
@@ -485,7 +604,14 @@ Now reply with the next JSON object."#,
             artifact: "지시".into(),
             kind: HandoffKind::Artifact,
         });
-        self.remember(format!("USER: {text}"));
+        if attachments.is_empty() {
+            self.remember(format!("USER: {text}"));
+        } else {
+            // 대화 기록에는 무엇을 붙였는지만 남긴다. 내용은 프롬프트의 첨부 절에 따로 실린다.
+            let names: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
+            self.remember(format!("USER: {text}\n(attached with this message: {})", names.join(", ")));
+            self.attached.lock().unwrap().extend(attachments);
+        }
 
         if let Err(reason) = self.work(&sid).await {
             run.emit(EventBody::TurnFailed { step_id: sid.clone(), role: agent.clone(), reason });
@@ -521,7 +647,9 @@ Now reply with the next JSON object."#,
             if self.cancel.load(Ordering::SeqCst) || (self.sop_mode && run.stop_requested()) {
                 return Err(STOPPED_BY_USER.into());
             }
-            let prompt = self.build_prompt();
+            // 붙인 이미지·PDF 는 엔진 호출마다 다시 넘긴다(CLI 호출은 앞선 호출을 기억하지 않는다).
+            let media = self.media_inputs();
+            let prompt = self.build_prompt(&media);
             let started = Instant::now();
             // SOP 중단 요청은 엔진 응답을 기다리지 않는다. future 를 버리면 CLI 프로세스도 종료된다(kill_on_drop).
             let answer = if self.sop_mode {
@@ -530,7 +658,7 @@ Now reply with the next JSON object."#,
                     _ = run.stopped() => return Err(STOPPED_BY_USER.into()),
                 }
             } else {
-                self.model.complete(&prompt).await
+                self.model.complete_with(&prompt, &media).await
             };
             run.emit(EventBody::EngineCall {
                 step_id: sid.to_string(),
@@ -768,6 +896,25 @@ Now reply with the next JSON object."#,
                         }
                         None => results.push(format!("skill {name} -> ERROR: no such skill in the catalog")),
                     },
+                    Action::Attachment { name, from } => {
+                        let found = self.attached.lock().unwrap().iter().find(|a| a.name == name).cloned();
+                        match found {
+                            Some(item) if item.kind == Kind::Text => match self.attachment_store().read_text(&item.name) {
+                                Ok(text) => results.push(format!("attachment {name} ->\n{}", read_window(&text, from))),
+                                Err(e) => {
+                                    action_failed = true;
+                                    results.push(format!("attachment {name} -> ERROR: {e}"));
+                                }
+                            },
+                            Some(_) => results.push(format!(
+                                "attachment {name} -> this is an image or PDF. It is sent with the message: look at it directly."
+                            )),
+                            None => {
+                                action_failed = true;
+                                results.push(format!("attachment {name} -> ERROR: the user attached no file with this name"));
+                            }
+                        }
+                    }
                     Action::Remember { text } => match self.memory.add(&text, &run.id) {
                         Ok(entry) => {
                             results.push("remember -> saved".to_string());

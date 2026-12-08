@@ -1468,33 +1468,206 @@ select:focus-visible,
   animation: none;
 }
 .chat-input {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
   padding: 10px 12px 12px;
   border-top: 1px solid var(--line);
 }
-.chat-input textarea {
-  flex: 1;
-  min-width: 0;
-  resize: none;
-  padding: 9px 12px;
-  border-radius: 10px;
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 8px 6px;
+  border-radius: 14px;
   border: 1px solid var(--line-2);
   background: var(--bg);
+}
+.composer:focus-within {
+  border-color: rgba(255, 138, 76, 0.7);
+}
+.chat-input textarea {
+  width: 100%;
+  min-width: 0;
+  resize: none;
+  padding: 4px 6px;
+  border: 0;
+  background: none;
   color: var(--text);
   font: inherit;
   line-height: 1.5;
+  outline: none;
 }
 .chat-input textarea::placeholder {
   color: var(--text-3);
 }
-.chat-input textarea:focus-visible {
-  outline: 2px solid var(--ember);
-  outline-offset: 1px;
-}
 .chat-input textarea:disabled {
   opacity: 0.6;
+}
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.composer-add {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.composer-add:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--ember);
+}
+.composer-add:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.composer-hint {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-bar .btn {
+  flex: none;
+  height: 32px;
+}
+.composer-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.composer-files li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  height: 56px;
+  padding: 0 26px 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  font-size: 12px;
+}
+.composer-files li.is-image {
+  width: 56px;
+  padding: 0;
+  overflow: hidden;
+}
+.composer-files img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.composer-files b,
+.file-chip b {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(92, 211, 232, 0.14);
+  color: var(--cyan);
+  font-size: 10.5px;
+}
+.composer-files span,
+.file-chip span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-files small,
+.file-chip small {
+  flex: none;
+  color: var(--text-3);
+}
+.composer-files button {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(8, 10, 16, 0.85);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.composer-files button:hover {
+  background: var(--red);
+}
+.composer-error {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 107, 122, 0.1);
+  color: #ff9aa5;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.chat {
+  position: relative;
+}
+.chat-drop {
+  position: absolute;
+  inset: 8px;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  border: 2px dashed var(--ember);
+  background: rgba(14, 17, 24, 0.86);
+  color: var(--ember-2);
+  font-weight: 600;
+  pointer-events: none;
+}
+.bubble-files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.bubble-files:last-child {
+  margin-bottom: 0;
+}
+.bubble-files img {
+  display: block;
+  max-width: 220px;
+  max-height: 160px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  object-fit: cover;
+}
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(8, 10, 16, 0.4);
+  color: inherit;
+  font-size: 12px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.file-chip:hover {
+  border-color: var(--ember);
 }
 
 .files {

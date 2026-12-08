@@ -221,22 +221,34 @@ async fn generated_strict_harness_blocks_what_the_default_allows() {
 mod chat {
     use std::sync::Mutex;
 
+    use nexus_core::attachments::Kind;
     use nexus_core::chat::ChatSession;
-    use nexus_core::engines::ChatModel;
+    use nexus_core::engines::{ChatModel, MediaInput};
 
     use super::*;
 
-    /// 미리 정한 답을 차례로 돌려주는 모델. 받은 프롬프트를 기록한다.
+    /// 미리 정한 답을 차례로 돌려주는 모델. 받은 프롬프트와 함께 온 자료를 기록한다.
     struct Scripted {
         replies: Mutex<Vec<String>>,
         prompts: Mutex<Vec<String>>,
+        /// 엔진 호출마다 함께 받은 자료의 (이름, 크기)
+        media: Mutex<Vec<Vec<(String, usize)>>>,
+        /// 이 모델이 받는 자료 종류. 비어 있으면 글만 받는다.
+        kinds: Vec<Kind>,
     }
 
     impl Scripted {
         fn new(replies: &[&str]) -> Arc<Self> {
+            Self::taking(replies, Vec::new())
+        }
+
+        /// 이미지·PDF 같은 자료를 받는 모델
+        fn taking(replies: &[&str], kinds: Vec<Kind>) -> Arc<Self> {
             Arc::new(Self {
                 replies: Mutex::new(replies.iter().rev().map(|s| s.to_string()).collect()),
                 prompts: Mutex::new(Vec::new()),
+                media: Mutex::new(Vec::new()),
+                kinds,
             })
         }
     }
@@ -250,6 +262,79 @@ mod chat {
             self.prompts.lock().unwrap().push(prompt.to_string());
             self.replies.lock().unwrap().pop().ok_or_else(|| anyhow::anyhow!("대본이 끝났습니다"))
         }
+        fn media_kinds(&self) -> Vec<Kind> {
+            self.kinds.clone()
+        }
+        async fn complete_with(&self, prompt: &str, media: &[MediaInput]) -> anyhow::Result<String> {
+            self.media.lock().unwrap().push(media.iter().map(|m| (m.name.clone(), m.data.len())).collect());
+            self.complete(prompt).await
+        }
+    }
+
+    #[tokio::test]
+    async fn attachments_reach_the_prompt_and_the_engine_and_stay_out_of_the_workspace() {
+        const PNG: [u8; 12] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
+        let long: String = (1..=900).map(|i| format!("row {i}: some reference text for the agent\n")).collect();
+        let model = Scripted::taking(
+            &[
+                r#"{"actions":[{"type":"attachment","name":"notes.txt","from":400},{"type":"attachment","name":"shot.png"},{"type":"attachment","name":"nope.txt"},{"type":"read","path":"notes.txt"}],"done":false}"#,
+                r#"{"actions":[{"type":"say","text":"확인했습니다"}],"done":true}"#,
+                r#"{"actions":[{"type":"say","text":"두 번째 답"}],"done":true}"#,
+            ],
+            vec![Kind::Image, Kind::Pdf],
+        );
+        let s = session(model.clone(), "chat-attach");
+        assert_eq!(s.media_kinds(), [Kind::Image, Kind::Pdf]);
+        let store = s.attachment_store();
+        let attached = vec![store.save("shot.png", &PNG).unwrap(), store.save("notes.txt", long.as_bytes()).unwrap()];
+        assert!(s.try_begin());
+        s.clone().run_turn_with("이 화면과 메모를 참고해줘".into(), attached).await;
+
+        let events = s.run.events();
+        let user = events.iter().find_map(|e| match &e.body {
+            EventBody::ChatUser { attachments, .. } => Some(attachments.clone()),
+            _ => None,
+        });
+        let names: Vec<String> = user.unwrap().iter().map(|a| format!("{}:{:?}", a.name, a.kind)).collect();
+        assert_eq!(names, ["shot.png:Image", "notes.txt:Text"], "지시 이벤트에는 자료의 이름과 종류만 실린다");
+        assert!(!serde_json::to_string(&events).unwrap().contains("row 1:"), "자료의 내용은 기록에 싣지 않는다");
+
+        let prompts = model.prompts.lock().unwrap().clone();
+        let media = model.media.lock().unwrap().clone();
+        // 이미지는 엔진 호출마다 함께 넘기고, 글 파일은 넘기지 않고 내용을 프롬프트에 싣는다.
+        assert_eq!(media, [vec![("shot.png".to_string(), 12)], vec![("shot.png".to_string(), 12)]]);
+        assert!(prompts[0].contains("## Files the user attached") && prompts[0].contains("shot.png (image): sent with this message"));
+        assert!(prompts[0].contains("### notes.txt (text file)\nrow 1: some reference text"));
+        assert!(prompts[0].contains("(attached with this message: shot.png, notes.txt)"));
+        // 긴 글은 앞부분만 싣고, 이어 읽는 방법을 알려 준다.
+        assert!(!prompts[0].contains("row 900:") && prompts[0].contains(r#"{"type":"attachment","name":"notes.txt","from":"#));
+        // 이어 읽기, 이미지에 대한 안내, 없는 첨부, 그리고 첨부는 작업 폴더에 없다는 것.
+        assert!(prompts[1].contains("attachment notes.txt ->\nrow 400:"), "{}", &prompts[1][prompts[1].len().saturating_sub(1500)..]);
+        assert!(prompts[1].contains("attachment shot.png -> this is an image or PDF"));
+        assert!(prompts[1].contains("attachment nope.txt -> ERROR"));
+        assert!(prompts[1].contains("read notes.txt -> ERROR"));
+        assert!(checkpoint_is_empty(&s), "첨부는 작업 폴더에 들어가지 않는다");
+
+        // 다음 지시에서도 앞서 붙인 자료를 계속 참조할 수 있다.
+        assert!(s.try_begin());
+        s.clone().run_turn("아까 그 화면에서 색만 다시 알려줘".into()).await;
+        let prompts = model.prompts.lock().unwrap().clone();
+        assert_eq!(model.media.lock().unwrap()[2], [("shot.png".to_string(), 12)]);
+        assert!(prompts[2].contains("shot.png (image): sent with this message") && prompts[2].contains("### notes.txt (text file)"));
+    }
+
+    #[tokio::test]
+    async fn a_text_only_engine_still_gets_attached_text_files() {
+        let model = Scripted::new(&[r#"{"actions":[{"type":"say","text":"읽었습니다"}],"done":true}"#]);
+        let s = session(model.clone(), "chat-attach-text");
+        assert!(s.media_kinds().is_empty());
+        let note = s.attachment_store().save("spec.md", "# 요구사항\n- 버튼은 파란색\n".as_bytes()).unwrap();
+        assert!(s.try_begin());
+        s.clone().run_turn_with(String::new(), vec![note]).await;
+        let prompts = model.prompts.lock().unwrap().clone();
+        assert!(prompts[0].contains("### spec.md (text file)\n# 요구사항\n- 버튼은 파란색"));
+        assert_eq!(model.media.lock().unwrap()[0], [], "글만 받는 엔진에는 자료를 넘기지 않는다");
+        assert!(!s.run.events().iter().any(|e| matches!(&e.body, EventBody::TurnFailed { .. })));
     }
 
     fn session(model: Arc<Scripted>, data: &str) -> Arc<ChatSession> {

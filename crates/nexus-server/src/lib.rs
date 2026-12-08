@@ -6,9 +6,11 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
+use nexus_core::attachments;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::{self, Stream, StreamExt};
@@ -90,6 +92,8 @@ async fn bootstrap(State(state): State<Shared>) -> Result<Json<Value>, ApiError>
                 "description": e.description,
                 "loginHint": e.login_hint,
                 "available": is_available(e),
+                // 이 엔진이 글과 함께 받는 자료 종류(image, pdf). 글 파일은 엔진과 무관하게 받는다.
+                "attachments": e.attachments.as_ref().map(|a| a.kinds.clone()).unwrap_or_default(),
             })
         })
         .collect();
@@ -445,8 +449,21 @@ fn find_chat(state: &Shared, id: &str) -> Result<Arc<ChatSession>, ApiError> {
 
 #[derive(Deserialize)]
 struct ChatMessage {
+    #[serde(default)]
     text: String,
+    /// 이 지시에 붙인 자료(이미지, PDF, 글 파일). 내용은 base64 로 온다.
+    #[serde(default)]
+    attachments: Vec<Upload>,
 }
+
+#[derive(Deserialize)]
+struct Upload {
+    name: String,
+    data: String,
+}
+
+/// 자료를 붙인 지시의 요청 본문 한도. 자료 8개(PDF 20MB)와 base64 로 늘어나는 양을 받는다.
+const MESSAGE_BODY_LIMIT: usize = 96 * 1024 * 1024;
 
 async fn chat_message(
     State(state): State<Shared>,
@@ -455,14 +472,70 @@ async fn chat_message(
 ) -> Result<Json<Value>, ApiError> {
     let session = find_chat(&state, &id)?;
     let text = req.text.trim().to_string();
-    if text.is_empty() {
+    if text.is_empty() && req.attachments.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "메시지를 입력하세요"));
+    }
+    if req.attachments.len() > attachments::PER_MESSAGE {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("자료는 한 번에 {}개까지 넘길 수 있습니다", attachments::PER_MESSAGE),
+        ));
+    }
+    // 턴을 시작하기 전에 모든 자료를 확인한다: 형식, 크기, 이미지·PDF 는 이 대화의 엔진이 받는지.
+    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    let kinds = session.media_kinds();
+    let mut uploads: Vec<(String, Vec<u8>)> = Vec::new();
+    for upload in req.attachments {
+        let data = attachments::decode(&upload.data).map_err(bad)?;
+        attachments::check(&upload.name, &data, &kinds).map_err(bad)?;
+        uploads.push((upload.name, data));
     }
     if !session.try_begin() {
         return Err(api_error(StatusCode::CONFLICT, "에이전트가 아직 작업 중입니다"));
     }
-    tokio::spawn(session.run_turn(text));
+    let store = session.attachment_store();
+    let mut saved = Vec::new();
+    for (name, data) in &uploads {
+        match store.save(name, data) {
+            Ok(attachment) => saved.push(attachment),
+            Err(e) => {
+                session.cancel_begin();
+                return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
+            }
+        }
+    }
+    tokio::spawn(session.run_turn_with(text, saved));
     Ok(Json(json!({ "ok": true })))
+}
+
+/// 대화에 붙인 자료의 내용. 화면이 썸네일과 열어 보기에 쓴다. 보관할 때 정한 이름으로만 읽는다.
+async fn run_attachment(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<AttachmentQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let run = find_run(&state, &id)?;
+    let data = attachments::Store::new(run.dir())
+        .read(&q.name)
+        .map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    // 형식은 내용으로 다시 판정한다. 글은 브라우저가 HTML 로 해석하지 않게 text/plain 으로만 내보낸다.
+    let content_type = match attachments::classify(&data) {
+        Some((attachments::Kind::Text, _)) | None => "text/plain; charset=utf-8",
+        Some((_, media_type)) => media_type,
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600")),
+        ],
+        data,
+    ))
+}
+
+#[derive(Deserialize)]
+struct AttachmentQuery {
+    name: String,
 }
 
 async fn chat_stop(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
@@ -694,6 +767,7 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/runs/{id}/files", get(run_files))
         .route("/api/runs/{id}/file", get(run_file))
+        .route("/api/runs/{id}/attachment", get(run_attachment))
         .route("/api/runs/{id}/changes", get(run_changes))
         .route("/api/runs/{id}/commit", post(run_commit))
         .route("/api/memory", get(memory_list))
@@ -704,7 +778,7 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/sandbox/status", post(sandbox_status))
         .route("/api/sandbox/pull", post(sandbox_pull))
         .route("/api/chat", post(start_chat))
-        .route("/api/chat/{id}/messages", post(chat_message))
+        .route("/api/chat/{id}/messages", post(chat_message).layer(DefaultBodyLimit::max(MESSAGE_BODY_LIMIT)))
         .route("/api/chat/{id}/stop", post(chat_stop))
         .with_state(state)
         .fallback_service(ServeDir::new(&studio).fallback(ServeFile::new(studio.join("index.html"))))

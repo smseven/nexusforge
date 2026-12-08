@@ -149,6 +149,11 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
       return (
         <Row tone="info" tag="지시">
           {e.text}
+          {e.attachments && e.attachments.length > 0 && (
+            <small>
+              붙인 자료 {e.attachments.length}개: {e.attachments.map((a) => a.name).join(', ')}
+            </small>
+          )}
         </Row>
       );
     case 'tool.read':
