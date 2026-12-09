@@ -3,6 +3,8 @@
 import type { RunEvent, Sop } from '@/lib/types';
 import { useStickToBottom } from '@/lib/ui';
 
+import { DEMOTE_REASON, SKIP_REASON } from './ReferenceField';
+
 const RULE_LABEL: Record<string, string> = {
   blocked_command: '차단 명령',
   shell_operator: '셸 연산자',
@@ -207,6 +209,28 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
             {e.base.slice(0, 12)} 을(를) 작업 폴더로 가져왔습니다 · 결과 브랜치 {e.branch}
             {e.dirty > 0 && ` · 원본의 커밋되지 않은 변경 ${e.dirty}개는 포함되지 않았습니다`}
           </small>
+        </Row>
+      );
+    case 'reference.attached':
+      return (
+        <Row tone="info" tag="참조 문서">
+          <b>
+            참조 문서 연결: 항상 {e.always.length}개, 필요 시 {e.onDemand}개
+          </b>
+          <small>
+            <code>{e.folder}</code>
+            {e.always.length > 0 && ` · 항상: ${e.always.join(', ')}`}
+            {e.demoted.length > 0 &&
+              ` · 필요 시 참조로 옮김: ${e.demoted.map((d) => `${d.path}(${DEMOTE_REASON[d.reason]})`).join(', ')}`}
+            {e.skipped.length > 0 &&
+              ` · 제외: ${e.skipped.map((d) => `${d.path}(${SKIP_REASON[d.reason]})`).join(', ')}${e.skippedMore > 0 ? ` 외 ${e.skippedMore}개` : ''}`}
+          </small>
+        </Row>
+      );
+    case 'reference.read':
+      return (
+        <Row tone="plain" tag="참조">
+          참조 문서 읽음: <code>{e.path}</code>
         </Row>
       );
     case 'repo.committed':

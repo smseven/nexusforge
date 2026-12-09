@@ -18,6 +18,7 @@ import { History } from './History';
 import { Insights } from './Insights';
 import { Memory } from './Memory';
 import { ProjectBrief, assembleBrief, loadDraft, saveDraft, type ProjectBriefValue } from './ProjectBrief';
+import { ReferenceBadge, ReferenceField, loadReferencePath, saveReferencePath, useReferenceCheck } from './ReferenceField';
 import { Timeline } from './Timeline';
 
 type Mode = 'chat' | 'sop';
@@ -36,6 +37,8 @@ type RepoCheck =
 interface SavedSession {
   mode: Mode;
   repoPath: string;
+  /** 참조 문서 폴더. 예전에 저장한 세션에는 없다. */
+  referencePath?: string;
   applied: AppliedHarness | null;
   brief: ProjectBriefValue | null;
   chat: { id: string; workspace: string; harness: string; engineId: string } | null;
@@ -167,6 +170,14 @@ export function Studio() {
   const [pulling, setPulling] = useState(false);
   // 작업 대상인 기존 저장소 경로. 비워 두면 빈 작업 폴더에서 시작한다.
   const [repoPath, setRepoPath] = useState('');
+  // 에이전트가 참조할 문서 폴더. 브리프와 따로 기억하고, 비워 두면 참조 문서 없이 시작한다.
+  const [referencePath, setReferencePathState] = useState('');
+  const [referenceFolderOpen, setReferenceFolderOpen] = useState(false);
+  const setReferencePath = (path: string) => {
+    setReferencePathState(path);
+    saveReferencePath(path);
+  };
+  useEffect(() => setReferencePathState(loadReferencePath()), []);
   // 프로젝트 설정에서 작성한 브리프. 적용하면 SOP 의 목표와 대화의 프로젝트 브리프가 된다.
   const [brief, setBrief] = useState<ProjectBriefValue | null>(null);
   const [briefOpen, setBriefOpen] = useState(false);
@@ -240,6 +251,7 @@ export function Studio() {
       return false;
     }
     setRepoPath(saved.repoPath);
+    if (saved.referencePath !== undefined) setReferencePathState(saved.referencePath);
     setApplied(saved.applied);
     setBrief(saved.brief);
     if (saved.sop && sopRun && b.sops.some((s) => s.id === saved.sop?.sopId)) {
@@ -336,6 +348,7 @@ export function Studio() {
     const session: SavedSession = {
       mode,
       repoPath,
+      referencePath,
       applied,
       brief,
       chat: chat ? { ...chat, engineId } : null,
@@ -346,7 +359,11 @@ export function Studio() {
     } catch {
       // 저장하지 못해도 화면은 그대로 쓸 수 있다.
     }
-  }, [boot, mode, repoPath, applied, brief, chat, engineId, runId, sopId, sopEngine, goal]);
+  }, [boot, mode, repoPath, referencePath, applied, brief, chat, engineId, runId, sopId, sopEngine, goal]);
+
+  // 참조 문서 폴더도 시작하기 전에 확인해 둔다. 시뮬레이션(엔진 없는 SOP)은 문서를 참조하지 않는다.
+  const referenceSimulated = mode !== 'chat' && !sopEngine;
+  const referenceCheck = useReferenceCheck(referencePath, mode === 'chat' ? engineId : sopEngine, true);
 
   // 저장소 경로를 적으면 시작하기 전에 확인해 둔다: 저장소가 맞는지, 어디서 가져오는지, 어떤 스택인지.
   const repoLocked = mode === 'chat' && chat !== null;
@@ -540,7 +557,8 @@ export function Studio() {
     setTab('timeline');
     try {
       const repo = repoPath.trim() || undefined;
-      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo);
+      const reference = sopEngine ? referencePath.trim() || undefined : undefined;
+      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo, reference);
       setRunId(runId);
       sopStream.current = subscribe(
         runId,
@@ -646,6 +664,7 @@ export function Studio() {
           applied?.toml,
           repoPath.trim() || undefined,
           brief ? assembleBrief(brief) : undefined,
+          referencePath.trim() || undefined,
         );
         session = { id: created.sessionId, workspace: created.workspace, harness: created.harness };
         setChat(session);
@@ -789,6 +808,10 @@ export function Studio() {
       </button>
     </div>
   );
+  const referenceInput = (
+    <ReferenceField value={referencePath} onChange={setReferencePath} onBrowse={() => setReferenceFolderOpen(true)} disabled={repoInputLocked} />
+  );
+  const referenceBadge = repoInputLocked ? null : <ReferenceBadge result={referenceCheck} simulated={referenceSimulated} />;
   // 대화가 시작된 뒤에는 그 대화에 묶인 엔진과 하네스를 바꿀 수 없다.
   const locked = isChat ? chat !== null : running;
   const repoBad = !locked && repoCheck?.state === 'bad';
@@ -877,6 +900,7 @@ export function Studio() {
               ))}
             </select>
             {repoInput}
+            {referenceInput}
             <div className="workspace" title={chat?.workspace}>
               {chat ? (
                 <>
@@ -937,6 +961,7 @@ export function Studio() {
               aria-label="목표"
             />
             {repoInput}
+            {referenceInput}
           </>
         )}
 
@@ -1024,6 +1049,7 @@ export function Studio() {
             {sandboxBadge}
             {repoBadge}
             {repoCheckBadge}
+            {referenceBadge}
             <p className="mode-note">{engine?.description ?? sop.description}</p>
             <span className={`run-status rs-${chatBusy ? 'running' : 'idle'}`}>{chatBusy ? '작업 중' : turns > 0 ? `지시 ${turns}건` : '대기'}</span>
           </>
@@ -1034,6 +1060,7 @@ export function Studio() {
             </span>
             {sandboxBadge}
             {run.repo ? repoBadge : repoCheckBadge}
+            {referenceBadge}
             <ol>
               {sop.steps.map((s, i) => (
                 <li key={s.id} className={`st-${run.steps[s.id]}`} title={sop.roles.find((r) => r.id === s.role)?.name}>
@@ -1207,6 +1234,18 @@ export function Studio() {
             setFolderOpen(false);
           }}
           onClose={() => setFolderOpen(false)}
+        />
+      )}
+      {referenceFolderOpen && (
+        <FolderPicker
+          title="참조 문서 폴더 고르기"
+          initial={referencePath}
+          wantRepo={false}
+          onPick={(path) => {
+            setReferencePath(path);
+            setReferenceFolderOpen(false);
+          }}
+          onClose={() => setReferenceFolderOpen(false)}
         />
       )}
       {historyOpen && (

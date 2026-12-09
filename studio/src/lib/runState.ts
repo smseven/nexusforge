@@ -163,6 +163,9 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
       case 'tool.read':
         Object.assign(role(e.role), { activity: `파일 읽기 ${e.path}`, tone: 'neutral' });
         break;
+      case 'reference.read':
+        Object.assign(role(e.role), { activity: `참조 문서 읽기 ${e.path}`, tone: 'neutral' });
+        break;
       case 'memory.saved':
         Object.assign(role(e.role), { activity: `기억함: ${e.text}`, tone: 'ok' });
         break;

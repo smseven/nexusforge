@@ -6,6 +6,7 @@ import type {
   InsightStats,
   MemoryEntry,
   Proposal,
+  ReferenceCheck,
   RepoChanges,
   RepoLink,
   RunEvent,
@@ -32,20 +33,23 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
-  startRun: (sopId: string, goal: string, harnessToml?: string, engine?: string, repoPath?: string) =>
-    request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine, repoPath }),
+  startRun: (sopId: string, goal: string, harnessToml?: string, engine?: string, repoPath?: string, referencePath?: string) =>
+    request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine, repoPath, referencePath }),
+  /** 참조 문서 폴더를 시작하기 전에 확인한다. `engine` 을 주면 그 엔진이 PDF·이미지를 받는지까지 따진다. */
+  checkReference: (path: string, engine?: string) => request<ReferenceCheck>('/api/reference/check', { path, engine }),
   /** 지난 실행 목록(최근 것부터) */
   runs: () => request<{ runs: RunSummary[] }>('/api/runs'),
   stopRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/stop`, {}),
   resumeRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/resume`, {}),
   approve: (runId: string, stepId: string, approved: boolean) =>
     request<{ ok: boolean }>(`/api/runs/${runId}/approval`, { stepId, approved }),
-  startChat: (engine: string, harnessToml?: string, repoPath?: string, brief?: string) =>
+  startChat: (engine: string, harnessToml?: string, repoPath?: string, brief?: string, referencePath?: string) =>
     request<{ sessionId: string; engine: string; harness: string; workspace: string }>('/api/chat', {
       engine,
       harnessToml,
       repoPath,
       brief,
+      referencePath,
     }),
   changes: (runId: string) => request<RepoChanges>(`/api/runs/${runId}/changes`),
   commit: (runId: string, message: string, tree: string) =>

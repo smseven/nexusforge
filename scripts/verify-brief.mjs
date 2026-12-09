@@ -134,6 +134,38 @@ try {
   await page.locator('.badge-repo', { hasText: '저장소 확인됨' }).waitFor();
   await page.getByLabel('기존 저장소 경로').fill('');
 
+  // 참조 문서 폴더: 저장소 칸 옆에서 고르고, 시작하기 전에 몇 개를 어떻게 참조하는지 알려 준다. 브리프와 따로 기억한다.
+  const refDocs = join(fixture, '참조 문서');
+  await mkdir(join(refDocs, '항상'), { recursive: true });
+  await writeFile(join(refDocs, '항상', '규칙.md'), '# 규칙\n함수 이름은 nf_ 로 시작한다\n');
+  await writeFile(join(refDocs, '명세.md'), '# 명세\n');
+  await writeFile(join(refDocs, '백업.zip'), Buffer.from([0x50, 0x4b, 3, 4, 0, 0, 0xff, 0xfe, 0, 1]));
+  const refPicker = page.getByRole('dialog', { name: '참조 문서 폴더 고르기' });
+  await page.getByRole('button', { name: '참조 문서 폴더 찾아보기' }).click();
+  await refPicker.getByLabel('폴더 경로').fill(refDocs);
+  await refPicker.getByLabel('폴더 경로').press('Enter');
+  await refPicker.locator('.folder-list li', { hasText: '항상' }).waitFor();
+  await refPicker.getByRole('button', { name: '이 폴더 선택', exact: true }).click();
+  await refPicker.waitFor({ state: 'detached' });
+  assert.equal(await page.getByLabel('참조 문서 폴더', { exact: true }).inputValue(), refDocs);
+  // AI 엔진 없이 도는 SOP 는 문서를 참조하지 않는다고 알려 주고, 엔진을 쓰는 대화에서는 숫자를 보여 준다.
+  await page.locator('.badge-repo', { hasText: '시뮬레이션에서는 참조 문서를 쓰지 않습니다' }).waitFor();
+  await page.getByRole('tab', { name: '대화형 개발', exact: true }).click();
+  await page.locator('.badge-reference', { hasText: /항상 참조 1개\(\d+자\) · 필요 시 참조 1개 · 제외 1개/ }).waitFor();
+  await page.locator('.reference-skipped summary').click();
+  assert((await page.locator('.reference-skipped li').first().textContent()).includes('백업.zip'));
+  assert((await page.locator('.reference-skipped li').first().textContent()).includes('읽을 수 없는 형식'));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, '참조 칸이 있어도 가로로 넘치지 않는다');
+  assert.equal(await page.evaluate(() => localStorage.getItem('nexusforge.reference')), refDocs);
+  // 없는 폴더를 적으면 이유를 알려 준다.
+  await page.getByLabel('참조 문서 폴더', { exact: true }).fill(join(refDocs, '없음'));
+  await page.locator('.badge-repo.is-bad', { hasText: '참조 문서 폴더를 쓸 수 없습니다' }).waitFor();
+  const refCheck = await (await fetch('http://127.0.0.1:4780/api/reference/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: refDocs }) })).json();
+  assert.deepEqual([refCheck.always, refCheck.onDemand, refCheck.skipped], [1, 1, [{ path: '백업.zip', reason: 'format' }]]);
+  await page.getByLabel('참조 문서 폴더', { exact: true }).fill('');
+  assert.equal(await page.evaluate(() => localStorage.getItem('nexusforge.reference')), null);
+  await page.getByRole('tab', { name: 'SOP 실행', exact: true }).click();
+
   // 하네스 생성기에서도 폴더를 골라 스택을 감지한다. 겹쳐 열린 창은 Esc 로 위의 것만 닫힌다.
   const generator = page.getByRole('dialog', { name: '하네스 생성기' });
   const projectPicker = page.getByRole('dialog', { name: '프로젝트 폴더 고르기' });

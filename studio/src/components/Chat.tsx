@@ -17,6 +17,7 @@ const EXAMPLES = [
 const ACTIVITY = new Set([
   'tool.write',
   'tool.read',
+  'reference.read',
   'tool.command',
   'skill.loaded',
   'memory.saved',
