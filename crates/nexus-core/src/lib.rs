@@ -16,6 +16,7 @@ pub mod insights;
 pub mod memory;
 pub mod model;
 pub mod provider;
+pub mod reference;
 pub mod repo;
 pub mod sandbox;
 pub mod skills;
