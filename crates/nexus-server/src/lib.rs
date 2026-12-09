@@ -10,7 +10,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
-use nexus_core::attachments;
+use nexus_core::attachments::{self, Kind};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::{self, Stream, StreamExt};
@@ -18,7 +18,7 @@ use nexus_core::brief::{load_briefs, BRIEF_LIMIT};
 use nexus_core::chat::ChatSession;
 use nexus_core::config::HarnessConfig;
 use nexus_core::engine::{Engine, Run};
-use nexus_core::engines::{is_available, load_engines, CliModel};
+use nexus_core::engines::{is_available, load_engines, ChatModel as _, CliModel};
 use nexus_core::folders;
 use nexus_core::generator::{self, GenerateRequest};
 use nexus_core::guardrails;
@@ -28,6 +28,7 @@ use nexus_core::memory::MemoryStore;
 use nexus_core::model::{EventBody, RunStatus};
 use nexus_core::repo::{self, RepoLink};
 use nexus_core::provider::{AgentProvider, LlmProvider, SimulatedProvider};
+use nexus_core::reference;
 use nexus_core::sandbox;
 use nexus_core::skills::SkillRegistry;
 use nexus_core::sop::load_sops;
@@ -122,6 +123,69 @@ struct StartRun {
     /// 작업 대상인 기존 git 저장소 경로. 없으면 빈 작업 폴더에서 시작한다.
     #[serde(default)]
     repo_path: Option<String>,
+    /// 에이전트가 참조할 문서 폴더. AI 엔진으로 실행할 때만 쓴다(시뮬레이션은 문서를 참조하지 않는다).
+    #[serde(default)]
+    reference_path: Option<String>,
+}
+
+/// 참조 문서 폴더를 훑어, 실행에 연결할 폴더와 요약을 만든다. 경로가 비어 있으면 None.
+/// 폴더가 없으면 400 이다. 실행을 만들기 전에 불러, 잘못된 경로로는 실행이 생기지 않게 한다.
+async fn inspect_reference(
+    path: Option<&str>,
+    config: &HarnessConfig,
+    media_kinds: &[Kind],
+) -> Result<Option<(PathBuf, reference::Prepared)>, ApiError> {
+    let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else { return Ok(None) };
+    let folder = PathBuf::from(path);
+    let index = {
+        let (folder, config) = (folder.clone(), config.clone());
+        tokio::task::spawn_blocking(move || reference::scan(&folder, &config))
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?
+    };
+    Ok(Some((folder, reference::prepare(index, media_kinds).await)))
+}
+
+#[derive(Deserialize)]
+struct ReferenceCheck {
+    path: String,
+    /// 이 엔진이 PDF·이미지를 받는지까지 따져 알려 준다. 없으면 글만 받는 엔진으로 본다.
+    #[serde(default)]
+    engine: Option<String>,
+}
+
+/// 참조 문서 폴더를 시작하기 전에 확인한다: 항상 참조와 필요 시 참조가 몇 개인지, `항상` 폴더에서 옮겨질 문서와
+/// 제외될 문서가 무엇인지. 사용자가 고른 폴더에 한해 옮겨질·제외될 문서의 이름을 돌려주고, 내용은 돌려주지 않는다.
+async fn reference_check(State(state): State<Shared>, Json(req): Json<ReferenceCheck>) -> Result<Json<Value>, ApiError> {
+    let root = state.cfg.root.clone();
+    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    let kinds = match req.engine.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => load_engines(&root)
+            .map_err(bad)?
+            .into_iter()
+            .find(|e| e.id == id)
+            .map(|spec| CliModel { spec, cwd: PathBuf::new() }.media_kinds())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let config = HarnessConfig::load(&root).map_err(bad)?;
+    if req.path.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "참조 문서 폴더 경로를 입력하세요"));
+    }
+    let Some((_, prepared)) = inspect_reference(Some(&req.path), &config, &kinds).await? else {
+        return Err(api_error(StatusCode::BAD_REQUEST, "참조 문서 폴더 경로를 입력하세요"));
+    };
+    let summary = prepared.summary();
+    Ok(Json(json!({
+        "always": summary.always.len(),
+        "onDemand": summary.on_demand,
+        "alwaysChars": summary.always_chars,
+        "limit": reference::ALWAYS_CHARS,
+        "demoted": summary.demoted,
+        "skipped": summary.skipped,
+        "skippedMore": summary.skipped_more,
+    })))
 }
 
 /// 실행을 만든다. 저장소 경로가 있으면 그 저장소를 작업 폴더로 꺼내고, 하네스에 `.git` 보호 규칙을 더한다.
@@ -162,7 +226,8 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         Some(text) => ("generated".to_string(), HarnessConfig::parse(text).map_err(bad)?),
         None => ("project".to_string(), HarnessConfig::load(&root).map_err(bad)?),
     };
-    let provider: Arc<dyn AgentProvider> = if let Some(id) = req.engine.as_deref() {
+    // 엔진이 받는 자료 종류. 시뮬레이션이면 None 이고 참조 문서를 연결하지 않는다.
+    let (provider, media_kinds): (Arc<dyn AgentProvider>, Option<Vec<Kind>>) = if let Some(id) = req.engine.as_deref() {
         let spec = load_engines(&root).map_err(bad)?.into_iter().find(|e| e.id == id)
             .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "등록되지 않은 AI 엔진입니다"))?;
         if !is_available(&spec) {
@@ -170,10 +235,19 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         }
         let cwd = state.cfg.data.join("engine-cwd");
         std::fs::create_dir_all(&cwd).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Arc::new(LlmProvider(Arc::new(CliModel { spec, cwd })))
-    } else { Arc::new(SimulatedProvider::new(&root)) };
+        let model = Arc::new(CliModel { spec, cwd });
+        let kinds = model.media_kinds();
+        (Arc::new(LlmProvider(model)), Some(kinds))
+    } else { (Arc::new(SimulatedProvider::new(&root)), None) };
     let skills = SkillRegistry::load(&root).map_err(bad)?;
+    let reference = match &media_kinds {
+        Some(kinds) => inspect_reference(req.reference_path.as_deref(), &config, kinds).await?,
+        None => None,
+    };
     let run = create_run(&state, &sop.id, req.repo_path.as_deref(), &mut config).await?;
+    if let Some((folder, prepared)) = &reference {
+        run.attach_reference(folder, &prepared.summary());
+    }
     let engine = Arc::new(Engine {
         harness_name,
         config,
@@ -377,6 +451,9 @@ struct StartChat {
     /// 이 대화 내내 지킬 프로젝트 브리프(PRD, design stack, 아키텍처, 코딩 컨벤션).
     #[serde(default)]
     brief: Option<String>,
+    /// 에이전트가 참조할 문서 폴더. `항상` 폴더의 문서는 매번 싣고, 나머지는 필요할 때 읽게 한다.
+    #[serde(default)]
+    reference_path: Option<String>,
 }
 
 fn too_long(text: &str) -> Result<(), ApiError> {
@@ -422,7 +499,11 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
     let skills = SkillRegistry::load(&root).map_err(bad)?;
     let brief = req.brief.as_deref().unwrap_or_default();
     too_long(brief)?;
+    let reference = inspect_reference(req.reference_path.as_deref(), &config, &model.media_kinds()).await?;
     let run = create_run(&state, &sop.id, req.repo_path.as_deref(), &mut config).await?;
+    if let Some((folder, prepared)) = &reference {
+        run.attach_reference(folder, &prepared.summary());
+    }
     let session = ChatSession::with_run(run, &sop, model, config, skills, &state.cfg.data).map_err(bad)?;
     session.set_brief(brief);
     let id = session.run.id.clone();
@@ -758,6 +839,7 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/harness/detect", post(harness_detect))
         .route("/api/repo/inspect", post(repo_inspect))
         .route("/api/folders", post(list_folders))
+        .route("/api/reference/check", post(reference_check))
         .route("/api/harness/generate", post(harness_generate))
         .route("/api/harness/save", post(harness_save))
         .route("/api/runs", post(start_run).get(list_runs))
