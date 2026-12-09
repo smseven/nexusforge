@@ -1,5 +1,5 @@
 //! NexusForge Studio 데스크톱 앱.
-//! 웹 버전과 같은 Rust 서버를 앱 안에서 임의의 로컬 포트로 띄우고, 창에서 그 주소를 연다.
+//! 웹 버전과 같은 Rust 서버를 앱 안에서 로컬 포트로 띄우고, 창에서 그 주소를 연다.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -24,6 +24,9 @@ fn locate(resource_dir: Option<PathBuf>) -> (PathBuf, PathBuf) {
     (root, studio)
 }
 
+/// 데스크톱 앱이 쓰는 로컬 포트. 웹 서버의 기본 포트(4777)와 겹치지 않게 한다.
+const DESKTOP_PORT: u16 = 47817;
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -31,7 +34,10 @@ fn main() {
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data)?;
 
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            // 늘 같은 포트를 쓴다. 창이 기억하는 설정(테마, 참조 문서 폴더, 브리프 초안)은 주소별로 저장되므로,
+            // 포트가 바뀌면 앱을 켤 때마다 잊는다. 그 포트를 다른 프로그램이 쓰고 있을 때만 빈 포트로 넘어간다.
+            let listener = std::net::TcpListener::bind(("127.0.0.1", DESKTOP_PORT))
+                .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))?;
             listener.set_nonblocking(true)?;
             let port = listener.local_addr()?.port();
             let cfg = AppConfig { root, data, studio, pace_ms: 650 };

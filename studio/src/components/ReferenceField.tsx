@@ -72,6 +72,15 @@ export function useReferenceCheck(path: string, engine: string, enabled: boolean
   return result;
 }
 
+/** 폴더 찾아보기 버튼의 아이콘 */
+export function FolderIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+    </svg>
+  );
+}
+
 export function ReferenceField({
   value,
   onChange,
@@ -95,7 +104,7 @@ export function ReferenceField({
         disabled={disabled}
       />
       <button className="btn" onClick={onBrowse} disabled={disabled} title="이 PC 의 폴더를 둘러보고 참조 문서 폴더를 고릅니다." aria-label="참조 문서 폴더 찾아보기">
-        찾아보기
+        <FolderIcon />
       </button>
     </div>
   );

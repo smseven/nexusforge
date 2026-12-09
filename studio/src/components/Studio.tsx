@@ -19,7 +19,7 @@ import { Insights } from './Insights';
 import { Memory } from './Memory';
 import { ProjectBrief, assembleBrief, loadDraft, saveDraft, type ProjectBriefValue } from './ProjectBrief';
 import { ThemeToggle } from './ThemeToggle';
-import { ReferenceBadge, ReferenceField, loadReferencePath, saveReferencePath, useReferenceCheck } from './ReferenceField';
+import { FolderIcon, ReferenceBadge, ReferenceField, loadReferencePath, saveReferencePath, useReferenceCheck } from './ReferenceField';
 import { Timeline } from './Timeline';
 
 type Mode = 'chat' | 'sop';
@@ -837,7 +837,7 @@ export function Studio() {
         title="이 PC 의 폴더를 둘러보고 저장소를 고릅니다."
         aria-label="저장소 폴더 찾아보기"
       >
-        찾아보기
+        <FolderIcon />
       </button>
     </div>
   );
@@ -897,6 +897,8 @@ export function Studio() {
   return (
     <div className="app">
       <header className="topbar">
+        {/* 첫 줄: 어디에 있는지(모드)와 가끔 쓰는 도구. 둘째 줄: 이번 실행을 정하는 칸과 실행 버튼. */}
+        <div className="topbar-row">
         <div className="brand">
           <svg viewBox="0 0 28 28" width="26" height="26" aria-hidden>
             <defs>
@@ -924,104 +926,7 @@ export function Studio() {
           </button>
         </div>
 
-        {isChat ? (
-          <>
-            <select
-              className="select"
-              value={engineId}
-              onChange={(e) => {
-                setEngineId(e.target.value);
-                setModelId('');
-              }}
-              disabled={locked}
-              aria-label="AI 엔진 선택"
-            >
-              {boot.engines.map((e) => (
-                <option key={e.id} value={e.id}>
-                  {e.name}
-                  {e.available ? '' : ' (미설치)'}
-                </option>
-              ))}
-            </select>
-            {modelSelect(engine, modelId, setModelId, locked, 'AI 모델 선택')}
-            {repoInput}
-            {referenceInput}
-            <div className="workspace" title={chat?.workspace}>
-              {chat ? (
-                <>
-                  <span>격리 작업 폴더</span>
-                  <code>{chat.workspace}</code>
-                </>
-              ) : (
-                <span>첫 지시를 보내면 이 대화만의 격리 작업 폴더가 만들어집니다</span>
-              )}
-            </div>
-          </>
-        ) : (
-          <>
-            <select
-              className="select"
-              value={sopEngine}
-              onChange={(e) => {
-                const next = e.target.value;
-                void leave('엔진 변경', () => {
-                  resetSop();
-                  setSopEngine(next);
-                  setSopModel('');
-                });
-              }}
-              disabled={running}
-              aria-label="SOP AI 엔진 선택"
-            >
-              <option value="">시뮬레이션 에이전트</option>
-              {boot.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available}>{e.name}{e.available ? '' : ' (미설치)'}</option>)}
-            </select>
-            {modelSelect(
-              boot.engines.find((e) => e.id === sopEngine) ?? null,
-              sopModel,
-              (next) => void leave('모델 변경', () => {
-                resetSop();
-                setSopModel(next);
-              }),
-              running,
-              'SOP AI 모델 선택',
-            )}
-            <select
-              className="select"
-              value={sopId}
-              onChange={(e) => {
-                const next = e.target.value;
-                void leave('SOP 변경', () => changeSop(next));
-              }}
-              disabled={running}
-              aria-label="SOP 선택"
-            >
-              {boot.sops
-                .filter((s) => !s.interactive)
-                .map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-            </select>
-            <input
-              className="goal"
-              value={brief ? brief.summary : firstLine(goal)}
-              onChange={(e) => !brief && setGoal(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && !running && goal.trim() && !repoBad && !referenceBad && void leave('새로 실행', startSop)}
-              placeholder="무엇을 만들까요? 한 문장으로 적거나, 프로젝트 설정에서 템플릿으로 작성하세요"
-              disabled={running}
-              readOnly={brief !== null}
-              onClick={() => brief && !running && setBriefOpen(true)}
-              title={brief ? '프로젝트 설정에서 작성한 브리프가 목표로 전달됩니다. 눌러서 고칩니다.' : undefined}
-              aria-label="목표"
-            />
-            {repoInput}
-            {referenceInput}
-          </>
-        )}
-
-        <div className="topbar-actions">
+        <div className="topbar-tools">
         <button
           className={`btn harness-btn${brief ? ' is-applied' : ''}`}
           onClick={() => setBriefOpen(true)}
@@ -1057,6 +962,112 @@ export function Studio() {
           개선 제안
         </button>
 
+        <ThemeToggle />
+        </div>
+        </div>
+        <div className="topbar-row topbar-setup">
+        {isChat ? (
+          <>
+            <div className="engine-group">
+            <select
+              className="select"
+              value={engineId}
+              onChange={(e) => {
+                setEngineId(e.target.value);
+                setModelId('');
+              }}
+              disabled={locked}
+              aria-label="AI 엔진 선택"
+            >
+              {boot.engines.map((e) => (
+                <option key={e.id} value={e.id}>
+                  {e.name}
+                  {e.available ? '' : ' (미설치)'}
+                </option>
+              ))}
+            </select>
+            {modelSelect(engine, modelId, setModelId, locked, 'AI 모델 선택')}
+            </div>
+            {repoInput}
+            {referenceInput}
+            <div className="workspace" title={chat?.workspace}>
+              {chat ? (
+                <>
+                  <span>격리 작업 폴더</span>
+                  <code>{chat.workspace}</code>
+                </>
+              ) : (
+                <span>첫 지시를 보내면 이 대화만의 격리 작업 폴더가 만들어집니다</span>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="engine-group">
+            <select
+              className="select"
+              value={sopEngine}
+              onChange={(e) => {
+                const next = e.target.value;
+                void leave('엔진 변경', () => {
+                  resetSop();
+                  setSopEngine(next);
+                  setSopModel('');
+                });
+              }}
+              disabled={running}
+              aria-label="SOP AI 엔진 선택"
+            >
+              <option value="">시뮬레이션 에이전트</option>
+              {boot.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available}>{e.name}{e.available ? '' : ' (미설치)'}</option>)}
+            </select>
+            {modelSelect(
+              boot.engines.find((e) => e.id === sopEngine) ?? null,
+              sopModel,
+              (next) => void leave('모델 변경', () => {
+                resetSop();
+                setSopModel(next);
+              }),
+              running,
+              'SOP AI 모델 선택',
+            )}
+            </div>
+            <select
+              className="select"
+              value={sopId}
+              onChange={(e) => {
+                const next = e.target.value;
+                void leave('SOP 변경', () => changeSop(next));
+              }}
+              disabled={running}
+              aria-label="SOP 선택"
+            >
+              {boot.sops
+                .filter((s) => !s.interactive)
+                .map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+            </select>
+            <input
+              className="goal"
+              value={brief ? brief.summary : firstLine(goal)}
+              onChange={(e) => !brief && setGoal(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && !running && goal.trim() && !repoBad && !referenceBad && void leave('새로 실행', startSop)}
+              placeholder="무엇을 만들까요? 한 문장으로 적거나, 프로젝트 설정에서 템플릿으로 작성하세요"
+              disabled={running}
+              readOnly={brief !== null}
+              onClick={() => brief && !running && setBriefOpen(true)}
+              title={brief ? '프로젝트 설정에서 작성한 브리프가 목표로 전달됩니다. 눌러서 고칩니다.' : undefined}
+              aria-label="목표"
+            />
+            {repoInput}
+            {referenceInput}
+          </>
+        )}
+
+        <div className="topbar-run">
         {isChat ? (
           <button className="btn run-btn" onClick={() => void leave('새 대화 시작', newChat)} disabled={!chat}>
             새 대화
@@ -1095,7 +1106,7 @@ export function Studio() {
             </button>
           </>
         )}
-        <ThemeToggle />
+        </div>
         </div>
       </header>
 

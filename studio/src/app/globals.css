@@ -222,9 +222,8 @@ select:focus-visible,
 
 .topbar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 10px;
+  flex-direction: column;
+  gap: 8px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--line);
   background: linear-gradient(180deg, var(--bar), var(--bg-2));
@@ -263,7 +262,7 @@ select:focus-visible,
   min-width: 170px;
 }
 .goal {
-  flex: 1;
+  flex: 3 1 240px;
   min-width: 160px;
 }
 .goal::placeholder,
@@ -290,12 +289,53 @@ select:focus-visible,
 .run-btn {
   min-width: 96px;
 }
-/* 설정·실행 버튼은 한 묶음으로 오른쪽에 둔다. 좁은 화면에서는 묶음째 다음 줄로 내려간다. */
-.topbar-actions {
+/* 상단 바는 두 줄이다. 첫 줄은 모드와 도구, 둘째 줄은 이번 실행을 정하는 칸과 실행 버튼. */
+.topbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+/* 가끔 쓰는 도구는 한 묶음으로 첫 줄 오른쪽에 둔다. */
+.topbar-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.topbar-tools .btn {
+  height: 32px;
+}
+/* 실행 버튼은 늘 둘째 줄 오른쪽 끝에 있다. */
+.topbar-run {
   display: flex;
   align-items: center;
   gap: 8px;
   margin-left: auto;
+}
+/* 엔진과 그 엔진의 모델은 한 칸처럼 붙인다. */
+.engine-group {
+  display: flex;
+}
+.engine-group .select {
+  min-width: 0;
+  max-width: 220px;
+}
+.engine-group .select + .select {
+  margin-left: -1px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  max-width: 170px;
+}
+.engine-group .select:not(:last-child) {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.engine-group .select:focus-visible {
+  position: relative;
+  z-index: 1;
 }
 
 .stepper {
@@ -2013,19 +2053,29 @@ select:focus-visible,
 
 /* ---------- 폴더 고르는 창 ---------- */
 
+/* 경로 칸과 찾아보기 버튼은 한 칸처럼 붙인다. */
 .repo-field {
   display: flex;
-  flex: 0 1 320px;
-  min-width: 210px;
-  gap: 4px;
+  flex: 1 1 180px;
+  max-width: 270px;
+  min-width: 170px;
 }
 .repo-field .repo-input {
   flex: 1;
   min-width: 0;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
 }
 .repo-field .btn {
   flex: none;
-  padding: 0 10px;
+  width: 36px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  margin-left: -1px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  color: var(--text-2);
 }
 .modal-narrow {
   width: min(720px, 100%);
