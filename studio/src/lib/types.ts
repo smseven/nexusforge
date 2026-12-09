@@ -308,6 +308,39 @@ export type RunEventBody =
   | { type: 'run.stopped'; stepId: string; role: string }
   | { type: 'run.resumed'; stepId: string; role: string }
   | { type: 'repo.attached'; source: string; base: string; baseBranch?: string | null; branch: string; dirty: number }
+  | {
+      type: 'reference.attached';
+      folder: string;
+      always: string[];
+      onDemand: number;
+      demoted: ReferenceDemoted[];
+      skipped: ReferenceSkipped[];
+      skippedMore: number;
+    }
+  | { type: 'reference.read'; stepId: string; role: string; path: string }
   | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string };
 
 export type RunEvent = RunEventBody & { seq: number; ts: number; runId: string };
+
+/** `항상` 폴더에 있지만 필요 시 참조로 옮긴 문서와 이유 */
+export interface ReferenceDemoted {
+  path: string;
+  reason: 'chars' | 'media' | 'engine';
+}
+
+/** 목록에서 뺀 참조 문서와 이유 */
+export interface ReferenceSkipped {
+  path: string;
+  reason: 'format' | 'size' | 'protected' | 'broken' | 'limit';
+}
+
+/** 참조 문서 폴더를 미리 확인한 결과(`POST /api/reference/check`) */
+export interface ReferenceCheck {
+  always: number;
+  onDemand: number;
+  alwaysChars: number;
+  limit: number;
+  demoted: ReferenceDemoted[];
+  skipped: ReferenceSkipped[];
+  skippedMore: number;
+}

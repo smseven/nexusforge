@@ -34,6 +34,8 @@ pub struct Run {
     stop: watch::Sender<bool>,
     /// 작업 폴더가 기존 저장소의 worktree 이면 그 저장소. 없으면 빈 폴더에서 시작한 실행이다.
     repo: Option<RepoLink>,
+    /// 이 실행에 연결한 참조 문서 폴더. 작업 폴더 밖에 있고 읽기만 한다.
+    reference: Mutex<Option<PathBuf>>,
 }
 
 /// 중단 요청 때문에 단계를 끝내지 못했을 때 쓰는 사유. 실패와 구분하는 데는 `Run::stop_requested` 를 쓴다.
@@ -86,6 +88,7 @@ impl Run {
         let mut status = RunStatus::Stopped;
         let mut sop_id = String::from("interactive");
         let mut repo = None;
+        let mut reference = None;
         for event in &events {
             match &event.body {
                 EventBody::RunStarted { sop_id: id, .. } => {
@@ -99,6 +102,7 @@ impl Run {
                 EventBody::RepoAttached { source, base, base_branch, branch, dirty } => {
                     repo = Some(RepoLink::restore(source.clone(), base.clone(), base_branch.clone(), branch.clone(), *dirty, &dir));
                 }
+                EventBody::ReferenceAttached { folder, .. } => reference = Some(PathBuf::from(folder)),
                 _ => {}
             }
         }
@@ -107,6 +111,7 @@ impl Run {
             status = RunStatus::Stopped;
         }
         let run = Self::build(id.to_string(), &sop_id, dir, repo);
+        *run.reference.lock().unwrap() = reference;
         {
             let mut inner = run.inner.lock().unwrap();
             inner.events = events;
@@ -126,7 +131,26 @@ impl Run {
             approvals: Mutex::new(HashMap::new()),
             stop: watch::Sender::new(false),
             repo,
+            reference: Mutex::new(None),
         })
+    }
+
+    /// 참조 문서 폴더를 이 실행에 연결하고 `reference.attached` 를 남긴다. 실행을 시작할 때 한 번 부른다.
+    pub fn attach_reference(&self, folder: &Path, summary: &crate::reference::Summary) {
+        *self.reference.lock().unwrap() = Some(folder.to_path_buf());
+        self.emit(EventBody::ReferenceAttached {
+            folder: folder.to_string_lossy().into_owned(),
+            always: summary.always.clone(),
+            on_demand: summary.on_demand,
+            demoted: summary.demoted.clone(),
+            skipped: summary.skipped.clone(),
+            skipped_more: summary.skipped_more,
+        });
+    }
+
+    /// 이 실행에 연결한 참조 문서 폴더
+    pub fn reference(&self) -> Option<PathBuf> {
+        self.reference.lock().unwrap().clone()
     }
 
     pub fn repo(&self) -> Option<&RepoLink> {

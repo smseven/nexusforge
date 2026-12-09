@@ -419,6 +419,178 @@ mod chat {
         assert!(!plain.prompts.lock().unwrap()[0].contains("## Project brief"));
     }
 
+    /// 한글과 공백이 든 경로의 참조 문서 폴더를 만든다.
+    fn reference_folder(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("참조 문서 {name} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (rel, data) in files {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        dir
+    }
+
+    /// 서버가 실행을 시작할 때 하듯, 문서 폴더를 훑어 실행에 연결한다.
+    async fn attach_reference(run: &Run, folder: &std::path::Path, kinds: &[Kind]) {
+        let index = nexus_core::reference::scan(folder, &host_config()).unwrap();
+        run.attach_reference(folder, &nexus_core::reference::prepare(index, kinds).await.summary());
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference").join(name)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reference_link_is_recorded_without_content_and_restored_on_open() {
+        let folder = reference_folder("link", &[("항상/핵심.md", "비밀 문구 XYZ".as_bytes()), ("백업.zip", b"PK\x03\x04\x00\x00\xff\xfe\x00bin")]);
+        let data = data_dir("reference-link");
+        let run = Run::new("interactive", &data).unwrap();
+        assert_eq!(run.reference(), None);
+        attach_reference(&run, &folder, &[]).await;
+        assert_eq!(run.reference().as_deref(), Some(folder.as_path()));
+
+        let audit = std::fs::read_to_string(run.audit_path()).unwrap();
+        assert!(audit.contains("\"reference.attached\"") && audit.contains("항상/핵심.md"), "{audit}");
+        assert!(audit.contains("\"skipped\":[{\"path\":\"백업.zip\",\"reason\":\"format\"}]"), "{audit}");
+        assert!(audit.contains("\"onDemand\":0") && audit.contains("\"skippedMore\":0"), "{audit}");
+        assert!(!audit.contains("비밀 문구 XYZ"), "문서의 내용은 기록에 싣지 않는다");
+
+        // 지난 실행을 다시 열어도 어느 폴더를 참조했는지 안다.
+        let reopened = Run::open(&data, &run.id).unwrap();
+        assert_eq!(reopened.reference().as_deref(), Some(folder.as_path()));
+    }
+
+    #[tokio::test]
+    async fn reference_documents_reach_the_prompt_and_are_read_on_demand() {
+        let long: String = (1..=900).map(|i| format!("결제 규칙 {i}: 어떤 설명\n")).collect();
+        let docx = fixture("spec.docx");
+        let folder = reference_folder(
+            "read",
+            &[("항상/핵심.md", "모든 함수 이름은 nf_ 로 시작한다".as_bytes()), ("기능/결제.md", long.as_bytes()), ("spec.docx", &docx)],
+        );
+        let model = Scripted::new(&[
+            r#"{"actions":[{"type":"reference","path":"기능/결제.md","from":400},{"type":"reference","path":"spec.docx"},{"type":"reference","path":"../x"},{"type":"reference","path":"없는.md"},{"type":"read","path":"기능/결제.md"}],"done":false}"#,
+            r#"{"actions":[{"type":"say","text":"ok"}],"done":true}"#,
+        ]);
+        let s = session(model.clone(), "chat-reference");
+        attach_reference(&s.run, &folder, &[]).await;
+        assert!(s.try_begin());
+        s.clone().run_turn("결제 규칙을 알려줘".into()).await;
+
+        let prompts = model.prompts.lock().unwrap().clone();
+        assert!(prompts[0].contains("## Reference documents: always") && prompts[0].contains("### 항상/핵심.md\n모든 함수 이름은 nf_ 로 시작한다"));
+        assert!(prompts[0].contains("- 기능/결제.md (900 lines) — 결제 규칙 1: 어떤 설명"), "{}", &prompts[0]);
+        assert!(prompts[0].contains("- spec.docx ("));
+        assert!(!prompts[0].contains("결제 규칙 400:"), "필요 시 참조 문서의 내용은 읽기 전에는 싣지 않는다");
+        assert!(prompts[1].contains("reference 기능/결제.md ->\n결제 규칙 400:") && prompts[1].contains("(lines 400-"));
+        assert!(prompts[1].contains("reference spec.docx ->") && prompts[1].contains("파란고래-7341"));
+        assert!(prompts[1].contains("reference ../x -> ERROR") && prompts[1].contains("reference 없는.md -> ERROR"));
+        assert!(prompts[1].contains("read 기능/결제.md -> ERROR"), "참조 문서는 작업 폴더에 없다");
+
+        let events = s.run.events();
+        let read: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::ReferenceRead { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(read, ["기능/결제.md", "spec.docx"]);
+        let log = serde_json::to_string(&events).unwrap();
+        assert!(!log.contains("결제 규칙 400") && !log.contains("nf_ 로 시작"), "문서의 내용은 기록에 싣지 않는다");
+        assert!(checkpoint_is_empty(&s), "참조 문서는 작업 폴더에 들어가지 않는다");
+        assert!(!types(&events).contains(&"turn.failed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn reference_pdf_is_sent_only_to_engines_that_take_it() {
+        let files: [(&str, &[u8]); 2] = [("항상/정책.pdf", b"%PDF-1.7\nalways"), ("안내.pdf", b"%PDF-1.7\non demand")];
+        let ask = r#"{"actions":[{"type":"reference","path":"안내.pdf"}],"done":false}"#;
+        let done = r#"{"actions":[{"type":"say","text":"ok"}],"done":true}"#;
+
+        let folder = reference_folder("pdf-yes", &files);
+        let model = Scripted::taking(&[ask, done], vec![Kind::Pdf]);
+        let s = session(model.clone(), "chat-reference-pdf");
+        attach_reference(&s.run, &folder, &[Kind::Pdf]).await;
+        assert!(s.try_begin());
+        s.clone().run_turn("안내를 봐줘".into()).await;
+        let media: Vec<Vec<String>> = model.media.lock().unwrap().iter().map(|call| call.iter().map(|(n, _)| n.clone()).collect()).collect();
+        assert_eq!(media, [vec!["reference:항상/정책.pdf".to_string()], vec!["reference:항상/정책.pdf".into(), "reference:안내.pdf".into()]]);
+        let prompts = model.prompts.lock().unwrap().clone();
+        assert!(prompts[0].contains("- 항상/정책.pdf (PDF document): sent with this message"));
+        assert!(prompts[1].contains("reference 안내.pdf -> sent with your next message"));
+        // 다음 지시에서는 요청했던 자료를 다시 넘기지 않는다.
+        *model.replies.lock().unwrap() = vec![done.to_string()];
+        assert!(s.try_begin());
+        s.clone().run_turn("고마워".into()).await;
+        assert_eq!(model.media.lock().unwrap().last().unwrap().len(), 1);
+
+        let folder = reference_folder("pdf-no", &files);
+        let model = Scripted::new(&[ask, done]);
+        let s = session(model.clone(), "chat-reference-nopdf");
+        attach_reference(&s.run, &folder, &[]).await;
+        assert!(s.try_begin());
+        s.clone().run_turn("안내를 봐줘".into()).await;
+        let prompts = model.prompts.lock().unwrap().clone();
+        assert!(prompts[0].contains("- 항상/정책.pdf (PDF document) — cannot be opened with this engine"), "{}", &prompts[0]);
+        assert!(prompts[0].contains("NOTE: 항상/정책.pdf belongs to the always folder"));
+        assert!(prompts[1].contains("reference 안내.pdf -> ERROR"));
+        assert!(model.media.lock().unwrap().iter().all(|call| call.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn deleted_reference_file_returns_an_error_and_the_turn_continues() {
+        let folder = reference_folder("deleted", &[("기능/결제.md", "# 결제".as_bytes()), ("기능/회원.md", "# 회원".as_bytes())]);
+        let done = r#"{"actions":[{"type":"say","text":"ok"}],"done":true}"#;
+        let model = Scripted::new(&[r#"{"actions":[{"type":"reference","path":"기능/결제.md"}],"done":false}"#, done, done, done]);
+        let s = session(model.clone(), "chat-reference-deleted");
+        attach_reference(&s.run, &folder, &[]).await;
+        // 목록을 만든 뒤 사용자가 문서를 지운다: 엔진이 첫 답을 하기 전이다.
+        let (session, gone) = (s.clone(), folder.join("기능/결제.md"));
+        assert!(s.try_begin());
+        let turn = tokio::spawn(async move { session.run_turn("결제를 봐줘".into()).await });
+        turn.await.unwrap();
+        let first = model.prompts.lock().unwrap()[0].clone();
+        assert!(first.contains("- 기능/결제.md"));
+
+        std::fs::remove_file(&gone).unwrap();
+        *model.replies.lock().unwrap() = vec![done.to_string(), r#"{"actions":[{"type":"reference","path":"기능/결제.md"}],"done":false}"#.to_string()];
+        assert!(s.try_begin());
+        s.clone().run_turn("다시 봐줘".into()).await;
+        let prompts = model.prompts.lock().unwrap().clone();
+        let last = prompts.last().unwrap();
+        assert!(last.contains("reference 기능/결제.md -> ERROR"), "{last}");
+        let listing = last.split("## Reference documents: on demand").nth(1).unwrap().split("## Skill catalog").next().unwrap();
+        assert!(!listing.contains("결제.md") && listing.contains("- 기능/회원.md"), "{listing}");
+        assert!(!types(&s.run.events()).contains(&"turn.failed".to_string()));
+
+        // 폴더가 통째로 사라져도 대화는 이어진다.
+        std::fs::remove_dir_all(&folder).unwrap();
+        *model.replies.lock().unwrap() = vec![done.to_string()];
+        assert!(s.try_begin());
+        s.clone().run_turn("계속".into()).await;
+        assert!(model.prompts.lock().unwrap().last().unwrap().contains("reference folder is no longer available"));
+    }
+
+    #[tokio::test]
+    async fn sop_step_sees_reference_documents() {
+        let folder = reference_folder("sop", &[("always/rule.md", "모든 함수 이름은 nf_ 로 시작한다".as_bytes()), ("정책.pdf", b"%PDF-1.7\nx")]);
+        let sop = load_sops(&root()).unwrap().into_iter().find(|s| s.id == "fullstack-feature").unwrap();
+        let step = sop
+            .steps
+            .iter()
+            .find(|step| sop.role(&step.role).is_some_and(|r| r.kind == nexus_core::model::RoleKind::Agent))
+            .unwrap();
+        let run = Run::new(&sop.id, &data_dir("reference-sop")).unwrap();
+        attach_reference(&run, &folder, &[Kind::Pdf]).await;
+        let model = Scripted::taking(&[r#"{"actions":[{"type":"say","text":"ok"}],"done":true}"#], vec![Kind::Pdf]);
+        let _ = ChatSession::run_sop_step(run, &sop, step, "목표", model.clone(), host_config(), SkillRegistry::load(&root()).unwrap()).await;
+        let prompts = model.prompts.lock().unwrap().clone();
+        assert!(prompts[0].contains("### always/rule.md\n모든 함수 이름은 nf_ 로 시작한다"), "{}", &prompts[0]);
+        assert!(prompts[0].contains("- 정책.pdf (PDF document)"));
+    }
+
     fn checkpoint_is_empty(s: &ChatSession) -> bool {
         nexus_core::checkpoint::list_files(&s.run.workspace()).unwrap().is_empty()
     }

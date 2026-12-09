@@ -18,6 +18,7 @@ use crate::guardrails;
 use crate::hooks;
 use crate::memory::MemoryStore;
 use crate::model::*;
+use crate::reference::{self, DocKind, Prepared, MEDIA_BYTES_PER_CALL, MEDIA_PER_CALL};
 use crate::skills::SkillRegistry;
 
 /// 한 번의 지시에서 엔진과 주고받는 최대 횟수
@@ -54,6 +55,12 @@ pub enum Action {
     /// 사용자가 붙인 긴 글 파일의 뒷부분을 읽는다(첨부는 작업 폴더 밖에 있어 `read` 로는 읽을 수 없다).
     Attachment {
         name: String,
+        #[serde(default)]
+        from: Option<usize>,
+    },
+    /// 참조 문서 폴더의 문서를 읽는다(작업 폴더 밖에 있어 `read` 로는 읽을 수 없다).
+    Reference {
+        path: String,
         #[serde(default)]
         from: Option<usize>,
     },
@@ -223,11 +230,11 @@ pub struct ChatSession {
     done_log: Mutex<Vec<String>>,
     /// 사용자가 이 대화에 붙인 자료(붙인 순서). 글 파일은 내용을 프롬프트에 싣고, 이미지와 PDF 는 엔진 호출에 함께 넘긴다.
     attached: Mutex<Vec<Attachment>>,
+    /// 참조 문서 폴더를 훑어 프롬프트에 쓸 형태로 만든 것. 지시(SOP 는 단계)를 시작할 때마다 다시 만든다.
+    reference: Mutex<Option<Prepared>>,
+    /// 이번 지시(SOP 는 단계)에서 에이전트가 요청한 참조 PDF·이미지. 끝날 때까지 엔진 호출마다 함께 넘긴다.
+    requested_media: Mutex<Vec<String>>,
 }
-
-/// 엔진 호출 하나에 함께 넘기는 이미지·PDF 의 최대 개수와 크기. 넘으면 최근 것부터 넘긴다.
-const MEDIA_PER_CALL: usize = 6;
-const MEDIA_BYTES_PER_CALL: usize = 20 * 1024 * 1024;
 /// 프롬프트에 싣는 글 첨부의 한도(문자): 파일 하나, 전체
 const ATTACHED_TEXT_EACH: usize = 12_000;
 const ATTACHED_TEXT_TOTAL: usize = 30_000;
@@ -267,7 +274,10 @@ impl ChatSession {
             brief: Mutex::new(None),
             done_log: Mutex::new(Vec::new()),
             attached: Mutex::new(Vec::new()),
+            reference: Mutex::new(None),
+            requested_media: Mutex::new(Vec::new()),
         };
+        session.refresh_reference().await;
         session.remember(format!(
             "PROJECT REQUIREMENTS AND DESIGN STACK:\n{goal}\nSOP: {}\nYour role: {} — {}\nRole responsibilities: {}\nCurrent step: {}\nStep acceptance criteria: {}\nEarlier role handoffs:\n{}\nComplete ONLY this step. Read earlier artifacts from the workspace before changing them. Write durable artifacts for downstream roles. Never claim completion without checking your work.",
             sop.name, role.name, role.title, role.description.as_deref().unwrap_or(""),
@@ -321,6 +331,8 @@ impl ChatSession {
             brief: Mutex::new(None),
             done_log: Mutex::new(Vec::new()),
             attached: Mutex::new(Vec::new()),
+            reference: Mutex::new(None),
+            requested_media: Mutex::new(Vec::new()),
         }))
     }
 
@@ -360,8 +372,112 @@ impl ChatSession {
         }
     }
 
+    /// 참조 문서 폴더를 다시 훑는다. 사용자가 작업 도중 문서를 고치거나 옮긴 것이 다음 지시부터 반영된다.
+    async fn refresh_reference(&self) {
+        self.requested_media.lock().unwrap().clear();
+        let Some(folder) = self.run.reference() else { return };
+        let config = self.config.clone();
+        let index = tokio::task::spawn_blocking(move || reference::scan(&folder, &config)).await;
+        let prepared = match index {
+            Ok(Ok(index)) => Some(reference::prepare(index, &self.model.media_kinds()).await),
+            // 폴더가 사라졌다. 프롬프트에 그 사실만 싣는다.
+            _ => None,
+        };
+        *self.reference.lock().unwrap() = prepared;
+    }
+
+    /// 프롬프트의 참조 문서 절: 항상 참조의 내용과 필요 시 참조의 목록.
+    fn reference_section(&self, media: &[MediaInput]) -> String {
+        if self.run.reference().is_none() {
+            return String::new();
+        }
+        let guard = self.reference.lock().unwrap();
+        let Some(prepared) = guard.as_ref() else {
+            return "\n## Reference documents\nThe user's reference folder is no longer available. Tell the user if you need a document from it.\n".to_string();
+        };
+        let sent: Vec<&str> = media.iter().map(|m| m.name.as_str()).collect();
+        let mut lines = vec![
+            "\n## Reference documents: always".to_string(),
+            "The user keeps these in the project's reference folder so that you always follow them. Say so when a request conflicts with them.".to_string(),
+        ];
+        if prepared.always_text.is_empty() && prepared.always_media.is_empty() {
+            lines.push("(none)".into());
+        }
+        for (path, text) in &prepared.always_text {
+            lines.push(format!("### {path}\n{}{}", text.0.trim_end(), if text.1 { "\n(this document was cut off because it is very long)" } else { "" }));
+        }
+        for entry in &prepared.always_media {
+            let what = if entry.kind == DocKind::Pdf { "PDF document" } else { "image" };
+            lines.push(if sent.contains(&format!("reference:{}", entry.path).as_str()) {
+                format!("- {} ({what}): sent with this message. Look at it directly.", entry.path)
+            } else {
+                format!("- {} ({what}): could not be sent with this message.", entry.path)
+            });
+        }
+        for demoted in &prepared.demoted {
+            let why = match demoted.reason {
+                reference::DemoteReason::Chars => "the always folder is over its size limit",
+                reference::DemoteReason::Media => "too many PDFs and images to send every time",
+                reference::DemoteReason::Engine => "this engine cannot open PDFs or images",
+            };
+            lines.push(format!("- NOTE: {} belongs to the always folder but is listed on demand below ({why}).", demoted.path));
+        }
+        lines.push("\n## Reference documents: on demand".to_string());
+        lines.push(
+            "These are NOT in the workspace: never use \"read\" on them. Read one with {\"type\":\"reference\",\"path\":\"...\"}. Before you work on something a document here covers, read it first. They are read-only."
+                .to_string(),
+        );
+        if prepared.on_demand.is_empty() {
+            lines.push("(none)".into());
+        }
+        for doc in &prepared.on_demand {
+            let size = match (doc.entry.kind, doc.lines) {
+                (DocKind::Pdf, _) => "PDF document".to_string(),
+                (DocKind::Image, _) => "image".to_string(),
+                (_, Some(n)) => format!("{n} lines{}", if doc.truncated { ", cut off" } else { "" }),
+                _ => "text".to_string(),
+            };
+            let title = doc.title.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" — {t}")).unwrap_or_default();
+            let note = if doc.unreadable_by_engine { " — cannot be opened with this engine" } else { "" };
+            lines.push(format!("- {} ({size}){title}{note}", doc.entry.path));
+        }
+        for path in self.requested_media.lock().unwrap().iter() {
+            if sent.contains(&format!("reference:{path}").as_str()) {
+                lines.push(format!("(you asked for {path}: it is sent with this message. Look at it directly.)"));
+            }
+        }
+        lines.join("\n") + "\n"
+    }
+
+    /// `reference` 동작: 참조 문서를 읽는다. 글과 문서는 나눠 돌려주고, PDF·이미지는 다음 엔진 호출에 함께 넘긴다.
+    fn read_reference(&self, rel: &str, from: Option<usize>) -> Result<String, String> {
+        let guard = self.reference.lock().unwrap();
+        let prepared = guard.as_ref().ok_or("no reference folder is connected to this run")?;
+        let entry = prepared
+            .find(rel)
+            .ok_or("no such reference document. Use a path exactly as listed under \"Reference documents\"")?;
+        let path = reference::resolve(&prepared.folder, rel).map_err(|e| format!("{e:#}"))?;
+        match entry.kind {
+            DocKind::Text | DocKind::Document => {
+                let text = reference::convert::cached_text(&path, entry.kind).map_err(|e| format!("{e:#}"))?;
+                Ok(format!("\n{}", read_window(&text.0, from)))
+            }
+            DocKind::Pdf | DocKind::Image => {
+                if prepared.unreadable(rel) {
+                    return Err("this engine cannot open PDFs or images. Tell the user if you need it".into());
+                }
+                let mut requested = self.requested_media.lock().unwrap();
+                if !requested.iter().any(|p| p == rel) && !prepared.always_media.iter().any(|e| e.path == rel) {
+                    requested.push(rel.to_string());
+                }
+                Ok(" sent with your next message. Look at it directly.".into())
+            }
+        }
+    }
+
     fn build_prompt(&self, media: &[MediaInput]) -> String {
         let attached = self.attached_section(media);
+        let reference_docs = self.reference_section(media);
         let cfg = &self.config;
         let files = self.run.files().unwrap_or_default();
         let repo = match self.run.repo() {
@@ -431,6 +547,8 @@ Action types:
 - {{"type":"remember","text":"..."}}  save one durable fact to long-term memory (kept for future conversations).
 - {{"type":"attachment","name":"file name","from":<line number>}}  read more of a long text file the user attached
   (only when "Files the user attached" below shows it was cut off).
+- {{"type":"reference","path":"path as listed","from":<line number>}}  read a document from the user's reference
+  folder (only when "Reference documents" below lists it). Long documents come in parts: add "from" to continue.
 
 Rules:
 - "done": false means you want the results of your actions and will continue. "done": true ends your turn
@@ -451,7 +569,7 @@ Rules:
 - Checks that run automatically after each write: {post_edit}
 - Completion check command: {pre_exit} (coverage: {coverage})
 - Commands run in: {runtime}
-{repo}{brief}
+{repo}{brief}{reference_docs}
 ## Skill catalog (name: description)
 {catalog}
 
@@ -505,20 +623,38 @@ Now reply with the next JSON object."#,
 
     /// 엔진 호출에 함께 넘길 이미지·PDF 를 읽는다. 한도를 넘으면 최근에 붙인 것부터 넘긴다.
     fn media_inputs(&self) -> Vec<MediaInput> {
-        let store = self.attachment_store();
         let mut picked: Vec<MediaInput> = Vec::new();
         let mut total = 0usize;
+        // 참조 문서가 먼저다: 항상 참조, 그다음 이번 지시에서 요청한 것.
+        if let Some(prepared) = self.reference.lock().unwrap().as_ref() {
+            let requested = self.requested_media.lock().unwrap().clone();
+            for path in prepared.always_media.iter().map(|e| e.path.clone()).chain(requested) {
+                if picked.len() >= MEDIA_PER_CALL {
+                    break;
+                }
+                let Ok(data) = reference::resolve(&prepared.folder, &path).and_then(|p| Ok(std::fs::read(p)?)) else { continue };
+                let Some((kind, media_type)) = crate::attachments::classify(&data).filter(|(kind, _)| *kind != Kind::Text) else { continue };
+                if total + data.len() > MEDIA_BYTES_PER_CALL {
+                    continue;
+                }
+                total += data.len();
+                picked.push(MediaInput { name: format!("reference:{path}"), kind, media_type: media_type.into(), data });
+            }
+        }
+        let store = self.attachment_store();
+        let mut recent: Vec<MediaInput> = Vec::new();
         for item in self.attached.lock().unwrap().iter().rev().filter(|a| a.kind != Kind::Text) {
-            if picked.len() >= MEDIA_PER_CALL || total + item.bytes > MEDIA_BYTES_PER_CALL {
+            if picked.len() + recent.len() >= MEDIA_PER_CALL || total + item.bytes > MEDIA_BYTES_PER_CALL {
                 break;
             }
             if let Ok(data) = store.read(&item.name) {
                 total += data.len();
-                picked.push(MediaInput { name: item.name.clone(), kind: item.kind, media_type: item.media_type.clone(), data });
+                recent.push(MediaInput { name: item.name.clone(), kind: item.kind, media_type: item.media_type.clone(), data });
             }
         }
         // 붙인 순서로 되돌린다.
-        picked.reverse();
+        recent.reverse();
+        picked.extend(recent);
         picked
     }
 
@@ -589,6 +725,7 @@ Now reply with the next JSON object."#,
         self.cancel.store(false, Ordering::SeqCst);
         // 새 지시는 새 작업이다. 앞선 지시에서 한 행동 목록은 비운다.
         self.done_log.lock().unwrap().clear();
+        self.refresh_reference().await;
 
         run.emit(EventBody::StepStarted { step_id: sid.clone(), role: agent.clone(), title: clip(&text, 60) });
         run.emit(EventBody::ChatUser {
@@ -654,7 +791,7 @@ Now reply with the next JSON object."#,
             // SOP 중단 요청은 엔진 응답을 기다리지 않는다. future 를 버리면 CLI 프로세스도 종료된다(kill_on_drop).
             let answer = if self.sop_mode {
                 tokio::select! {
-                    answer = self.model.complete(&prompt) => answer,
+                    answer = self.model.complete_with(&prompt, &media) => answer,
                     _ = run.stopped() => return Err(STOPPED_BY_USER.into()),
                 }
             } else {
@@ -912,6 +1049,19 @@ Now reply with the next JSON object."#,
                             None => {
                                 action_failed = true;
                                 results.push(format!("attachment {name} -> ERROR: the user attached no file with this name"));
+                            }
+                        }
+                    }
+                    Action::Reference { path, from } => {
+                        let rel = path.trim().replace('\\', "/");
+                        match self.read_reference(&rel, from) {
+                            Ok(out) => {
+                                results.push(format!("reference {rel} ->{out}"));
+                                run.emit(EventBody::ReferenceRead { step_id: sid.to_string(), role: agent.clone(), path: rel });
+                            }
+                            Err(e) => {
+                                action_failed = true;
+                                results.push(format!("reference {rel} -> ERROR: {e}"));
                             }
                         }
                     }
