@@ -17,7 +17,7 @@ fn extension(name: &str) -> String {
     name.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default()
 }
 
-/// CP949(EUC-KR)로 깨짐 없이 풀리는가. 파일 앞부분만 볼 때는 마지막 글자가 잘렸을 수 있어 끝의 2바이트는 봐준다.
+/// CP949(EUC-KR)로 깨짐 없이 풀리는가. 파일 앞부분만 볼 때는 마지막 글자가 잘렸을 수 있어 끝의 1바이트는 봐준다.
 fn decodes_as_korean(data: &[u8]) -> bool {
     let (_, _, bad) = encoding_rs::EUC_KR.decode(data);
     if !bad {
@@ -103,23 +103,43 @@ pub fn to_text(path: &Path, kind: DocKind) -> Result<(String, bool)> {
     Ok((text, false))
 }
 
-type Cached = (u64, SystemTime, DocKind, Arc<(String, bool)>);
+/// 담아 둔 결과: 글이거나, 바꾸지 못한 이유. 실패도 담아 두어 깨진 문서를 지시마다 다시 바꾸지 않는다.
+type Outcome = std::result::Result<Arc<(String, bool)>, String>;
+type Cached = (u64, SystemTime, DocKind, Outcome);
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, Cached>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// 캐시에 담아 두는 글의 합계 상한(바이트). 넘으면 비우고 다시 채운다.
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<PathBuf, Cached>,
+    bytes: usize,
+}
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Cache::default()))
 }
 
 /// `to_text` 의 결과를 경로·크기·수정 시각으로 담아 둔다. 파일이 바뀌면 다시 바꾼다.
 pub fn cached_text(path: &Path, kind: DocKind) -> Result<Arc<(String, bool)>> {
     let meta = std::fs::metadata(path)?;
     let (size, modified) = (meta.len(), meta.modified()?);
-    if let Some((s, m, k, text)) = cache().lock().unwrap().get(path) {
+    if let Some((s, m, k, outcome)) = cache().lock().unwrap().entries.get(path) {
         if (*s, *m, *k) == (size, modified, kind) {
-            return Ok(text.clone());
+            return outcome.clone().map_err(|e| anyhow!(e));
         }
     }
-    let text = Arc::new(to_text(path, kind)?);
-    cache().lock().unwrap().insert(path.to_path_buf(), (size, modified, kind, text.clone()));
-    Ok(text)
+    let outcome: Outcome = to_text(path, kind).map(Arc::new).map_err(|e| format!("{e:#}"));
+    let added = outcome.as_ref().map(|text| text.0.len()).unwrap_or(0);
+    let mut cache = cache().lock().unwrap();
+    if cache.bytes + added > CACHE_BYTES {
+        cache.entries.clear();
+        cache.bytes = 0;
+    }
+    if let Some((_, _, _, Ok(old))) = cache.entries.insert(path.to_path_buf(), (size, modified, kind, outcome.clone())) {
+        cache.bytes = cache.bytes.saturating_sub(old.0.len());
+    }
+    cache.bytes += added;
+    outcome.map_err(|e| anyhow!(e))
 }

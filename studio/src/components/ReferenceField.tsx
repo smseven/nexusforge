@@ -101,15 +101,15 @@ export function ReferenceField({
 }
 
 /** 참조 문서 폴더를 확인한 결과: 몇 개를 어떻게 참조하는지, 옮겨지거나 제외되는 문서가 무엇인지. */
-export function ReferenceBadge({ result, simulated }: { result: ReferenceState | null; simulated: boolean }) {
-  if (!result) return null;
-  if (simulated) {
+export function ReferenceBadge({ result, simulated, path }: { result: ReferenceState | null; simulated: boolean; path: string }) {
+  if (simulated && path.trim()) {
     return (
       <span className="badge-repo is-checking" role="status" title="AI 엔진을 고르면 참조 문서를 씁니다.">
         시뮬레이션에서는 참조 문서를 쓰지 않습니다
       </span>
     );
   }
+  if (!result) return null;
   if (result.state === 'checking') return <span className="badge-repo is-checking">참조 문서 확인 중…</span>;
   if (result.state === 'bad') {
     return (

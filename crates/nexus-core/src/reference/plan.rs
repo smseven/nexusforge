@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::convert::cached_text;
 use super::scan::{DocEntry, Index, Skipped};
-use super::{DocKind, SkipReason, ALWAYS_CHARS, MEDIA_BYTES_PER_CALL, MEDIA_PER_CALL};
+use super::{line_count, DocKind, SkipReason, ALWAYS_CHARS, ALWAYS_MEDIA_BYTES, ALWAYS_MEDIA_MAX};
 use crate::attachments::Kind;
 
 /// 문서 하나를 글로 바꾸는 데 주는 시간
@@ -136,7 +136,7 @@ pub async fn prepare(index: Index, media_kinds: &[Kind]) -> Prepared {
             }
             (None, _) if entry.always => {
                 let bytes = entry.bytes as usize;
-                if prepared.always_media.len() >= MEDIA_PER_CALL || media_bytes + bytes > MEDIA_BYTES_PER_CALL {
+                if prepared.always_media.len() >= ALWAYS_MEDIA_MAX || media_bytes + bytes > ALWAYS_MEDIA_BYTES {
                     demote = Some(DemoteReason::Media);
                 } else {
                     media_bytes += bytes;
@@ -162,7 +162,7 @@ pub async fn prepare(index: Index, media_kinds: &[Kind]) -> Prepared {
         }
         prepared.on_demand.push(OnDemand {
             title: text.as_ref().and_then(|t| title_of(&t.0)),
-            lines: text.as_ref().map(|t| t.0.lines().count()),
+            lines: text.as_ref().map(|t| line_count(&t.0)),
             truncated: text.as_ref().is_some_and(|t| t.1),
             unreadable_by_engine: unreadable,
             entry,

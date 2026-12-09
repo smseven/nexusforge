@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::convert::detect;
-use super::{DocKind, SkipReason, DOCUMENT_MAX, MAX_ENTRIES};
+use super::{DocKind, SkipReason, DOCUMENT_MAX, MAX_ENTRIES, MAX_WALK_DEPTH, MAX_WALK_FILES};
 use crate::attachments::{IMAGE_MAX, PDF_MAX, TEXT_MAX};
 use crate::config::HarnessConfig;
 use crate::guardrails;
@@ -73,8 +73,9 @@ fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(head)
 }
 
-fn walk(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf, u64)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+/// 폴더를 따라 내려가며 파일을 모은다. 파일이 너무 많으면 false 를 돌려주고 멈춘다.
+fn walk(dir: &Path, prefix: &str, depth: usize, files: &mut Vec<(String, PathBuf, u64)>) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return true };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if ignored(&name) {
@@ -87,11 +88,17 @@ fn walk(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf, u64)>) {
         }
         let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
         if meta.is_dir() {
-            walk(&entry.path(), &rel, files);
+            if depth < MAX_WALK_DEPTH && !walk(&entry.path(), &rel, depth + 1, files) {
+                return false;
+            }
         } else if meta.is_file() {
+            if files.len() >= MAX_WALK_FILES {
+                return false;
+            }
             files.push((rel, entry.path(), meta.len()));
         }
     }
+    true
 }
 
 /// 문서 폴더를 훑는다. 폴더가 없거나 폴더가 아니면 오류다.
@@ -101,8 +108,14 @@ pub fn scan(folder: &Path, cfg: &HarnessConfig) -> Result<Index> {
         bail!("참조 문서 폴더가 폴더가 아닙니다: {}", folder.display());
     }
     let mut files = Vec::new();
-    walk(&folder, "", &mut files);
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if !walk(&folder, "", 1, &mut files) {
+        bail!(
+            "폴더에 파일이 너무 많습니다({MAX_WALK_FILES}개 초과). 참조 문서만 모아 둔 폴더를 고르세요: {}",
+            folder.display()
+        );
+    }
+    // 상한에 걸려도 `항상` 폴더의 문서는 남도록 먼저 담는다. 그 안에서는 경로순이다.
+    files.sort_by(|a, b| (!is_always(&a.0), &a.0).cmp(&(!is_always(&b.0), &b.0)));
 
     let mut docs = Vec::new();
     let mut skipped = Vec::new();
@@ -126,6 +139,8 @@ pub fn scan(folder: &Path, cfg: &HarnessConfig) -> Result<Index> {
         }
         docs.push(DocEntry { always: is_always(&rel), path: rel, kind, bytes });
     }
+    docs.sort_by(|a, b| a.path.cmp(&b.path));
+    skipped.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Index { folder, docs, skipped })
 }
 

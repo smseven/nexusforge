@@ -363,7 +363,11 @@ export function Studio() {
 
   // 참조 문서 폴더도 시작하기 전에 확인해 둔다. 시뮬레이션(엔진 없는 SOP)은 문서를 참조하지 않는다.
   const referenceSimulated = mode !== 'chat' && !sopEngine;
-  const referenceCheck = useReferenceCheck(referencePath, mode === 'chat' ? engineId : sopEngine, true);
+  const referenceCheck = useReferenceCheck(
+    referencePath,
+    mode === 'chat' ? engineId : sopEngine,
+    !referenceSimulated && (mode === 'chat' ? chat === null : runId === null),
+  );
 
   // 저장소 경로를 적으면 시작하기 전에 확인해 둔다: 저장소가 맞는지, 어디서 가져오는지, 어떤 스택인지.
   const repoLocked = mode === 'chat' && chat !== null;
@@ -811,7 +815,7 @@ export function Studio() {
   const referenceInput = (
     <ReferenceField value={referencePath} onChange={setReferencePath} onBrowse={() => setReferenceFolderOpen(true)} disabled={repoInputLocked} />
   );
-  const referenceBadge = repoInputLocked ? null : <ReferenceBadge result={referenceCheck} simulated={referenceSimulated} />;
+  const referenceBadge = repoInputLocked ? null : <ReferenceBadge result={referenceCheck} simulated={referenceSimulated} path={referencePath} />;
   // 대화가 시작된 뒤에는 그 대화에 묶인 엔진과 하네스를 바꿀 수 없다.
   const locked = isChat ? chat !== null : running;
   const repoBad = !locked && repoCheck?.state === 'bad';

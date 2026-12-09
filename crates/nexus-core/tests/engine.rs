@@ -540,6 +540,33 @@ mod chat {
     }
 
     #[tokio::test]
+    async fn requested_reference_media_leaves_room_for_chat_attachments() {
+        const PNG: [u8; 12] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
+        let names: Vec<String> = (1..=6).map(|i| format!("문서{i}.pdf")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"%PDF-1.7
+x"[..])).collect();
+        let folder = reference_folder("media-room", &files);
+        let ask = format!(
+            r#"{{"actions":[{}],"done":false}}"#,
+            names.iter().map(|n| format!(r#"{{"type":"reference","path":"{n}"}}"#)).collect::<Vec<_>>().join(",")
+        );
+        let model = Scripted::taking(&[&ask, r#"{"actions":[{"type":"say","text":"ok"}],"done":true}"#], vec![Kind::Pdf, Kind::Image]);
+        let s = session(model.clone(), "chat-reference-room");
+        attach_reference(&s.run, &folder, &[Kind::Pdf, Kind::Image]).await;
+        let shot = s.attachment_store().save("shot.png", &PNG).unwrap();
+        assert!(s.try_begin());
+        s.clone().run_turn_with("문서를 모두 봐줘".into(), vec![shot]).await;
+
+        let media = model.media.lock().unwrap().clone();
+        let second: Vec<&str> = media[1].iter().map(|(n, _)| n.as_str()).collect();
+        // 요청한 문서는 5개까지 넘기고, 방금 붙인 화면은 계속 넘긴다.
+        assert_eq!(second.len(), 6);
+        assert!(second.contains(&"shot.png") && !second.contains(&"reference:문서1.pdf") && second.contains(&"reference:문서6.pdf"), "{second:?}");
+        let prompts = model.prompts.lock().unwrap().clone();
+        assert!(prompts[1].contains("these are no longer sent: 문서1.pdf"), "넘기지 못하게 된 문서를 알려 준다");
+    }
+
+    #[tokio::test]
     async fn deleted_reference_file_returns_an_error_and_the_turn_continues() {
         let folder = reference_folder("deleted", &[("기능/결제.md", "# 결제".as_bytes()), ("기능/회원.md", "# 회원".as_bytes())]);
         let done = r#"{"actions":[{"type":"say","text":"ok"}],"done":true}"#;

@@ -441,6 +441,12 @@ impl ChatSession {
             let note = if doc.unreadable_by_engine { " — cannot be opened with this engine" } else { "" };
             lines.push(format!("- {} ({size}){title}{note}", doc.entry.path));
         }
+        if !prepared.skipped.is_empty() {
+            lines.push(format!(
+                "({} more files in the folder are not listed: unsupported format, too large, unreadable, or over the list limit.)",
+                prepared.skipped.len()
+            ));
+        }
         for path in self.requested_media.lock().unwrap().iter() {
             if sent.contains(&format!("reference:{path}").as_str()) {
                 lines.push(format!("(you asked for {path}: it is sent with this message. Look at it directly.)"));
@@ -450,27 +456,56 @@ impl ChatSession {
     }
 
     /// `reference` 동작: 참조 문서를 읽는다. 글과 문서는 나눠 돌려주고, PDF·이미지는 다음 엔진 호출에 함께 넘긴다.
-    fn read_reference(&self, rel: &str, from: Option<usize>) -> Result<String, String> {
-        let guard = self.reference.lock().unwrap();
-        let prepared = guard.as_ref().ok_or("no reference folder is connected to this run")?;
-        let entry = prepared
-            .find(rel)
-            .ok_or("no such reference document. Use a path exactly as listed under \"Reference documents\"")?;
-        let path = reference::resolve(&prepared.folder, rel).map_err(|e| format!("{e:#}"))?;
+    async fn read_reference(&self, rel: &str, from: Option<usize>) -> Result<String, String> {
+        // 잠금을 쥔 채 파일을 읽거나 기다리지 않도록 필요한 것만 꺼낸다.
+        let (folder, entry, unreadable, always_media, always_bytes) = {
+            let guard = self.reference.lock().unwrap();
+            let prepared = guard.as_ref().ok_or("no reference folder is connected to this run")?;
+            let entry = prepared
+                .find(rel)
+                .ok_or("no such reference document. Use a path exactly as listed under \"Reference documents\"")?
+                .clone();
+            let always: Vec<String> = prepared.always_media.iter().map(|e| e.path.clone()).collect();
+            let bytes: u64 = prepared.always_media.iter().map(|e| e.bytes).sum();
+            (prepared.folder.clone(), entry, prepared.unreadable(rel), always, bytes as usize)
+        };
+        let path = reference::resolve(&folder, rel).map_err(|e| format!("{e:#}"))?;
         match entry.kind {
             DocKind::Text | DocKind::Document => {
-                let text = reference::convert::cached_text(&path, entry.kind).map_err(|e| format!("{e:#}"))?;
-                Ok(format!("\n{}", read_window(&text.0, from)))
+                let kind = entry.kind;
+                let task = tokio::task::spawn_blocking(move || reference::convert::cached_text(&path, kind));
+                let text = match tokio::time::timeout(std::time::Duration::from_secs(10), task).await {
+                    Ok(Ok(Ok(text))) => text,
+                    Ok(Ok(Err(e))) => return Err(format!("{e:#}")),
+                    _ => return Err("the document took too long to open".into()),
+                };
+                Ok(format!("\n{}", reference::window(rel, &text.0, from)))
             }
             DocKind::Pdf | DocKind::Image => {
-                if prepared.unreadable(rel) {
+                if unreadable {
                     return Err("this engine cannot open PDFs or images. Tell the user if you need it".into());
                 }
-                let mut requested = self.requested_media.lock().unwrap();
-                if !requested.iter().any(|p| p == rel) && !prepared.always_media.iter().any(|e| e.path == rel) {
-                    requested.push(rel.to_string());
+                if always_media.iter().any(|p| p == rel) {
+                    return Ok(" already sent with every message. Look at it directly.".into());
                 }
-                Ok(" sent with your next message. Look at it directly.".into())
+                if always_bytes + entry.bytes as usize > MEDIA_BYTES_PER_CALL {
+                    return Err("this file is too large to send together with the always-sent documents. Tell the user".into());
+                }
+                // 대화에 붙인 자료의 자리를 하나는 남긴다. 자리가 없으면 가장 먼저 요청한 것을 뺀다.
+                let room = MEDIA_PER_CALL.saturating_sub(always_media.len() + 1).max(1);
+                let mut requested = self.requested_media.lock().unwrap();
+                requested.retain(|p| p != rel);
+                let mut dropped = Vec::new();
+                while requested.len() >= room {
+                    dropped.push(requested.remove(0));
+                }
+                requested.push(rel.to_string());
+                let note = if dropped.is_empty() {
+                    String::new()
+                } else {
+                    format!(" To make room, these are no longer sent: {}. Ask again if you need them.", dropped.join(", "))
+                };
+                Ok(format!(" sent with your next message. Look at it directly.{note}"))
             }
         }
     }
@@ -1054,7 +1089,7 @@ Now reply with the next JSON object."#,
                     }
                     Action::Reference { path, from } => {
                         let rel = path.trim().replace('\\', "/");
-                        match self.read_reference(&rel, from) {
+                        match self.read_reference(&rel, from).await {
                             Ok(out) => {
                                 results.push(format!("reference {rel} ->{out}"));
                                 run.emit(EventBody::ReferenceRead { step_id: sid.to_string(), role: agent.clone(), path: rel });

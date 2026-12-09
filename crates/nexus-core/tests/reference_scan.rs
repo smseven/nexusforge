@@ -158,8 +158,10 @@ async fn pdf_in_always_depends_on_engine() {
     assert!(text_only.unreadable("항상/정책1.pdf"));
 
     let with_pdf = prepare(index, &[Kind::Pdf]).await;
-    assert_eq!(with_pdf.always_media.len(), 6);
-    assert_eq!(with_pdf.demoted, [Demoted { path: "항상/정책7.pdf".into(), reason: DemoteReason::Media }]);
+    // 항상 참조는 호출당 자리의 절반(3개)까지만 쓴다. 나머지는 요청한 문서와 대화에 붙인 자료의 자리다.
+    assert_eq!(with_pdf.always_media.len(), 3);
+    assert_eq!(with_pdf.demoted.len(), 4);
+    assert_eq!(with_pdf.demoted[0], Demoted { path: "항상/정책4.pdf".into(), reason: DemoteReason::Media });
     assert!(!with_pdf.unreadable("항상/정책7.pdf"));
 }
 
@@ -188,4 +190,61 @@ async fn summary_caps_skipped_at_50() {
     }
     let summary = prepare(scan(&root, &HarnessConfig::default()).unwrap(), &[]).await.summary();
     assert_eq!((summary.skipped.len(), summary.skipped_more, summary.on_demand), (50, 10, 0));
+}
+
+#[test]
+fn cap_keeps_the_always_folder_and_huge_folders_are_refused() {
+    // `항상` 은 이름순으로 맨 뒤지만, 상한에 걸려도 먼저 담긴다.
+    let root = folder("cap-always");
+    for i in 0..501 {
+        put(&root, &format!("docs/f{i:03}.md"), "x");
+    }
+    put(&root, "항상/규칙.md", "x");
+    let index = scan(&root, &HarnessConfig::default()).unwrap();
+    assert_eq!(index.docs.len(), 500);
+    assert!(index.docs.iter().any(|d| d.path == "항상/규칙.md" && d.always));
+    let limited: Vec<&str> = index.skipped.iter().filter(|s| s.reason == SkipReason::Limit).map(|s| s.path.as_str()).collect();
+    assert_eq!(limited, ["docs/f499.md", "docs/f500.md"]);
+
+    // 드라이브 전체처럼 파일이 너무 많은 폴더는 끝까지 훑지 않고 거절한다.
+    let huge = folder("huge");
+    for i in 0..=nexus_core::reference::MAX_WALK_FILES {
+        put(&huge, &format!("d{}/f{i}.bin", i % 50), "");
+    }
+    let error = scan(&huge, &HarnessConfig::default()).unwrap_err().to_string();
+    assert!(error.contains("파일이 너무 많습니다"), "{error}");
+}
+
+#[test]
+fn window_splits_long_lines_and_points_back_to_the_reference_action() {
+    use nexus_core::reference::{line_count, window, WINDOW_CHARS};
+    // 줄바꿈이 없는 긴 글도 통째로 싣지 않고 나눠 읽는다.
+    let one_line = "가".repeat(50_000);
+    assert_eq!(line_count(&one_line), 25);
+    let first = window("큰.md", &one_line, None);
+    assert!(first.chars().count() < WINDOW_CHARS + 300, "{}", first.chars().count());
+    assert!(first.contains(r#"{"type":"reference","path":"큰.md","from":4}"#), "{}", first.lines().last().unwrap());
+    assert!(!first.contains("edit"), "참조 문서는 고칠 수 없다");
+    let last = window("큰.md", &one_line, Some(25));
+    assert!(last.ends_with("(lines 25-25 of 25; end of document)"));
+    assert_eq!(window("큰.md", &one_line, Some(26)), "(the document has only 25 lines)");
+    // 짧은 글은 그대로다.
+    assert_eq!(window("a.md", "one
+two", None), "one
+two
+");
+}
+
+#[test]
+fn failed_conversion_is_remembered_until_the_file_changes() {
+    use nexus_core::reference::convert::cached_text;
+    use nexus_core::reference::DocKind;
+    let root = folder("cache-fail");
+    put(&root, "깨진.docx", &fixture("spec.docx")[..20_000]);
+    let path = root.join("깨진.docx");
+    let first = cached_text(&path, DocKind::Document).unwrap_err().to_string();
+    assert_eq!(cached_text(&path, DocKind::Document).unwrap_err().to_string(), first);
+    // 파일을 고치면 다시 바꾼다.
+    std::fs::write(&path, fixture("spec.docx")).unwrap();
+    assert!(cached_text(&path, DocKind::Document).unwrap().0.contains("파란고래-7341"));
 }
