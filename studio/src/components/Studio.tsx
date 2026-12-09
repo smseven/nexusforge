@@ -18,6 +18,7 @@ import { History } from './History';
 import { Insights } from './Insights';
 import { Memory } from './Memory';
 import { ProjectBrief, assembleBrief, loadDraft, saveDraft, type ProjectBriefValue } from './ProjectBrief';
+import { ThemeToggle } from './ThemeToggle';
 import { ReferenceBadge, ReferenceField, loadReferencePath, saveReferencePath, useReferenceCheck } from './ReferenceField';
 import { Timeline } from './Timeline';
 
@@ -1094,6 +1095,7 @@ export function Studio() {
             </button>
           </>
         )}
+        <ThemeToggle />
         </div>
       </header>
 
