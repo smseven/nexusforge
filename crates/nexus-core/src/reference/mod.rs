@@ -8,6 +8,11 @@
 use serde::{Deserialize, Serialize};
 
 pub mod convert;
+mod plan;
+mod scan;
+
+pub use plan::{prepare, DemoteReason, Demoted, OnDemand, Prepared, Summary};
+pub use scan::{resolve, scan, DocEntry, Index, Skipped};
 
 /// 참조 문서의 종류. 글과 문서는 글로 넘기고, PDF 와 이미지는 엔진이 받을 때만 그대로 넘긴다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,3 +49,6 @@ pub const MAX_ENTRIES: usize = 500;
 pub const DOCUMENT_MAX: usize = 20 * 1024 * 1024;
 /// 바꾼 글의 최대 길이(문자). 넘으면 자르고 잘렸다고 알린다.
 pub const CONVERTED_MAX_CHARS: usize = 2_000_000;
+/// 엔진 호출 하나에 함께 넘기는 이미지·PDF 의 최대 개수와 크기. 참조 문서와 대화에 붙인 자료가 나눠 쓴다.
+pub const MEDIA_PER_CALL: usize = 6;
+pub const MEDIA_BYTES_PER_CALL: usize = 20 * 1024 * 1024;
