@@ -248,3 +248,29 @@ fn failed_conversion_is_remembered_until_the_file_changes() {
     std::fs::write(&path, fixture("spec.docx")).unwrap();
     assert!(cached_text(&path, DocKind::Document).unwrap().0.contains("파란고래-7341"));
 }
+
+/// 암호를 건 docx·xlsx·pptx 는 zip 이 아니라 `EncryptedPackage` 를 담은 OLE 파일이다.
+#[test]
+fn password_protected_office_file_is_reported_as_encrypted() {
+    const OLE: &[u8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+    let root = folder("encrypted");
+    let mut locked = OLE.to_vec();
+    locked.extend(vec![0u8; 6000]);
+    locked.extend("EncryptedPackage".encode_utf16().flat_map(u16::to_le_bytes));
+    locked.extend(vec![0u8; 100]);
+    put(&root, "잠긴.xlsx", locked);
+    // 확장자만 docx 인 다른 OLE 파일은 그대로 읽을 수 없는 형식이다.
+    let mut renamed = OLE.to_vec();
+    renamed.extend(vec![0u8; 6000]);
+    put(&root, "가짜.docx", renamed);
+    let index = scan(&root, &HarnessConfig::default()).unwrap();
+    assert!(index.docs.is_empty());
+    assert_eq!(
+        index.skipped,
+        [
+            Skipped { path: "가짜.docx".into(), reason: SkipReason::Format },
+            Skipped { path: "잠긴.xlsx".into(), reason: SkipReason::Encrypted },
+        ]
+    );
+    assert_eq!(serde_json::to_string(&SkipReason::Encrypted).unwrap(), "\"encrypted\"");
+}

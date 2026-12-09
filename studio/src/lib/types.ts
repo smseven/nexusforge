@@ -123,6 +123,14 @@ export interface EngineInfo {
   available: boolean;
   /** 글과 함께 받는 자료 종류(image, pdf). 비어 있으면 글만 받는다. */
   attachments: string[];
+  /** 고를 수 있는 모델. 고르지 않으면 CLI 의 기본 모델을 쓴다. */
+  models: EngineModel[];
+}
+
+export interface EngineModel {
+  id: string;
+  name: string;
+  description?: string | null;
 }
 
 export interface WorkspaceFile {
@@ -331,7 +339,7 @@ export interface ReferenceDemoted {
 /** 목록에서 뺀 참조 문서와 이유 */
 export interface ReferenceSkipped {
   path: string;
-  reason: 'format' | 'size' | 'protected' | 'broken' | 'limit';
+  reason: 'format' | 'size' | 'protected' | 'broken' | 'encrypted' | 'limit';
 }
 
 /** 참조 문서 폴더를 미리 확인한 결과(`POST /api/reference/check`) */

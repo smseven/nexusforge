@@ -62,6 +62,16 @@ pub fn detect(name: &str, head: &[u8]) -> Option<DocKind> {
     (decodes_as_utf8(text) || decodes_as_korean(text)).then_some(DocKind::Text)
 }
 
+/// 암호를 건 docx·xlsx·pptx 인가. 이런 파일은 zip 이 아니라 `EncryptedPackage` 스트림을 담은 OLE 파일이다.
+/// 스트림 이름이 파일 어디에 있을지 몰라 전부 읽으므로, 크기 한도를 넘지 않는 파일에만 부른다.
+pub fn is_encrypted_office(name: &str, head: &[u8], path: &Path) -> bool {
+    if !head.starts_with(OLE_HEAD) || !matches!(extension(name).as_str(), "docx" | "xlsx" | "pptx") {
+        return false;
+    }
+    let needle: Vec<u8> = "EncryptedPackage".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::read(path).is_ok_and(|data| data.windows(needle.len()).any(|w| w == needle))
+}
+
 fn decode_text(data: &[u8]) -> Result<String> {
     let data = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data);
     if let Ok(text) = std::str::from_utf8(data) {

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, subscribe } from '@/lib/api';
 import { deriveRun, edgeId } from '@/lib/runState';
-import type { Bootstrap, HarnessConfig, RepoLink, RunEvent, RunSummary, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
+import type { Bootstrap, EngineInfo, HarnessConfig, RepoLink, RunEvent, RunSummary, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
 import { clipLine } from '@/lib/ui';
 
 import { Changes } from './Changes';
@@ -41,8 +41,8 @@ interface SavedSession {
   referencePath?: string;
   applied: AppliedHarness | null;
   brief: ProjectBriefValue | null;
-  chat: { id: string; workspace: string; harness: string; engineId: string } | null;
-  sop: { runId: string; sopId: string; sopEngine: string; goal: string } | null;
+  chat: { id: string; workspace: string; harness: string; engineId: string; modelId?: string } | null;
+  sop: { runId: string; sopId: string; sopEngine: string; sopModel?: string; goal: string } | null;
 }
 
 /** 여러 줄 글의 첫 줄 */
@@ -201,6 +201,9 @@ export function Studio() {
 
   // 대화형 개발
   const [engineId, setEngineId] = useState('');
+  // 엔진마다 고르는 모델. 비어 있으면 CLI 의 기본 모델을 쓴다. 엔진을 바꾸면 비운다.
+  const [modelId, setModelId] = useState('');
+  const [sopModel, setSopModel] = useState('');
   const [chat, setChat] = useState<{ id: string; workspace: string; harness: string } | null>(null);
   const [chatEvents, setChatEvents] = useState<RunEvent[]>([]);
   const [sending, setSending] = useState(false);
@@ -260,6 +263,7 @@ export function Studio() {
       latestSop.current = sopId;
       setSopId(sopId);
       setSopEngine(sopEngine);
+      setSopModel(saved.sop.sopModel ?? '');
       setGoal(goal);
       setRunId(runId);
       sopStream.current = subscribe(
@@ -276,6 +280,7 @@ export function Studio() {
       const { id: chatId, workspace, harness, engineId } = saved.chat;
       setChatArchived(!chatRun.live);
       setEngineId(engineId);
+      setModelId(saved.chat.modelId ?? '');
       setChat({ id: chatId, workspace, harness });
       chatStream.current = subscribe(
         chatId,
@@ -351,15 +356,15 @@ export function Studio() {
       referencePath,
       applied,
       brief,
-      chat: chat ? { ...chat, engineId } : null,
-      sop: runId ? { runId, sopId, sopEngine, goal } : null,
+      chat: chat ? { ...chat, engineId, modelId } : null,
+      sop: runId ? { runId, sopId, sopEngine, sopModel, goal } : null,
     };
     try {
       sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
     } catch {
       // 저장하지 못해도 화면은 그대로 쓸 수 있다.
     }
-  }, [boot, mode, repoPath, referencePath, applied, brief, chat, engineId, runId, sopId, sopEngine, goal]);
+  }, [boot, mode, repoPath, referencePath, applied, brief, chat, engineId, modelId, runId, sopId, sopEngine, sopModel, goal]);
 
   // 참조 문서 폴더도 시작하기 전에 확인해 둔다. 시뮬레이션(엔진 없는 SOP)은 문서를 참조하지 않는다.
   const referenceSimulated = mode !== 'chat' && !sopEngine;
@@ -562,7 +567,7 @@ export function Studio() {
     try {
       const repo = repoPath.trim() || undefined;
       const reference = sopEngine ? referencePath.trim() || undefined : undefined;
-      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo, reference);
+      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo, reference, (sopEngine && sopModel) || undefined);
       setRunId(runId);
       sopStream.current = subscribe(
         runId,
@@ -631,7 +636,8 @@ export function Studio() {
     setGoal(picked.goal ?? '');
     // 실제 엔진으로 돌린 실행인지 시뮬레이션인지 표시를 맞춘다.
     const engines = boot?.engines ?? [];
-    const used = engines.find((e) => e.name === picked.provider || e.id === picked.provider);
+    // 모델을 골라 돌린 실행은 엔진 이름 뒤에 " · 모델" 이 붙어 있다.
+    const used = engines.find((e) => e.name === picked.provider || e.id === picked.provider || picked.provider?.startsWith(`${e.name} · `));
     setSopEngine(picked.provider === 'simulated' ? '' : (used?.id ?? engines[0]?.id ?? ''));
     setRunId(picked.id);
     setSopArchived(!picked.live);
@@ -669,6 +675,7 @@ export function Studio() {
           repoPath.trim() || undefined,
           brief ? assembleBrief(brief) : undefined,
           referencePath.trim() || undefined,
+          modelId || undefined,
         );
         session = { id: created.sessionId, workspace: created.workspace, harness: created.harness };
         setChat(session);
@@ -720,6 +727,25 @@ export function Studio() {
   const running = run.status === 'running';
   const chatBusy = isChat && !chatArchived && (running || sending);
   const engine = boot.engines.find((e) => e.id === engineId) ?? null;
+  /** 엔진을 고르면 그 엔진의 모델 목록이 따라 바뀐다. 모델 목록이 없는 엔진에서는 보이지 않는다. */
+  const modelSelect = (of: EngineInfo | null, value: string, onPick: (id: string) => void, disabled: boolean, label: string) =>
+    of && of.models.length > 0 ? (
+      <select
+        className="select"
+        value={value}
+        onChange={(e) => onPick(e.target.value)}
+        disabled={disabled}
+        aria-label={label}
+        title={of.models.find((m) => m.id === value)?.description ?? '이 엔진의 CLI 에 설정된 기본 모델을 씁니다.'}
+      >
+        <option value="">기본 모델</option>
+        {of.models.map((m) => (
+          <option key={m.id} value={m.id} title={m.description ?? undefined}>
+            {m.name}
+          </option>
+        ))}
+      </select>
+    ) : null;
   const usedSkills = new Set(sop.steps.flatMap((s) => s.skills));
   const selectedRole = sop.roles.find((r) => r.id === selected) ?? null;
   const done = sop.steps.filter((s) => run.steps[s.id] === 'done').length;
@@ -735,7 +761,9 @@ export function Studio() {
         ? `샌드박스를 쓸 수 없습니다. ${sandbox.detail}`
         : !chat && repoCheck?.state === 'bad'
           ? `저장소 경로를 확인하세요. ${repoCheck.error}`
-          : null;
+          : !chat && referenceCheck?.state === 'bad'
+            ? `참조 문서 폴더를 확인하세요. ${referenceCheck.error}`
+            : null;
   const sandboxBadge = !sandbox ? (
     <span className="badge-sandbox" role="status">
       샌드박스 확인 중…
@@ -819,6 +847,8 @@ export function Studio() {
   // 대화가 시작된 뒤에는 그 대화에 묶인 엔진과 하네스를 바꿀 수 없다.
   const locked = isChat ? chat !== null : running;
   const repoBad = !locked && repoCheck?.state === 'bad';
+  // 쓸 수 없는 참조 문서 폴더로는 시작하지 않는다. 칸을 비우거나 고치면 풀린다.
+  const referenceBad = !locked && referenceCheck?.state === 'bad';
   // 저장소에서 감지한 스택과 지금 하네스가 다를 수 있다. 사용자가 직접 고른 하네스가 없을 때만 권한다.
   const suggestHarness =
     repoCheck?.state === 'ok' &&
@@ -895,7 +925,16 @@ export function Studio() {
 
         {isChat ? (
           <>
-            <select className="select" value={engineId} onChange={(e) => setEngineId(e.target.value)} disabled={locked} aria-label="AI 엔진 선택">
+            <select
+              className="select"
+              value={engineId}
+              onChange={(e) => {
+                setEngineId(e.target.value);
+                setModelId('');
+              }}
+              disabled={locked}
+              aria-label="AI 엔진 선택"
+            >
               {boot.engines.map((e) => (
                 <option key={e.id} value={e.id}>
                   {e.name}
@@ -903,6 +942,7 @@ export function Studio() {
                 </option>
               ))}
             </select>
+            {modelSelect(engine, modelId, setModelId, locked, 'AI 모델 선택')}
             {repoInput}
             {referenceInput}
             <div className="workspace" title={chat?.workspace}>
@@ -926,6 +966,7 @@ export function Studio() {
                 void leave('엔진 변경', () => {
                   resetSop();
                   setSopEngine(next);
+                  setSopModel('');
                 });
               }}
               disabled={running}
@@ -934,6 +975,16 @@ export function Studio() {
               <option value="">시뮬레이션 에이전트</option>
               {boot.engines.map((e) => <option key={e.id} value={e.id} disabled={!e.available}>{e.name}{e.available ? '' : ' (미설치)'}</option>)}
             </select>
+            {modelSelect(
+              boot.engines.find((e) => e.id === sopEngine) ?? null,
+              sopModel,
+              (next) => void leave('모델 변경', () => {
+                resetSop();
+                setSopModel(next);
+              }),
+              running,
+              'SOP AI 모델 선택',
+            )}
             <select
               className="select"
               value={sopId}
@@ -956,7 +1007,7 @@ export function Studio() {
               className="goal"
               value={brief ? brief.summary : firstLine(goal)}
               onChange={(e) => !brief && setGoal(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && !running && goal.trim() && !repoBad && void leave('새로 실행', startSop)}
+              onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && !running && goal.trim() && !repoBad && !referenceBad && void leave('새로 실행', startSop)}
               placeholder="무엇을 만들까요? 한 문장으로 적거나, 프로젝트 설정에서 템플릿으로 작성하세요"
               disabled={running}
               readOnly={brief !== null}
@@ -1028,8 +1079,16 @@ export function Studio() {
             <button
               className={`btn run-btn${run.status === 'stopped' || run.status === 'failed' ? '' : ' btn-primary'}`}
               onClick={() => void leave('새로 실행', startSop)}
-              disabled={running || !goal.trim() || sandboxDown || repoBad}
-              title={sandboxDown ? sandbox.detail : repoBad && repoCheck?.state === 'bad' ? `저장소 경로를 확인하세요. ${repoCheck.error}` : undefined}
+              disabled={running || !goal.trim() || sandboxDown || repoBad || referenceBad}
+              title={
+                sandboxDown
+                  ? sandbox.detail
+                  : repoBad && repoCheck?.state === 'bad'
+                    ? `저장소 경로를 확인하세요. ${repoCheck.error}`
+                    : referenceBad && referenceCheck?.state === 'bad'
+                      ? `참조 문서 폴더를 확인하세요. ${referenceCheck.error}`
+                      : undefined
+              }
             >
               {running ? '실행 중…' : events.length > 0 ? '새로 실행' : '실행'}
             </button>

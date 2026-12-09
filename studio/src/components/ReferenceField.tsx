@@ -20,6 +20,7 @@ export const SKIP_REASON: Record<ReferenceSkipped['reason'], string> = {
   size: '너무 큼',
   protected: '보호 경로',
   broken: '열 수 없는 파일',
+  encrypted: '암호가 걸린 문서',
   limit: '500개 초과',
 };
 

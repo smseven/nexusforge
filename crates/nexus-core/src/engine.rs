@@ -136,7 +136,9 @@ impl Run {
     }
 
     /// 참조 문서 폴더를 이 실행에 연결하고 `reference.attached` 를 남긴다. 실행을 시작할 때 한 번 부른다.
+    /// 폴더는 절대 경로로 적어 둔다. 서버를 다른 폴더에서 다시 띄워도 같은 폴더를 가리켜야 한다.
     pub fn attach_reference(&self, folder: &Path, summary: &crate::reference::Summary) {
+        let folder = &std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
         *self.reference.lock().unwrap() = Some(folder.to_path_buf());
         self.emit(EventBody::ReferenceAttached {
             folder: folder.to_string_lossy().into_owned(),

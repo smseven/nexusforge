@@ -377,11 +377,21 @@ impl ChatSession {
         self.requested_media.lock().unwrap().clear();
         let Some(folder) = self.run.reference() else { return };
         let config = self.config.clone();
-        let index = tokio::task::spawn_blocking(move || reference::scan(&folder, &config)).await;
-        let prepared = match index {
-            Ok(Ok(index)) => Some(reference::prepare(index, &self.model.media_kinds()).await),
-            // 폴더가 사라졌다. 프롬프트에 그 사실만 싣는다.
-            _ => None,
+        let rescan = async {
+            match tokio::task::spawn_blocking(move || reference::scan(&folder, &config)).await {
+                Ok(Ok(index)) => Some(reference::prepare(index, &self.model.media_kinds()).await),
+                // 폴더가 사라졌다. 프롬프트에 그 사실만 싣는다.
+                _ => None,
+            }
+        };
+        // SOP 중단 요청은 훑기와 변환이 끝나기를 기다리지 않는다. 단계는 곧바로 중단 확인에서 멈춘다.
+        let prepared = if self.sop_mode {
+            tokio::select! {
+                prepared = rescan => prepared,
+                _ = self.run.stopped() => return,
+            }
+        } else {
+            rescan.await
         };
         *self.reference.lock().unwrap() = prepared;
     }

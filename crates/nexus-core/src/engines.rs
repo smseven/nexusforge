@@ -44,6 +44,67 @@ pub struct EngineSpec {
     /// 이미지·PDF 같은 자료를 이 엔진에 넘기는 방법. 없으면 이 엔진은 글만 받는다.
     #[serde(default)]
     pub attachments: Option<MediaSpec>,
+    /// 모델을 고르는 옵션. `{model}` 자리에 고른 모델의 id 가 들어간다. 없으면 이 엔진은 모델을 고를 수 없다.
+    #[serde(default)]
+    pub model_arg: Option<String>,
+    /// 고를 수 있는 모델(`[[engine.model]]`). 고르지 않으면 CLI 에 설정된 기본 모델을 쓴다.
+    #[serde(default, rename = "model")]
+    pub models: Vec<ModelChoice>,
+}
+
+/// 엔진에서 고를 수 있는 모델 하나
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    /// CLI 에 넘기는 모델 id
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// 명령에서 모델 옵션이 들어갈 자리. 없으면 명령 끝에 붙인다.
+const MODEL_SLOT: &str = "{model_arg}";
+
+fn place_model(command: &str, arg: &str) -> String {
+    let placed = if command.contains(MODEL_SLOT) {
+        command.replace(MODEL_SLOT, arg)
+    } else {
+        format!("{command} {arg}")
+    };
+    placed.split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+impl EngineSpec {
+    /// 화면에 보여 줄 모델 목록. 모델 옵션이 없는 엔진은 고를 수 없으므로 비어 있다.
+    pub fn model_choices(&self) -> &[ModelChoice] {
+        if self.model_arg.is_some() { &self.models } else { &[] }
+    }
+
+    /// 고른 모델로 호출하는 엔진을 만든다. `model` 이 없으면 CLI 의 기본 모델을 쓴다.
+    /// 명령은 셸을 거치므로, `engines.toml` 에 적힌 id 만 받고 그 밖의 문자열은 명령에 넣지 않는다.
+    pub fn with_model(mut self, model: Option<&str>) -> Result<Self> {
+        let arg = match model.map(str::trim).filter(|m| !m.is_empty()) {
+            None => String::new(),
+            Some(id) => {
+                let choice = self
+                    .model_choices()
+                    .iter()
+                    .find(|c| c.id == id)
+                    .ok_or_else(|| anyhow!("'{}' 엔진에서 고를 수 없는 모델입니다: {id}", self.id))?
+                    .clone();
+                if !id.chars().all(|c| c.is_ascii_alphanumeric() || "._-[]:".contains(c)) {
+                    bail!("모델 id 에 쓸 수 없는 문자가 있습니다: {id}");
+                }
+                self.name = format!("{} · {}", self.name, choice.name);
+                self.model_arg.clone().unwrap_or_default().replace("{model}", id)
+            }
+        };
+        self.command = place_model(&self.command, &arg);
+        if let Some(media) = &mut self.attachments {
+            media.command = place_model(&media.command, &arg);
+        }
+        Ok(self)
+    }
 }
 
 /// 엔진에 이미지·PDF 를 넘기는 방법(`engines.toml` 의 `[engine.attachments]`).
@@ -301,8 +362,84 @@ mod tests {
                 login_hint: Some("로그인 안내".into()),
                 timeout_ms: 20_000,
                 attachments: None,
+                model_arg: None,
+                models: Vec::new(),
             },
             cwd: std::env::temp_dir(),
+        }
+    }
+
+    const WITH_MODELS: &str = r#"
+[[engine]]
+id = "a"
+name = "A"
+command = "a exec {model_arg} -"
+model_arg = "-m {model}"
+[engine.attachments]
+mode = "messages"
+command = "a media"
+kinds = ["pdf"]
+[[engine.model]]
+id = "big-2"
+name = "Big 2"
+description = "큰 모델"
+[[engine.model]]
+id = "bad;rm"
+name = "Bad"
+
+[[engine]]
+id = "b"
+name = "B"
+command = "b run"
+[[engine.model]]
+id = "x"
+name = "X"
+"#;
+
+    #[test]
+    fn chosen_model_is_placed_in_both_commands_and_only_listed_ids_are_accepted() {
+        let engines = parse_engines(WITH_MODELS).unwrap();
+        let a = engines[0].clone();
+        assert_eq!(a.model_choices().len(), 2);
+        assert_eq!(a.models[0], ModelChoice { id: "big-2".into(), name: "Big 2".into(), description: Some("큰 모델".into()) });
+
+        let picked = a.clone().with_model(Some("big-2")).unwrap();
+        assert_eq!(picked.command, "a exec -m big-2 -");
+        assert_eq!(picked.attachments.unwrap().command, "a media -m big-2");
+        assert_eq!(picked.name, "A · Big 2");
+
+        // 고르지 않으면 자리만 지우고 CLI 의 기본 모델을 쓴다.
+        let default = a.clone().with_model(None).unwrap();
+        assert_eq!((default.command.as_str(), default.name.as_str()), ("a exec -", "A"));
+        assert_eq!(a.clone().with_model(Some("  ")).unwrap().command, "a exec -");
+
+        // 목록에 없는 문자열과 셸 문자가 든 id 는 명령에 넣지 않는다.
+        assert!(a.clone().with_model(Some("big-2; calc")).is_err());
+        assert!(a.clone().with_model(Some("bad;rm")).is_err());
+
+        // 모델 옵션이 없는 엔진은 모델을 고를 수 없다.
+        let b = engines[1].clone();
+        assert!(b.model_choices().is_empty());
+        assert!(b.clone().with_model(Some("x")).is_err());
+        assert_eq!(b.with_model(None).unwrap().command, "b run");
+    }
+
+    #[test]
+    fn project_engines_offer_five_to_seven_models_each() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let engines = load_engines(&root).unwrap();
+        assert!(!engines.is_empty());
+        for engine in engines {
+            let count = engine.model_choices().len();
+            assert!((5..=7).contains(&count), "{}: 모델 {count}개", engine.id);
+            for choice in engine.model_choices() {
+                let picked = engine.clone().with_model(Some(&choice.id)).unwrap();
+                assert!(picked.command.contains(&choice.id) && !picked.command.contains('{'), "{}", picked.command);
+                if let Some(media) = picked.attachments {
+                    assert!(media.command.contains(&choice.id), "{}", media.command);
+                }
+            }
+            assert!(!engine.with_model(None).unwrap().command.contains('{'));
         }
     }
 

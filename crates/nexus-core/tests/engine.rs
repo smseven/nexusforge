@@ -461,6 +461,21 @@ mod chat {
         assert_eq!(reopened.reference().as_deref(), Some(folder.as_path()));
     }
 
+    /// 상대 경로로 받은 폴더도 절대 경로로 적어 둔다. 서버를 다른 폴더에서 다시 띄워도 같은 폴더를 가리켜야 한다.
+    #[tokio::test]
+    async fn relative_reference_folder_is_recorded_as_absolute() {
+        let data = data_dir("reference-relative");
+        let run = Run::new("interactive", &data).unwrap();
+        let folder = reference_folder("relative", &[("a.md", b"x")]);
+        let index = nexus_core::reference::scan(&folder, &host_config()).unwrap();
+        let summary = nexus_core::reference::prepare(index, &[]).await.summary();
+        run.attach_reference(std::path::Path::new("tests/fixtures/reference"), &summary);
+        let expected = std::env::current_dir().unwrap().join("tests/fixtures/reference");
+        assert_eq!(run.reference(), Some(expected.clone()));
+        let reopened = Run::open(&data, &run.id).unwrap();
+        assert_eq!(reopened.reference(), Some(expected));
+    }
+
     #[tokio::test]
     async fn reference_documents_reach_the_prompt_and_are_read_on_demand() {
         let long: String = (1..=900).map(|i| format!("결제 규칙 {i}: 어떤 설명\n")).collect();

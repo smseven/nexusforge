@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::convert::detect;
+use super::convert::{detect, is_encrypted_office};
 use super::{DocKind, SkipReason, DOCUMENT_MAX, MAX_ENTRIES, MAX_WALK_DEPTH, MAX_WALK_FILES};
 use crate::attachments::{IMAGE_MAX, PDF_MAX, TEXT_MAX};
 use crate::config::HarnessConfig;
@@ -125,8 +125,10 @@ pub fn scan(folder: &Path, cfg: &HarnessConfig) -> Result<Index> {
             skip(SkipReason::Protected);
             continue;
         }
-        let Some(kind) = read_head(&path).ok().and_then(|head| detect(&rel, &head)) else {
-            skip(SkipReason::Format);
+        let head = read_head(&path).unwrap_or_default();
+        let Some(kind) = detect(&rel, &head) else {
+            let encrypted = bytes <= DOCUMENT_MAX as u64 && is_encrypted_office(&rel, &head, &path);
+            skip(if encrypted { SkipReason::Encrypted } else { SkipReason::Format });
             continue;
         };
         if bytes > size_limit(kind) {

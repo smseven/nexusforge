@@ -114,7 +114,7 @@
 
 - `reference.attached`: 실행을 시작할 때 한 번.
   `{ folder, always: [상대 경로...], onDemand: <개수>, skipped: [{ path, reason }...], demoted: [{ path, reason }...] }`
-  `skipped` 의 이유는 `format`(읽을 수 없는 형식), `size`, `protected`(`blocked_paths`), `broken`(바꾸기 실패), `limit`(500개 초과)다. 너무 길어지지 않게 `skipped` 는 앞의 50개만 싣고 나머지는 개수(`skippedMore`)로 적는다.
+  `skipped` 의 이유는 `format`(읽을 수 없는 형식), `size`, `protected`(`blocked_paths`), `broken`(바꾸기 실패), `encrypted`(암호가 걸린 docx·xlsx·pptx), `limit`(500개 초과)다. 너무 길어지지 않게 `skipped` 는 앞의 50개만 싣고 나머지는 개수(`skippedMore`)로 적는다.
   `Run` 은 저장소 연결(`RepoAttached`)처럼 이 이벤트에서 문서 폴더를 복원한다. 지난 실행을 다시 열 때도 같다.
 - `reference.read`: `reference` 동작이 성공할 때마다. `{ stepId, role, path }`
 - 내용은 어디에도 싣지 않는다.

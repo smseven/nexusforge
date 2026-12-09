@@ -35,8 +35,10 @@ pub enum SkipReason {
     Size,
     /// 하네스의 보호 경로(`blocked_paths`)
     Protected,
-    /// 글로 바꾸지 못했다(깨진 파일, 암호 걸린 파일)
+    /// 글로 바꾸지 못했다(깨진 파일, 암호 걸린 옛 형식 문서)
     Broken,
+    /// 암호가 걸린 docx·xlsx·pptx
+    Encrypted,
     /// 목록 상한을 넘었다
     Limit,
 }

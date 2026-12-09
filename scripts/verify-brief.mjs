@@ -140,8 +140,12 @@ try {
   await writeFile(join(refDocs, '항상', '규칙.md'), '# 규칙\n함수 이름은 nf_ 로 시작한다\n');
   await writeFile(join(refDocs, '명세.md'), '# 명세\n');
   await writeFile(join(refDocs, '백업.zip'), Buffer.from([0x50, 0x4b, 3, 4, 0, 0, 0xff, 0xfe, 0, 1]));
+  // 암호를 건 Office 문서는 zip 이 아니라 EncryptedPackage 를 담은 OLE 파일이다.
+  await writeFile(join(refDocs, '잠긴.xlsx'), Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), Buffer.alloc(600), Buffer.from('EncryptedPackage', 'utf16le')]));
   const refPicker = page.getByRole('dialog', { name: '참조 문서 폴더 고르기' });
   await page.getByRole('button', { name: '참조 문서 폴더 찾아보기' }).click();
+  // 처음 여는 폴더의 목록이 뜬 뒤에 경로를 적는다. 먼저 적으면 늦게 온 첫 목록이 덮어쓴다.
+  await refPicker.locator('.folder-list li').first().waitFor();
   await refPicker.getByLabel('폴더 경로').fill(refDocs);
   await refPicker.getByLabel('폴더 경로').press('Enter');
   await refPicker.locator('.folder-list li', { hasText: '항상' }).waitFor();
@@ -151,17 +155,36 @@ try {
   // AI 엔진 없이 도는 SOP 는 문서를 참조하지 않는다고 알려 주고, 엔진을 쓰는 대화에서는 숫자를 보여 준다.
   await page.locator('.badge-repo', { hasText: '시뮬레이션에서는 참조 문서를 쓰지 않습니다' }).waitFor();
   await page.getByRole('tab', { name: '대화형 개발', exact: true }).click();
-  await page.locator('.badge-reference', { hasText: /항상 참조 1개\(\d+자\) · 필요 시 참조 1개 · 제외 1개/ }).waitFor();
+  await page.locator('.badge-reference', { hasText: /항상 참조 1개\(\d+자\) · 필요 시 참조 1개 · 제외 2개/ }).waitFor();
+  // 엔진을 고르면 그 엔진의 모델 목록이 따라 바뀐다. 고른 모델은 엔진을 바꾸면 기본 모델로 돌아간다.
+  const modelPick = page.getByLabel('AI 모델 선택', { exact: true });
+  const optionTexts = () => modelPick.locator('option').allTextContents();
+  await page.getByLabel('AI 엔진 선택', { exact: true }).selectOption('claude');
+  let options = await optionTexts();
+  assert.equal(options[0], '기본 모델');
+  assert(options.length >= 6 && options.length <= 8 && options.includes('Opus 5.5'), options.join(','));
+  await modelPick.selectOption('claude-opus-5-5');
+  await page.getByLabel('AI 엔진 선택', { exact: true }).selectOption('codex');
+  options = await optionTexts();
+  assert.equal(await modelPick.inputValue(), '', '엔진을 바꾸면 모델 선택이 비워진다');
+  assert(options.length >= 6 && options.length <= 8 && options.includes('GPT-6.2 Sol') && !options.includes('Opus 5.5'), options.join(','));
+  await page.getByLabel('AI 엔진 선택', { exact: true }).selectOption('claude');
+  const badModel = await fetch('http://127.0.0.1:4780/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ engine: 'claude', model: 'gpt-6.2-sol; calc' }) });
+  assert.equal(badModel.status, 400, '목록에 없는 모델로는 대화를 만들지 않는다');
   await page.locator('.reference-skipped summary').click();
   assert((await page.locator('.reference-skipped li').first().textContent()).includes('백업.zip'));
   assert((await page.locator('.reference-skipped li').first().textContent()).includes('읽을 수 없는 형식'));
+  assert((await page.locator('.reference-skipped li', { hasText: '잠긴.xlsx' }).textContent()).includes('암호가 걸린 문서'));
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, '참조 칸이 있어도 가로로 넘치지 않는다');
   assert.equal(await page.evaluate(() => localStorage.getItem('nexusforge.reference')), refDocs);
   // 없는 폴더를 적으면 이유를 알려 준다.
   await page.getByLabel('참조 문서 폴더', { exact: true }).fill(join(refDocs, '없음'));
   await page.locator('.badge-repo.is-bad', { hasText: '참조 문서 폴더를 쓸 수 없습니다' }).waitFor();
+  // 쓸 수 없는 폴더로는 대화를 시작하지 못한다: 입력 칸이 막히고 이유를 알려 준다.
+  assert.match(await page.getByPlaceholder(/참조 문서 폴더를 확인하세요/).getAttribute('placeholder'), /참조 문서 폴더를 확인하세요/);
+  assert.equal(await page.getByPlaceholder(/참조 문서 폴더를 확인하세요/).isDisabled(), true);
   const refCheck = await (await fetch('http://127.0.0.1:4780/api/reference/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: refDocs }) })).json();
-  assert.deepEqual([refCheck.always, refCheck.onDemand, refCheck.skipped], [1, 1, [{ path: '백업.zip', reason: 'format' }]]);
+  assert.deepEqual([refCheck.always, refCheck.onDemand, refCheck.skipped], [1, 1, [{ path: '백업.zip', reason: 'format' }, { path: '잠긴.xlsx', reason: 'encrypted' }]]);
   await page.getByLabel('참조 문서 폴더', { exact: true }).fill('');
   assert.equal(await page.evaluate(() => localStorage.getItem('nexusforge.reference')), null);
   await page.getByRole('tab', { name: 'SOP 실행', exact: true }).click();

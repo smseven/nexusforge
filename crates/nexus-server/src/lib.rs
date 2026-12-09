@@ -95,6 +95,8 @@ async fn bootstrap(State(state): State<Shared>) -> Result<Json<Value>, ApiError>
                 "available": is_available(e),
                 // 이 엔진이 글과 함께 받는 자료 종류(image, pdf). 글 파일은 엔진과 무관하게 받는다.
                 "attachments": e.attachments.as_ref().map(|a| a.kinds.clone()).unwrap_or_default(),
+                // 고를 수 있는 모델. 고르지 않으면 CLI 의 기본 모델을 쓴다.
+                "models": e.model_choices(),
             })
         })
         .collect();
@@ -120,6 +122,9 @@ struct StartRun {
     harness_toml: Option<String>,
     #[serde(default)]
     engine: Option<String>,
+    /// 엔진에서 쓸 모델(`engines.toml` 의 `[[engine.model]]` id). 없으면 CLI 의 기본 모델.
+    #[serde(default)]
+    model: Option<String>,
     /// 작업 대상인 기존 git 저장소 경로. 없으면 빈 작업 폴더에서 시작한다.
     #[serde(default)]
     repo_path: Option<String>,
@@ -229,7 +234,9 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
     // 엔진이 받는 자료 종류. 시뮬레이션이면 None 이고 참조 문서를 연결하지 않는다.
     let (provider, media_kinds): (Arc<dyn AgentProvider>, Option<Vec<Kind>>) = if let Some(id) = req.engine.as_deref() {
         let spec = load_engines(&root).map_err(bad)?.into_iter().find(|e| e.id == id)
-            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "등록되지 않은 AI 엔진입니다"))?;
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "등록되지 않은 AI 엔진입니다"))?
+            .with_model(req.model.as_deref())
+            .map_err(bad)?;
         if !is_available(&spec) {
             return Err(api_error(StatusCode::BAD_REQUEST, "선택한 AI 엔진 CLI를 찾을 수 없습니다"));
         }
@@ -451,6 +458,9 @@ struct StartChat {
     /// 이 대화 내내 지킬 프로젝트 브리프(PRD, design stack, 아키텍처, 코딩 컨벤션).
     #[serde(default)]
     brief: Option<String>,
+    /// 엔진에서 쓸 모델(`engines.toml` 의 `[[engine.model]]` id). 없으면 CLI 의 기본 모델.
+    #[serde(default)]
+    model: Option<String>,
     /// 에이전트가 참조할 문서 폴더. `항상` 폴더의 문서는 매번 싣고, 나머지는 필요할 때 읽게 한다.
     #[serde(default)]
     reference_path: Option<String>,
@@ -480,7 +490,9 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
         .map_err(bad)?
         .into_iter()
         .find(|e| e.id == req.engine)
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("엔진 '{}' 을(를) 찾을 수 없습니다", req.engine)))?;
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("엔진 '{}' 을(를) 찾을 수 없습니다", req.engine)))?
+        .with_model(req.model.as_deref())
+        .map_err(bad)?;
     if !is_available(&spec) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -765,7 +777,9 @@ async fn insights_propose(State(state): State<Shared>, Json(req): Json<ProposeRe
         .map_err(bad)?
         .into_iter()
         .find(|e| e.id == req.engine)
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("엔진 '{}' 을(를) 찾을 수 없습니다", req.engine)))?;
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("엔진 '{}' 을(를) 찾을 수 없습니다", req.engine)))?
+        .with_model(None)
+        .map_err(bad)?;
     let data = state.cfg.data.clone();
     let stats = tokio::task::spawn_blocking(move || insights::analyze(&data)).await.unwrap_or_default();
     if stats.blocked.is_empty() && stats.hook_failures.is_empty() && stats.circuit_opens == 0 {

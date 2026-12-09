@@ -5,6 +5,10 @@
 #   command     프롬프트를 표준 입력으로 받아 답을 표준 출력으로 내는 명령
 #   output      "text" (표준 출력 전체가 답) 또는 "json" (json_field 의 문자열이 답)
 #   login_hint  인증이 안 돼 있을 때 사용자에게 보여 줄 안내
+#   model_arg   모델을 고르는 옵션. {model} 자리에 고른 모델의 id 가 들어간다.
+#               command 에 {model_arg} 를 적으면 그 자리에, 없으면 명령 끝에 붙는다
+#   [[engine.model]]  Studio 에서 고를 수 있는 모델(id, name, description). 고르지 않으면 CLI 의 기본 모델을 쓴다.
+#               목록은 2026-12-09 의 각 CLI 공식 문서 기준이다. 요금제나 CLI 버전에 따라 못 쓰는 모델이 있을 수 있다.
 
 [[engine]]
 id = "claude"
@@ -15,6 +19,7 @@ output = "json"
 json_field = "result"
 login_hint = "터미널에서 claude 를 실행한 뒤 /login 으로 구독 계정에 로그인하세요."
 timeout_ms = 180000
+model_arg = "--model {model}"
 
 # 대화에 붙인 이미지·PDF 를 넘기는 방법. 이 절이 없는 엔진은 글만 받는다(글·코드 파일은 내용을 프롬프트에 싣는다).
 #   mode     "messages": 사용자 메시지 JSON 한 줄(글·이미지·문서 블록)을 표준 입력으로 주고, 줄 단위 JSON 의 마지막 result 를 답으로 읽는다
@@ -25,21 +30,118 @@ mode = "messages"
 command = 'claude -p --input-format stream-json --output-format stream-json --verbose --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence'
 kinds = ["image", "pdf"]
 
+[[engine.model]]
+id = "claude-fable-5-2"
+name = "Fable 5.2"
+description = "가장 뛰어난 모델. 요금제에 따라 사용량 크레딧이 들 수 있다."
+
+[[engine.model]]
+id = "claude-opus-5-5"
+name = "Opus 5.5"
+description = "어려운 설계와 긴 작업에 맞는 모델."
+
+[[engine.model]]
+id = "claude-sonnet-5-5"
+name = "Sonnet 5.5"
+description = "일상적인 개발 작업에 맞는 균형 잡힌 모델."
+
+[[engine.model]]
+id = "claude-haiku-5-5"
+name = "Haiku 5.5"
+description = "가장 빠르고 가벼운 모델."
+
+[[engine.model]]
+id = "claude-fable-5-1"
+name = "Fable 5.1"
+description = "이전 Fable 모델."
+
+[[engine.model]]
+id = "claude-opus-5"
+name = "Opus 5"
+description = "이전 Opus 모델."
+
+[[engine.model]]
+id = "claude-sonnet-5"
+name = "Sonnet 5"
+description = "이전 Sonnet 모델."
+
 [[engine]]
 id = "codex"
 name = "Codex (ChatGPT 구독)"
-description = "Codex CLI 를 읽기 전용 샌드박스로 호출한다. 모델을 바꾸려면 command 에 -m <모델> 을 추가한다."
-command = "codex exec --sandbox read-only --skip-git-repo-check --ephemeral --color never -"
+description = "Codex CLI 를 읽기 전용 샌드박스로 호출한다."
+command = "codex exec {model_arg} --sandbox read-only --skip-git-repo-check --ephemeral --color never -"
 output = "text"
-login_hint = "터미널에서 codex login 으로 ChatGPT 계정에 로그인하세요. 모델 오류가 나면 ~/.codex/config.toml 의 model 을 계정이 지원하는 값으로 바꾸세요."
+login_hint = "터미널에서 codex login 으로 ChatGPT 계정에 로그인하세요. 모델 오류가 나면 다른 모델을 고르거나 Codex CLI 를 최신 버전으로 올리세요."
 timeout_ms = 240000
+model_arg = "-m {model}"
+
+[[engine.model]]
+id = "gpt-6.2-astra"
+name = "GPT-6.2 Astra"
+description = "여러 서비스에 걸친 버그 추적처럼 어려운 작업용. Codex CLI 0.166.0 이상."
+
+[[engine.model]]
+id = "gpt-6.2-sol"
+name = "GPT-6.2 Sol"
+description = "코드 수정 같은 일상 작업용. Codex CLI 0.166.0 이상."
+
+[[engine.model]]
+id = "gpt-6-astra"
+name = "GPT-6 Astra"
+description = "복잡한 작업을 위한 추론 모델."
+
+[[engine.model]]
+id = "gpt-6.1-sol"
+name = "GPT-6.1 Sol"
+description = "오래 걸리는 작업을 더 낮은 비용으로."
+
+[[engine.model]]
+id = "gpt-6.1-terra"
+name = "GPT-6.1 Terra"
+description = "빠르고 효율적인 모델. Codex CLI 0.159.0 이상."
+
+[[engine.model]]
+id = "gpt-6-luna"
+name = "GPT-6 Luna"
+description = "가장 가벼운 모델. 양이 많고 범위가 좁은 작업용."
 
 # 아래는 이 PC 에 설치돼 있지 않아 실제 호출을 확인하지 못한 항목이다.
 [[engine]]
 id = "gemini"
 name = "Gemini (Google 계정)"
 description = "Gemini CLI. 설치 후 옵션이 맞는지 확인이 필요하다."
-command = "gemini -p \"\""
+command = "gemini {model_arg} -p \"\""
 output = "text"
 login_hint = "터미널에서 gemini 를 실행해 Google 계정으로 로그인하세요."
 timeout_ms = 180000
+model_arg = "-m {model}"
+
+[[engine.model]]
+id = "gemini-3.1-pro-preview"
+name = "Gemini 3.1 Pro (미리보기)"
+description = "가장 뛰어난 Pro 모델. 미리보기 권한이 필요할 수 있다."
+
+[[engine.model]]
+id = "gemini-3-pro-preview"
+name = "Gemini 3 Pro (미리보기)"
+description = "이전 Pro 미리보기 모델."
+
+[[engine.model]]
+id = "gemini-3.8-flash"
+name = "Gemini 3.8 Flash"
+description = "최신 Flash 모델."
+
+[[engine.model]]
+id = "gemini-3.5-flash"
+name = "Gemini 3.5 Flash"
+description = "이전 Flash 모델."
+
+[[engine.model]]
+id = "gemini-3.5-flash-lite"
+name = "Gemini 3.5 Flash-Lite"
+description = "가장 가벼운 모델."
+
+[[engine.model]]
+id = "gemini-2.5-pro"
+name = "Gemini 2.5 Pro"
+description = "안정판 Pro 모델."
