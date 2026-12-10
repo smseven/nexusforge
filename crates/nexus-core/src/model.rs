@@ -192,6 +192,10 @@ pub enum EventBody {
     },
     #[serde(rename = "tool.read", rename_all = "camelCase")]
     ToolRead { step_id: String, role: String, path: String, bytes: usize },
+    /// 에이전트가 작업 폴더에서 `query` 를 찾았다. `path` 는 찾은 범위(비어 있으면 전체), `matches` 는 일치한 줄 수,
+    /// `files` 는 일치한 줄이 있는 파일 수다. 찾은 내용은 싣지 않는다.
+    #[serde(rename = "tool.search", rename_all = "camelCase")]
+    ToolSearch { step_id: String, role: String, query: String, path: String, regex: bool, matches: usize, files: usize },
     #[serde(rename = "engine.call", rename_all = "camelCase")]
     EngineCall { step_id: String, role: String, engine: String, duration_ms: u64, ok: bool },
     #[serde(rename = "memory.saved", rename_all = "camelCase")]

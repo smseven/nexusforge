@@ -340,6 +340,7 @@ export type RunEventBody =
   | { type: 'step.completed'; stepId: string; role: string }
   | { type: 'chat.user'; stepId: string; role: string; text: string; attachments?: AttachmentInfo[] }
   | { type: 'tool.read'; stepId: string; role: string; path: string; bytes: number }
+  | { type: 'tool.search'; stepId: string; role: string; query: string; path: string; regex: boolean; matches: number; files: number }
   | { type: 'engine.call'; stepId: string; role: string; engine: string; durationMs: number; ok: boolean }
   | { type: 'memory.saved'; stepId: string; role: string; text: string }
   | { type: 'turn.failed'; stepId: string; role: string; reason: string }

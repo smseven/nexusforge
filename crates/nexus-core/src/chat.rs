@@ -46,6 +46,16 @@ pub enum Action {
         #[serde(default)]
         path: String,
     },
+    /// 작업 폴더의 파일 내용에서 글을 찾는다. 하네스가 직접 찾아 `경로:줄: 내용` 으로 돌려준다.
+    Search {
+        query: String,
+        /// 찾을 범위: 폴더나 파일 하나. 비어 있으면 작업 폴더 전체.
+        #[serde(default)]
+        path: String,
+        /// `query` 를 정규식으로 본다. 아니면 글자 그대로 찾는다.
+        #[serde(default)]
+        regex: bool,
+    },
     Write { path: String, content: String },
     Run { command: String },
     /// 스킬 본문을 불러온다(목록에는 이름과 설명만 실려 있다).
@@ -661,6 +671,10 @@ Action types:
 - {{"type":"edit","path":"relative/path","find":"exact existing text","replace":"new text"}}  change one place in an
   existing file. "find" must match exactly once (include enough surrounding lines). Prefer this for existing files.
 - {{"type":"list","path":"relative/folder"}}  list what is inside a folder ("" for the workspace root).
+- {{"type":"search","query":"text","path":"relative/folder"}}  find lines that contain the text in workspace files.
+  "path" is optional (a folder or one file; omit it to search everything). Results come back as path:line: text.
+  Case-insensitive unless the query has an uppercase letter. Add "regex": true to use a regular expression.
+  Use this to find where something is defined or used instead of reading files one by one.
 - {{"type":"write","path":"relative/path","content":"full file content"}}  create or overwrite a file.
 - {{"type":"run","command":"..."}}  run one shell command in the workspace.
 - {{"type":"skill","name":"..."}}  load the full text of a skill from the catalog below.
@@ -1022,6 +1036,61 @@ Now reply with the next JSON object."#,
                             bytes: listing.len(),
                         });
                         results.push(format!("list {} ->\n{listing}", if dir.is_empty() { "(root)" } else { dir }));
+                    }
+                    Action::Search { query, path, regex } => {
+                        let scope = path.trim().trim_end_matches('/').trim_start_matches("./");
+                        let scope = if scope == "." { "" } else { scope };
+                        let label = if scope.is_empty() { format!("search {query:?}") } else { format!("search {query:?} in {scope}") };
+                        if let Some(v) = (!scope.is_empty()).then(|| guardrails::check_path(cfg, scope)).flatten() {
+                            results.push(format!("{label} -> BLOCKED ({}): {}", v.rule, v.detail));
+                            action_failed = true;
+                            run.emit(EventBody::GuardrailBlocked {
+                                step_id: sid.to_string(),
+                                role: agent.clone(),
+                                rule: v.rule,
+                                target: path,
+                                detail: v.detail,
+                            });
+                            continue;
+                        }
+                        let pattern = match crate::search::pattern(&query, regex) {
+                            Ok(pattern) => pattern,
+                            Err(e) => {
+                                action_failed = true;
+                                results.push(format!("{label} -> ERROR: {e}"));
+                                continue;
+                            }
+                        };
+                        let files = run.files().unwrap_or_default();
+                        let folder = format!("{scope}/");
+                        if !scope.is_empty() && !files.iter().any(|f| f == scope || f.starts_with(&folder)) {
+                            action_failed = true;
+                            results.push(format!("{label} -> ERROR: no such file or folder in the workspace"));
+                            continue;
+                        }
+                        // 파일을 많이 읽을 수 있어 블로킹 스레드에서 찾는다.
+                        let outcome = {
+                            let (workspace, config, scope) = (workspace.clone(), cfg.clone(), scope.to_string());
+                            tokio::task::spawn_blocking(move || crate::search::search(&workspace, &files, &config, &pattern, &scope)).await
+                        };
+                        match outcome {
+                            Ok(outcome) => {
+                                run.emit(EventBody::ToolSearch {
+                                    step_id: sid.to_string(),
+                                    role: agent.clone(),
+                                    query: query.clone(),
+                                    path: scope.to_string(),
+                                    regex,
+                                    matches: outcome.total,
+                                    files: outcome.files,
+                                });
+                                results.push(format!("{label} ->\n{}", outcome.render()));
+                            }
+                            Err(e) => {
+                                action_failed = true;
+                                results.push(format!("{label} -> ERROR: {e}"));
+                            }
+                        }
                     }
                     Action::Edit { path, find, replace } => {
                         if let Some(v) = guardrails::check_path(cfg, &path) {

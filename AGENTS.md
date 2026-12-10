@@ -9,6 +9,7 @@
 - SOP·스킬·하네스 프리셋·브리프 템플릿은 코드가 아니라 파일이다. 새 절차나 스택, 업종을 코드에 하드코딩하지 않는다.
 - 에이전트의 명령과 파일 읽기·쓰기는 반드시 `guardrails` 를 거친 뒤 실행한다. 이를 우회하는 경로를 만들지 않는다.
 - AI 엔진 CLI 에는 도구를 주지 않는다(`engines.toml` 의 명령에서 도구를 끄고, 작업 폴더가 아닌 빈 폴더에서 실행). 엔진이 직접 파일을 쓰게 하면 하네스가 무의미해진다.
+- 작업 폴더 내용 검색(`search.rs`, `search` 동작)도 하네스가 수행한다. 검색하게 하려고 엔진의 도구를 켜지 않는다. 작업 폴더의 파일 목록에 있는 파일만 보고, 보호 경로는 읽지 않으며, 찾은 내용을 이벤트나 감사 로그에 싣지 않는다.
 - 참조 문서 폴더의 문서도 하네스가 읽어 엔진에 넘긴다. 작업 폴더에 복사하지 않고, 고른 폴더 밖을 읽지 않으며, 쓰는 경로를 만들지 않는다. 내용을 이벤트나 감사 로그에 싣지 않는다.
 - 대화에 붙인 자료(이미지, PDF, 글 파일)는 하네스가 읽어 엔진에 넘긴다. 자료를 보게 하려고 엔진의 도구를 켜지 않는다. 자료는 실행 기록 폴더의 `attachments` 에 두고 작업 폴더에 넣지 않으며, 내용을 이벤트나 감사 로그에 싣지 않는다.
 - 실행을 시작할 때 고정한 설정은 실행 기록 폴더의 `run.json`(`snapshot.rs`)에 남기고, 서버를 다시 시작한 뒤에는 그것으로 실행을 되살린다. 엔진은 id 만 적고 호출 명령은 `engines.toml` 에서 다시 읽는다. 데이터 폴더의 파일에 적힌 문자열을 명령으로 실행하는 경로를 만들지 않는다.
@@ -30,6 +31,7 @@
 - 모바일 SOP(`sops/mobile-app.yaml`), 모바일 스킬, `expo-react-native` 프리셋을 바꿨으면 `node scripts/verify-mobile.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 자료 붙이기(`attachments.rs`, 엔진의 `[engine.attachments]`, 대화 입력 칸)를 바꿨으면 `node scripts/verify-attach.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 참조 문서 폴더(`reference/`, `reference` 동작, 참조 문서 칸)를 바꿨으면 `node scripts/verify-reference.mjs` 로 실제 엔진 검증을 다시 돌린다. 칸만 바꿨으면 `node scripts/verify-brief.mjs` 로 충분하다.
+- 내용 검색(`search.rs`, `search` 동작과 그 프롬프트 설명)을 바꿨으면 `node scripts/verify-search.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 실행 설정 스냅샷이나 서버를 다시 시작한 뒤 이어 가는 경로(`snapshot.rs`, `Run::open`, `ChatSession::restore`, 서버의 `ensure_live`)를 바꿨으면 `node scripts/verify-restart.mjs` 로 실제 엔진 검증을 다시 돌린다. 화면 쪽은 `node scripts/verify-brief.mjs` 가 시뮬레이션 에이전트로 확인한다.
 - 프로젝트 설정 화면이나 브리프 템플릿(`templates/brief`)을 바꿨으면 `node scripts/verify-brief.mjs` 를 돌린다. 엔진을 호출하지 않아 금방 끝난다.
 - Claude Code 안에서 서버를 띄워 `claude` 엔진을 시험할 때는 `CLAUDECODE` 환경 변수를 지우고 띄운다(`env -u CLAUDECODE ...`).

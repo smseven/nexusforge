@@ -164,6 +164,17 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
           <code>{e.path}</code> <small>{e.bytes} B</small>
         </Row>
       );
+    case 'tool.search':
+      return (
+        <Row tone="plain" tag="검색">
+          <code>{e.query}</code>{' '}
+          <small>
+            {e.regex ? '정규식 · ' : ''}
+            {e.path ? `${e.path} 안에서 · ` : ''}
+            {e.matches === 0 ? '일치 없음' : `파일 ${e.files}개에서 ${e.matches}줄`}
+          </small>
+        </Row>
+      );
     case 'memory.saved':
       return (
         <Row tone="skill" tag="기억">
