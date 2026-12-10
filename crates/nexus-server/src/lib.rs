@@ -943,18 +943,40 @@ async fn run_delete(
             ));
         }
     }
-    // 지우는 동안 새 지시나 재개가 시작되지 않게, 먼저 서버의 기억에서 뺀다.
-    state.chats.lock().unwrap().remove(&id);
-    state.sop_runs.lock().unwrap().remove(&id);
-    state.runs.lock().unwrap().remove(&id);
-    if run_busy(&state, &run) {
-        return Err(api_error(StatusCode::CONFLICT, "진행 중인 실행은 지울 수 없습니다. 먼저 중단하세요"));
+    // 지우는 동안 새 지시나 재개가 시작되지 않게 한다. 대화는 "작업 중" 표시를 잡아 새 지시를 막고,
+    // SOP 실행은 재개에 쓰는 설정을 먼저 서버의 기억에서 뺀다.
+    let chat = state.chats.lock().unwrap().get(&id).cloned();
+    let busy = || api_error(StatusCode::CONFLICT, "진행 중인 실행은 지울 수 없습니다. 먼저 중단하세요");
+    match &chat {
+        Some(session) => {
+            if !session.try_begin() {
+                return Err(busy());
+            }
+        }
+        None => {
+            let resumable = state.sop_runs.lock().unwrap().remove(&id);
+            if run.status() == RunStatus::Running {
+                // 그 사이에 재개됐다. 지우지 않고 되돌려 놓는다.
+                if let Some(ctx) = resumable {
+                    state.sop_runs.lock().unwrap().insert(id.clone(), ctx);
+                }
+                return Err(busy());
+            }
+        }
     }
     let removed = {
         let run = run.clone();
         tokio::task::spawn_blocking(move || run.remove()).await.map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
     };
-    removed.map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if let Err(e) = removed {
+        // 지우지 못했으면 대화는 다시 지시를 받을 수 있게 둔다. SOP 실행은 열 때 스냅샷으로 다시 되살린다.
+        if let Some(session) = &chat {
+            session.cancel_begin();
+        }
+        return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
+    }
+    state.chats.lock().unwrap().remove(&id);
+    state.runs.lock().unwrap().remove(&id);
     Ok(Json(json!({ "ok": true, "branch": branch })))
 }
 

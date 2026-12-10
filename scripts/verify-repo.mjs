@@ -289,7 +289,9 @@ try {
   assert(existsSync(join(fixture, 'data', 'runs', chatRun.id)), '확인받기 전에는 지우지 않는다');
   await page.screenshot({ path: '.nexus/repo-delete-confirm.png', fullPage: true });
   await confirmDelete.getByRole('button', { name: '변경까지 지우기', exact: true }).click();
-  await chatRow.waitFor({ state: 'detached', timeout: 30_000 });
+  await chatRow.waitFor({ state: 'detached', timeout: 30_000 }).catch(async (e) => {
+    throw new Error(`삭제되지 않았습니다. 화면의 오류: ${await historyDialog.locator('.msg-bad').allTextContents()}`, { cause: e });
+  });
   assert((await historyDialog.locator('[role=status]').textContent()).includes(chatBranch), '결과 브랜치가 남아 있다고 알려 준다');
   assert(!existsSync(join(fixture, 'data', 'runs', chatRun.id)), '기록 폴더가 사라진다');
   assert.equal(worktreeCount(), 2, '그 실행의 worktree 만 사라진다');
