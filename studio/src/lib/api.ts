@@ -9,6 +9,7 @@ import type {
   ReferenceCheck,
   RepoChanges,
   RepoLink,
+  RunConfig,
   RunEvent,
   RunSummary,
   SandboxStatus,
@@ -39,6 +40,8 @@ export const api = {
   checkReference: (path: string, engine?: string) => request<ReferenceCheck>('/api/reference/check', { path, engine }),
   /** 지난 실행 목록(최근 것부터) */
   runs: () => request<{ runs: RunSummary[] }>('/api/runs'),
+  /** 실행을 시작할 때 고정한 설정. 스냅샷을 남기기 전에 만든 실행이면 실패한다(404). */
+  runConfig: (runId: string) => request<RunConfig>(`/api/runs/${runId}/config`),
   stopRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/stop`, {}),
   resumeRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/resume`, {}),
   approve: (runId: string, stepId: string, approved: boolean) =>

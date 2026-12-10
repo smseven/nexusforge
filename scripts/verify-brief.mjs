@@ -281,41 +281,79 @@ try {
   await page.keyboard.press('Escape');
   await history.waitFor({ state: 'detached' });
 
-  // 서버를 다시 시작해도 기록은 남는다. 새로 고치면 같은 실행이 읽기 전용으로 열리고, 승인·재개는 할 수 없다.
+  // 서버를 다시 시작해도 실행은 이어진다. 새로 고치면 같은 실행이 "멈춤"으로 열리고(실행 설정 스냅샷으로 되살린다),
+  // 승인 대기는 사라졌다가 재개하면 다시 요청된다. 꺼져 있던 시간은 경과 시간에 들어가지 않는다.
+  const api = (path, body) => fetch(`http://127.0.0.1:4780${path}`, body === undefined ? undefined : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const oldRunId = (await (await api('/api/runs')).json()).runs[0].id;
+  const before = await (await api(`/api/runs/${oldRunId}/config`)).json();
+  assert.match(before.hash, /^[0-9a-f]{12}$/, '실행 설정의 버전 식별자');
+  assert.equal(before.kind, 'sop');
+  assert.equal(before.engine, null, '시뮬레이션 에이전트');
+  assert.equal(before.harnessName, 'generated');
   await stopServer(server);
   server = await startServer();
+  const listed = (await (await api('/api/runs')).json()).runs[0];
+  assert.equal(listed.live, true, '스냅샷이 있는 실행은 서버를 다시 시작해도 이어서 쓸 수 있다');
+  assert.equal(listed.status, 'stopped', '끝나지 못한 실행은 목록에 멈춤으로 나온다');
   await page.reload();
-  await page.locator('.badge-archived').waitFor();
   await page.locator('.tl-row', { hasText: '동네 빵집 온라인 주문 MVP' }).first().waitFor();
-  assert.equal(await page.locator('.approval').count(), 0, '읽기 전용 실행에는 승인 버튼이 없다');
-  assert.equal(await page.getByRole('button', { name: '재개', exact: true }).count(), 0);
-  assert.equal(await page.getByRole('timer').textContent(), await (async () => { await page.waitForTimeout(1200); return page.getByRole('timer').textContent(); })(), '읽기 전용 실행의 경과 시간은 흐르지 않는다');
-  const oldRunId = (await (await fetch('http://127.0.0.1:4780/api/runs')).json()).runs[0].id;
-  // 읽기 전용 실행을 재개하려 하면 서버도 거절한다. 없는 실행과 id 가 아닌 값은 찾지 못한다.
-  assert.equal((await fetch(`http://127.0.0.1:4780/api/runs/${oldRunId}/resume`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 400);
-  assert.equal((await fetch('http://127.0.0.1:4780/api/runs/0123456789ab/files')).status, 404);
-  assert.equal((await fetch('http://127.0.0.1:4780/api/runs/..%2F..%2Fharness/files')).status, 404);
+  await page.getByRole('button', { name: '재개', exact: true }).waitFor();
+  assert.equal(await page.locator('.badge-archived').count(), 0, '읽기 전용이 아니다');
+  assert.equal(await page.locator('.approval').count(), 0, '멈춘 실행에는 승인 버튼이 없다');
+  assert.equal(await page.getByRole('timer').textContent(), await (async () => { await page.waitForTimeout(1200); return page.getByRole('timer').textContent(); })(), '멈춘 실행의 경과 시간은 흐르지 않는다');
+  // 하네스 탭은 그 실행을 시작할 때 고정한 하네스와 설정 버전을 보여 준다.
+  await page.locator('nav.tabs button', { hasText: '하네스' }).click();
+  await page.getByText(`설정 버전 ${before.hash}`).waitFor();
+  const after = await (await api(`/api/runs/${oldRunId}/config`)).json();
+  assert.deepEqual(after, before, '다시 시작한 뒤에도 같은 설정이다');
+  await page.screenshot({ path: '.nexus/restart-stopped.png', fullPage: true });
+  await page.locator('nav.tabs button', { hasText: '타임라인' }).click();
+  // 재개하면 끝내지 못한 단계부터 이어 가고, 승인을 다시 요청한다(건너뛰지 않는다).
+  await page.getByRole('button', { name: '재개', exact: true }).click();
+  await page.locator('.approval').waitFor({ timeout: 60_000 });
+  // 기록에는 꺼지기 전 마지막 기록의 시각으로 `run.stopped` 가 남고, 그 뒤에 `run.resumed` 가 이어진다.
+  const logged = (await readFile(join(fixture, 'data', 'runs', oldRunId, 'audit.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  const stoppedAt = logged.findIndex((e) => e.type === 'run.stopped');
+  assert(stoppedAt > 0 && logged[stoppedAt].ts === logged[stoppedAt - 1].ts, '꺼져 있던 시간은 실행 시간에 들어가지 않는다');
+  assert.equal(logged[stoppedAt + 1].type, 'run.resumed');
+  assert.equal(logged.filter((e) => e.type === 'approval.requested').length, 2, '재개하면 승인을 다시 요청한다');
+  await page.screenshot({ path: '.nexus/restart-resumed.png', fullPage: true });
+  assert.equal((await api('/api/runs/0123456789ab/files')).status, 404);
+  assert.equal((await api('/api/runs/..%2F..%2Fharness/files')).status, 404);
+  assert.equal((await api('/api/runs/0123456789ab/config')).status, 404);
+  // 승인 대기 중인 실행을 멈춘 뒤 새 실행을 시작한다.
+  await page.getByRole('button', { name: '중단', exact: true }).click();
+  await page.getByRole('button', { name: '재개', exact: true }).waitFor();
 
   // 새 실행을 시작한 뒤에도, 목록에서 앞선 실행을 다시 열 수 있다.
   await page.getByRole('button', { name: '새로 실행', exact: true }).click();
-  await page.locator('.badge-archived').waitFor({ state: 'detached' });
-  await page.locator('.tl-row').first().waitFor({ timeout: 60_000 });
+  await page.locator('.approval').waitFor({ timeout: 60_000 });
+  // 스냅샷이 없는 실행(이 기능이 생기기 전에 만든 실행)은 서버를 다시 시작하면 읽기 전용으로만 열린다.
+  await stopServer(server);
+  await rm(join(fixture, 'data', 'runs', oldRunId, 'run.json'));
+  server = await startServer();
+  await page.reload();
+  await page.getByRole('button', { name: '재개', exact: true }).waitFor();
   await page.getByRole('button', { name: '지난 실행', exact: true }).click();
   await rows.nth(1).waitFor();
   assert.equal(await rows.count(), 2);
   assert((await rows.nth(0).textContent()).includes('이어서 가능'));
-  assert((await rows.nth(1).textContent()).includes('읽기 전용') && (await rows.nth(1).textContent()).includes('중단됨'));
+  assert((await rows.nth(1).textContent()).includes('읽기 전용'));
   await page.waitForTimeout(400); // 대화상자가 나타나는 움직임이 끝난 뒤에 찍는다
   await page.screenshot({ path: '.nexus/history-list.png', fullPage: true });
   await rows.nth(1).getByRole('button', { name: /열기$/ }).click();
   await history.waitFor({ state: 'detached' });
   await page.locator('.badge-archived').waitFor();
   await page.locator('.tl-row', { hasText: '동네 빵집 온라인 주문 MVP' }).first().waitFor();
-  // 읽기 전용 실행은 진행 중인 것처럼 보이지 않는다: 활성 단계가 없고, 목표 칸에는 목표의 첫 줄만 나온다.
+  // 읽기 전용 실행은 진행 중인 것처럼 보이지 않는다: 활성 단계가 없고, 재개할 수 없고, 목표 칸에는 목표의 첫 줄만 나온다.
   assert.equal(await page.locator('.stepper li.st-active').count(), 0);
+  assert.equal(await page.getByRole('button', { name: '재개', exact: true }).count(), 0);
   assert.equal(await page.getByLabel('목표', { exact: true }).inputValue(), '동네 빵집 온라인 주문 MVP');
+  // 읽기 전용 실행을 재개하려 하면 서버도 거절하고, 고정한 설정도 없다.
+  assert.equal((await api(`/api/runs/${oldRunId}/resume`, {})).status, 400);
+  assert.equal((await api(`/api/runs/${oldRunId}/config`)).status, 404);
   await page.screenshot({ path: '.nexus/history-opened.png', fullPage: true });
-  // 다시 목록을 열어 진행 중이던 새 실행으로 돌아간다.
+  // 다시 목록을 열어 새 실행으로 돌아간다.
   await page.getByRole('button', { name: '지난 실행', exact: true }).click();
   await rows.nth(0).getByRole('button', { name: /열기$/ }).click();
   await page.locator('.badge-archived').waitFor({ state: 'detached' });
@@ -331,7 +369,7 @@ try {
   assert.equal(await again.getByLabel('한 줄 요약', { exact: true }).inputValue(), '동네 빵집 온라인 주문 MVP');
   assert(await again.getByRole('group', { name: '업종', exact: true }).getByRole('button', { name: /커머스/ }).getAttribute('aria-pressed') === 'true');
   assert.deepEqual(errors, []);
-  console.log(`PASS: project brief (${runtime}); fits 1366px, repo check suggests a harness, folder picker browses and picks a repository, Esc closes only the top dialog, templates fill the form, manual edits survive, brief becomes the goal with the matching harness, reload returns to the run, past runs are listed and reopen read-only after a server restart, draft is restored; no browser errors.`);
+  console.log(`PASS: project brief (${runtime}); fits 1366px, repo check suggests a harness, folder picker browses and picks a repository, Esc closes only the top dialog, templates fill the form, manual edits survive, brief becomes the goal with the matching harness, reload returns to the run, a run survives a server restart (stopped, same pinned settings, resume asks for approval again), runs without a snapshot reopen read-only, draft is restored; no browser errors.`);
 } finally {
   await browser?.close();
   server.kill();

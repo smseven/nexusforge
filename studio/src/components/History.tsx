@@ -110,7 +110,7 @@ export function History({
                     )}
                   </div>
                   <span className={`chip${status.tone ? ` chip-${status.tone}` : ''}`}>{status.label}</span>
-                  <span className={`chip${r.live ? ' chip-ok' : ''}`} title={r.live ? '서버가 기억하고 있어 이어서 쓸 수 있습니다.' : '기록으로만 남은 실행입니다. 보고 커밋할 수는 있지만 이어서 실행할 수는 없습니다.'}>
+                  <span className={`chip${r.live ? ' chip-ok' : ''}`} title={r.live ? '이어서 쓸 수 있습니다. 서버를 다시 시작했어도 시작할 때 고정한 설정으로 이어 갑니다.' : '기록으로만 남은 실행입니다(실행 설정이 남아 있지 않거나 그 엔진을 쓸 수 없습니다). 보고 커밋할 수는 있지만 이어서 실행할 수는 없습니다.'}>
                     {r.live ? '이어서 가능' : '읽기 전용'}
                   </span>
                   <button className="btn" onClick={() => onOpen(r)} disabled={current} aria-label={`${r.title} 열기`}>

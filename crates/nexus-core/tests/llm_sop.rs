@@ -188,7 +188,7 @@ async fn stop_interrupts_a_waiting_engine_call_and_resume_redoes_that_step() {
     assert_eq!(run.status(), RunStatus::Completed);
     let prompts = model.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 2);
-    assert!(prompts[1].contains("Run stopped by the user during step 'plan'"));
+    assert!(prompts[1].contains("Run stopped (by the user, or because the server shut down) during step 'plan'"));
 }
 
 #[tokio::test]

@@ -74,8 +74,9 @@ impl Run {
     }
 
     /// 디스크에 남은 지난 실행을 다시 연다: 감사 로그의 이벤트, 작업 폴더, 저장소 연결.
-    /// 기록을 보고 파일을 읽고 저장소 변경을 커밋할 수 있다. 이어서 실행하거나 지시할 수는 없다.
-    /// 아무것도 기록에 덧붙이지 않는다. 끝나지 않은 채 남은 실행은 이 프로세스 안에서만 "멈춤"으로 본다.
+    /// 기록을 보고 파일을 읽고 저장소 변경을 커밋할 수 있다. 이어서 실행하거나 지시하려면 실행 설정 스냅샷
+    /// (`snapshot`)으로 엔진이나 대화 세션을 다시 만들어야 한다.
+    /// 여는 것만으로는 아무것도 기록에 덧붙이지 않는다. 끝나지 않은 채 남은 실행은 이 프로세스 안에서만 "멈춤"으로 본다.
     pub fn open(data_root: &Path, id: &str) -> anyhow::Result<Arc<Self>> {
         // 실행 id 는 16진수 12자리다. 그 밖의 값은 경로로 쓰지 않는다.
         if id.len() != 12 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -215,6 +216,44 @@ impl Run {
     }
 
     pub fn emit(&self, body: EventBody) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        self.emit_at(body, now);
+    }
+
+    /// 기록에 남은 마지막 이벤트의 시각. 기록이 비어 있으면 0.
+    pub(crate) fn last_ts(&self) -> u64 {
+        self.inner.lock().unwrap().events.last().map(|e| e.ts).unwrap_or(0)
+    }
+
+    /// 서버가 꺼지면서 끝나지 못한 채 남은 SOP 실행에 `run.stopped` 를 덧붙여 "멈춤"으로 확정한다.
+    /// 다시 연 실행을 재개할 수 있게 만들 때 한 번 부른다. 덧붙였으면 true.
+    /// 시각은 마지막 기록의 시각이다. 서버가 꺼져 있던 시간을 실행 시간으로 세지 않게 하기 위해서다.
+    pub fn mark_interrupted(&self, sop: &Sop) -> bool {
+        let (ts, step) = {
+            let inner = self.inner.lock().unwrap();
+            let last = inner.events.iter().rev().find(|e| {
+                matches!(
+                    e.body,
+                    EventBody::RunStarted { .. }
+                        | EventBody::RunResumed { .. }
+                        | EventBody::RunCompleted {}
+                        | EventBody::RunFailed { .. }
+                        | EventBody::RunStopped { .. }
+                )
+            });
+            if !matches!(last.map(|e| &e.body), Some(EventBody::RunStarted { .. } | EventBody::RunResumed { .. })) {
+                return false;
+            }
+            let step = resume_index(sop, &inner.events).and_then(|i| sop.steps.get(i));
+            (inner.events.last().map(|e| e.ts).unwrap_or(0), step.map(|s| (s.id.clone(), s.role.clone())))
+        };
+        let (step_id, role) = step.unwrap_or_default();
+        self.emit_at(EventBody::RunStopped { step_id, role }, ts);
+        true
+    }
+
+    /// `ts` 시각으로 이벤트를 남긴다. 지난 일을 뒤늦게 기록할 때만 쓴다(끝나지 못한 실행의 마무리).
+    pub(crate) fn emit_at(&self, body: EventBody, ts: u64) {
         let mut inner = self.inner.lock().unwrap();
         match &body {
             EventBody::RunCompleted {} => inner.status = RunStatus::Completed,
@@ -226,7 +265,7 @@ impl Run {
         let event = RunEvent {
             // 다시 연 기록은 건너뛴 줄이 있을 수 있어, 개수가 아니라 마지막 번호에서 이어 간다.
             seq: inner.events.last().map(|e| e.seq).unwrap_or(0) + 1,
-            ts: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+            ts,
             run_id: self.id.clone(),
             body,
         };

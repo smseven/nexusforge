@@ -31,6 +31,7 @@ use nexus_core::provider::{AgentProvider, LlmProvider, SimulatedProvider};
 use nexus_core::reference;
 use nexus_core::sandbox;
 use nexus_core::skills::SkillRegistry;
+use nexus_core::snapshot::{RunKind, RunSettings, RunSnapshot};
 use nexus_core::sop::load_sops;
 use nexus_core::templates::load_templates;
 use serde::Deserialize;
@@ -251,7 +252,19 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         Some(kinds) => inspect_reference(req.reference_path.as_deref(), &config, kinds).await?,
         None => None,
     };
+    // 스냅샷에는 사용자가 고른 하네스를 그대로 남긴다(저장소 보호 규칙은 다시 만들 때 더한다).
+    let chosen = config.clone();
     let run = create_run(&state, &sop.id, req.repo_path.as_deref(), &mut config).await?;
+    save_snapshot(&run, RunSettings {
+        kind: RunKind::Sop,
+        engine: req.engine.clone(),
+        model: req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
+        harness_name: harness_name.clone(),
+        harness: chosen,
+        sop: sop.clone(),
+        goal: Some(goal.clone()),
+        brief: None,
+    });
     if let Some((folder, prepared)) = &reference {
         run.attach_reference(folder, &prepared.summary());
     }
@@ -272,26 +285,133 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
 
 fn find_sop_run(state: &Shared, id: &str) -> Result<(Arc<Run>, SopRun), ApiError> {
     let run = find_run(state, id)?;
-    let ctx = state.sop_runs.lock().unwrap().get(id).cloned()
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "이 실행은 이어서 실행할 수 없습니다. 지난 기록으로 다시 연 실행이거나 SOP 실행이 아닙니다"))?;
+    let lookup = || state.sop_runs.lock().unwrap().get(id).cloned();
+    if let Some(ctx) = lookup() {
+        return Ok((run, ctx));
+    }
+    // 서버가 기억하지 못하는 실행이면 실행 설정 스냅샷으로 엔진을 다시 만든다.
+    let cannot = |why: String| api_error(StatusCode::BAD_REQUEST, format!("이 실행은 이어서 실행할 수 없습니다: {why}"));
+    ensure_live(state, &run).map_err(|e| cannot(format!("{e:#}")))?;
+    let ctx = lookup().ok_or_else(|| cannot("SOP 실행이 아닙니다".into()))?;
     Ok((run, ctx))
 }
 
-/// 지난 실행 목록(최근 것부터). `live` 는 이 서버가 아직 기억하고 있어 이어서 쓸 수 있는 실행이다:
-/// 대화는 계속 지시할 수 있고, SOP 실행은 중단·재개할 수 있다. 그 밖의 실행은 읽기 전용으로 열린다.
+/// 실행 설정 스냅샷을 실행 기록 폴더에 남긴다. 남기지 못해도 실행은 시작한다
+/// (그 실행은 서버를 다시 시작한 뒤에 읽기 전용으로만 열린다).
+fn save_snapshot(run: &Run, settings: RunSettings) {
+    if let Err(e) = RunSnapshot::new(settings).and_then(|snapshot| snapshot.save(run.dir())) {
+        eprintln!("실행 {} 의 설정 스냅샷을 남기지 못했습니다: {e:#}", run.id);
+    }
+}
+
+/// 스냅샷에 적힌 엔진 id 와 모델로 엔진 CLI 어댑터를 다시 만든다. 호출 명령은 지금의 `engines.toml` 에서 읽는다.
+fn cli_model(state: &Shared, engine: &str, model: Option<&str>) -> anyhow::Result<Arc<CliModel>> {
+    let spec = load_engines(&state.cfg.root)?
+        .into_iter()
+        .find(|e| e.id == engine)
+        .ok_or_else(|| anyhow::anyhow!("AI 엔진 '{engine}' 이(가) engines.toml 에 없습니다"))?
+        .with_model(model)?;
+    if !is_available(&spec) {
+        anyhow::bail!("AI 엔진 '{engine}' 의 CLI 를 찾을 수 없습니다");
+    }
+    let cwd = state.cfg.data.join("engine-cwd");
+    std::fs::create_dir_all(&cwd)?;
+    Ok(Arc::new(CliModel { spec, cwd }))
+}
+
+/// 스냅샷의 엔진을 지금 이 PC 에서 다시 만들 수 있는지. 지난 실행 목록의 `live` 를 정하는 데 쓴다.
+fn engine_usable(engines: &[nexus_core::engines::EngineSpec], snapshot: &RunSnapshot) -> bool {
+    match snapshot.settings.engine.as_deref() {
+        // 시뮬레이션 에이전트는 엔진 CLI 가 필요 없다.
+        None => snapshot.settings.kind == RunKind::Sop,
+        Some(id) => engines.iter().any(|e| e.id == id && is_available(e)),
+    }
+}
+
+/// 디스크에서 다시 연 실행을 이어서 쓸 수 있게 만든다: 실행 설정 스냅샷으로 SOP 엔진이나 대화 세션을 다시 만들어
+/// 등록한다. 이미 등록돼 있으면 아무것도 하지 않는다. 스냅샷이 없거나 엔진을 쓸 수 없으면 오류이고,
+/// 그 실행은 읽기 전용으로 남는다.
+/// 서버가 꺼지면서 끝나지 못한 실행은 이때 "멈춤"(대화는 "지시 실패")으로 기록을 마무리한다.
+fn ensure_live(state: &Shared, run: &Arc<Run>) -> anyhow::Result<()> {
+    if state.sop_runs.lock().unwrap().contains_key(&run.id) || state.chats.lock().unwrap().contains_key(&run.id) {
+        return Ok(());
+    }
+    let snapshot = RunSnapshot::load(run.dir())?;
+    let settings = snapshot.settings;
+    if settings.sop.id != run.sop_id {
+        anyhow::bail!("실행 설정 스냅샷의 SOP 가 실행 기록과 다릅니다");
+    }
+    let root = &state.cfg.root;
+    let mut config = settings.harness;
+    if run.repo().is_some() {
+        repo::harden(&mut config);
+    }
+    let skills = SkillRegistry::load(root)?;
+    match settings.kind {
+        RunKind::Sop => {
+            let provider: Arc<dyn AgentProvider> = match settings.engine.as_deref() {
+                Some(id) => Arc::new(LlmProvider(cli_model(state, id, settings.model.as_deref())?)),
+                None => Arc::new(SimulatedProvider::new(root)),
+            };
+            let goal = settings.goal.ok_or_else(|| anyhow::anyhow!("실행 설정 스냅샷에 목표가 없습니다"))?;
+            let engine = Arc::new(Engine {
+                harness_name: settings.harness_name,
+                config,
+                skills,
+                provider,
+                pace_ms: state.cfg.pace_ms,
+            });
+            let mut sop_runs = state.sop_runs.lock().unwrap();
+            if !sop_runs.contains_key(&run.id) {
+                run.mark_interrupted(&settings.sop);
+                sop_runs.insert(run.id.clone(), SopRun { engine, sop: settings.sop, goal });
+            }
+        }
+        RunKind::Chat => {
+            let engine = settings.engine.ok_or_else(|| anyhow::anyhow!("실행 설정 스냅샷에 엔진이 없습니다"))?;
+            let model = cli_model(state, &engine, settings.model.as_deref())?;
+            let mut chats = state.chats.lock().unwrap();
+            if !chats.contains_key(&run.id) {
+                let session =
+                    ChatSession::restore(run.clone(), &settings.sop, model, config, skills, &state.cfg.data, settings.brief.as_deref())?;
+                chats.insert(run.id.clone(), session);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 지난 실행 목록(최근 것부터). `live` 는 이어서 쓸 수 있는 실행이다: 이 서버가 아직 기억하고 있거나,
+/// 실행 설정 스냅샷이 남아 있어 다시 만들 수 있다. 대화는 계속 지시할 수 있고, SOP 실행은 중단·재개할 수 있다.
+/// 그 밖의 실행(스냅샷을 남기기 전에 만든 실행, 엔진을 더 쓸 수 없는 실행)은 읽기 전용으로 열린다.
 async fn list_runs(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
-    let data = state.cfg.data.clone();
-    let runs = tokio::task::spawn_blocking(move || history::list(&data, 100))
-        .await
-        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let (data, root) = (state.cfg.data.clone(), state.cfg.root.clone());
+    // 서버가 기억하지 못하는 실행은 실행 설정 스냅샷이 있고 그 엔진을 쓸 수 있으면 이어서 쓸 수 있다.
+    let runs = tokio::task::spawn_blocking(move || {
+        let engines = load_engines(&root).unwrap_or_default();
+        history::list(&data, 100)
+            .into_iter()
+            .map(|run| {
+                let restorable = RunSnapshot::load(&data.join("runs").join(&run.id))
+                    .is_ok_and(|snapshot| engine_usable(&engines, &snapshot));
+                (run, restorable)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let chats = state.chats.lock().unwrap();
     let sops = state.sop_runs.lock().unwrap();
     let runs: Vec<Value> = runs
         .into_iter()
-        .map(|run| {
-            let live = chats.contains_key(&run.id) || sops.contains_key(&run.id);
+        .map(|(mut run, restorable)| {
+            let remembered = chats.contains_key(&run.id) || sops.contains_key(&run.id);
+            // 서버가 꺼지면서 끝나지 못한 실행은 열 때 "멈춤"(대화는 지시 대기)으로 마무리된다. 목록에도 그렇게 보인다.
+            if !remembered && restorable && run.status == "running" {
+                run.status = if run.kind == "sop" { "stopped" } else { "idle" };
+            }
             let mut value = json!(run);
-            value["live"] = json!(live);
+            value["live"] = json!(remembered || restorable);
             value
         })
         .collect();
@@ -316,15 +436,42 @@ async fn resume_run(State(state): State<Shared>, Path(id): Path<String>) -> Resu
     Ok(Json(json!({ "ok": true })))
 }
 
-/// 이 서버가 기억하는 실행을 찾고, 없으면 디스크에 남은 지난 실행을 읽기 전용으로 다시 연다.
+/// 이 서버가 기억하는 실행을 찾고, 없으면 디스크에 남은 지난 실행을 다시 연다.
+/// 실행 설정 스냅샷이 있으면 이어서 쓸 수 있게 되살리고, 없으면 읽기 전용으로 남는다.
 fn find_run(state: &Shared, id: &str) -> Result<Arc<Run>, ApiError> {
-    let mut runs = state.runs.lock().unwrap();
-    if let Some(run) = runs.get(id) {
-        return Ok(run.clone());
-    }
-    let run = Run::open(&state.cfg.data, id).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-    runs.insert(id.to_string(), run.clone());
+    let run = {
+        let mut runs = state.runs.lock().unwrap();
+        if let Some(run) = runs.get(id) {
+            return Ok(run.clone());
+        }
+        let run = Run::open(&state.cfg.data, id).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+        runs.insert(id.to_string(), run.clone());
+        run
+    };
+    // 되살리지 못하면 읽기 전용이다. 사유는 재개하거나 지시할 때 알려 준다.
+    let _ = ensure_live(state, &run);
     Ok(run)
+}
+
+/// 실행을 시작할 때 고정한 설정: 엔진, 모델, 하네스 전문과 그 버전 식별자(해시).
+/// 하네스는 실제로 적용한 규칙이다(저장소를 연결한 실행이면 `.git` 보호 규칙이 더해져 있다).
+async fn run_config(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    let snapshot = RunSnapshot::load(run.dir()).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    let settings = snapshot.settings;
+    let mut harness = settings.harness;
+    if run.repo().is_some() {
+        repo::harden(&mut harness);
+    }
+    Ok(Json(json!({
+        "hash": snapshot.hash,
+        "kind": settings.kind,
+        "engine": settings.engine,
+        "model": settings.model,
+        "harnessName": settings.harness_name,
+        "harness": harness,
+        "sopId": settings.sop.id,
+    })))
 }
 
 async fn run_events(
@@ -512,7 +659,18 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
     let brief = req.brief.as_deref().unwrap_or_default();
     too_long(brief)?;
     let reference = inspect_reference(req.reference_path.as_deref(), &config, &model.media_kinds()).await?;
+    let chosen = config.clone();
     let run = create_run(&state, &sop.id, req.repo_path.as_deref(), &mut config).await?;
+    save_snapshot(&run, RunSettings {
+        kind: RunKind::Chat,
+        engine: Some(req.engine.clone()),
+        model: req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
+        harness_name: harness_name.to_string(),
+        harness: chosen,
+        sop: sop.clone(),
+        goal: None,
+        brief: Some(brief.trim().to_string()).filter(|b| !b.is_empty()),
+    });
     if let Some((folder, prepared)) = &reference {
         run.attach_reference(folder, &prepared.summary());
     }
@@ -531,13 +689,15 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
 }
 
 fn find_chat(state: &Shared, id: &str) -> Result<Arc<ChatSession>, ApiError> {
-    state
-        .chats
-        .lock()
-        .unwrap()
-        .get(id)
-        .cloned()
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "대화를 찾을 수 없습니다"))
+    let lookup = || state.chats.lock().unwrap().get(id).cloned();
+    if let Some(session) = lookup() {
+        return Ok(session);
+    }
+    // 서버가 기억하지 못하는 대화면 실행 설정 스냅샷으로 세션을 다시 만든다.
+    let run = find_run(state, id).map_err(|_| api_error(StatusCode::NOT_FOUND, "대화를 찾을 수 없습니다"))?;
+    ensure_live(state, &run)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("이 대화는 이어서 지시할 수 없습니다: {e:#}")))?;
+    lookup().ok_or_else(|| api_error(StatusCode::NOT_FOUND, "대화를 찾을 수 없습니다"))
 }
 
 #[derive(Deserialize)]
@@ -858,6 +1018,7 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/harness/save", post(harness_save))
         .route("/api/runs", post(start_run).get(list_runs))
         .route("/api/runs/{id}/events", get(run_events))
+        .route("/api/runs/{id}/config", get(run_config))
         .route("/api/runs/{id}/approval", post(approve))
         .route("/api/runs/{id}/stop", post(stop_run))
         .route("/api/runs/{id}/resume", post(resume_run))

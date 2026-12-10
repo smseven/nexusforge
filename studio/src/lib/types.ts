@@ -202,8 +202,26 @@ export interface RunSummary {
   repo?: { source: string; branch: string } | null;
   commits: number;
   workspace: string;
-  /** 서버가 아직 기억하고 있어 이어서 쓸 수 있는지. 아니면 읽기 전용으로 열린다. */
+  /**
+   * 이어서 쓸 수 있는지: 서버가 아직 기억하고 있거나, 실행 설정 스냅샷으로 다시 만들 수 있다.
+   * 아니면 읽기 전용으로 열린다.
+   */
   live: boolean;
+}
+
+/** 실행을 시작할 때 고정한 설정(실행 기록 폴더의 `run.json`). 서버를 다시 시작해도 이 설정으로 이어 간다. */
+export interface RunConfig {
+  /** 설정 내용의 해시. 그 실행에 적용한 설정의 버전 식별자다. */
+  hash: string;
+  kind: 'sop' | 'chat';
+  /** 엔진 id. 시뮬레이션 에이전트면 null */
+  engine: string | null;
+  model: string | null;
+  /** "project"(harness.toml) 또는 "generated"(하네스 생성기 결과) */
+  harnessName: string;
+  /** 실제로 적용한 하네스 규칙 */
+  harness: HarnessConfig;
+  sopId: string;
 }
 
 /** 실행에 연결한 기존 저장소 */

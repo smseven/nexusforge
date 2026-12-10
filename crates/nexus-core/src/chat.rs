@@ -258,7 +258,7 @@ impl ChatSession {
                 "An earlier attempt failed: {reason}. The run was resumed from the unfinished step; fix the cause instead of repeating the same attempt."
             )),
             EventBody::RunStopped { step_id, .. } => Some(format!(
-                "Run stopped by the user during step '{step_id}' and later resumed. Files from that interrupted attempt may be incomplete: read and check them before relying on them."
+                "Run stopped (by the user, or because the server shut down) during step '{step_id}' and later resumed. Files from that interrupted attempt may be incomplete: read and check them before relying on them."
             )),
             _ => None,
         }).collect();
@@ -334,6 +334,81 @@ impl ChatSession {
             reference: Mutex::new(None),
             requested_media: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// 디스크에서 다시 연 대화(`Run::open`)를 이어서 지시할 수 있는 세션으로 되살린다. 서버를 다시 시작한 뒤에 쓴다.
+    /// 엔진·하네스·브리프는 실행 설정 스냅샷의 것을 넘긴다. 나머지는 이벤트 기록에서 되찾는다:
+    /// 지시 수, 붙인 자료, 불러온 스킬, 그리고 사용자와 에이전트가 주고받은 말.
+    /// 행동의 자세한 결과(읽은 파일 내용, 명령 출력)는 기록에 없으므로 되살리지 않고, 그 사실을 에이전트에게 알린다.
+    /// 지시를 처리하던 중에 서버가 꺼졌다면 그 지시를 실패로 마무리해 다음 지시를 받을 수 있게 한다.
+    pub fn restore(
+        run: Arc<Run>,
+        sop: &Sop,
+        model: Arc<dyn ChatModel>,
+        config: HarnessConfig,
+        skills: SkillRegistry,
+        data_root: &Path,
+        brief: Option<&str>,
+    ) -> Result<Arc<Self>> {
+        let session = Self::with_run(run, sop, model, config, skills, data_root)?;
+        session.set_brief(brief.unwrap_or_default());
+        let run = &session.run;
+
+        // 끝나지 못한 지시: 마지막 `chat.user` 의 단계에 `step.completed` 가 없다.
+        let events = run.events();
+        let last_ask = events.iter().rev().find_map(|e| match &e.body {
+            EventBody::ChatUser { step_id, .. } => Some(step_id.clone()),
+            _ => None,
+        });
+        if let Some(sid) = last_ask {
+            let finished = events.iter().any(|e| matches!(&e.body, EventBody::StepCompleted { step_id, .. } if step_id == &sid));
+            if !finished {
+                let ts = run.last_ts();
+                run.emit_at(
+                    EventBody::TurnFailed {
+                        step_id: sid.clone(),
+                        role: session.agent.clone(),
+                        reason: "서버가 다시 시작되어 이 지시는 끝나지 못했습니다. 작업 폴더의 파일이 불완전할 수 있습니다.".into(),
+                    },
+                    ts,
+                );
+                run.emit_at(EventBody::StepCompleted { step_id: sid, role: session.agent.clone() }, ts);
+            }
+        }
+
+        let mut turns = 0u32;
+        for event in run.events() {
+            match event.body {
+                EventBody::ChatUser { text, attachments, .. } => {
+                    turns += 1;
+                    if attachments.is_empty() {
+                        session.remember(format!("USER: {text}"));
+                    } else {
+                        let names: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
+                        session.remember(format!("USER: {text}\n(attached with this message: {})", names.join(", ")));
+                        session.attached.lock().unwrap().extend(attachments);
+                    }
+                }
+                EventBody::AgentMessage { text, .. } => session.remember(format!("ASSISTANT (said to the user): {}", clip(&text, 2_000))),
+                EventBody::TurnFailed { reason, .. } => {
+                    session.remember(format!("HARNESS: That turn ended with an error: {}", clip(&reason, 500)))
+                }
+                EventBody::SkillLoaded { skill, .. } => {
+                    let mut loaded = session.loaded_skills.lock().unwrap();
+                    if session.skills.get(&skill).is_some() && !loaded.contains(&skill) {
+                        loaded.push(skill);
+                    }
+                }
+                _ => {}
+            }
+        }
+        session.turns.store(turns, Ordering::SeqCst);
+        if turns > 0 {
+            session.remember(
+                "HARNESS: This conversation was restored from its log after the server restarted. Only what the user and you said is kept above; the detailed results of earlier actions (file contents, command output) are gone. The workspace files are as you left them: read a file again before you rely on or change it.".into(),
+            );
+        }
+        Ok(session)
     }
 
     /// 이 대화의 프로젝트 브리프를 정한다. 대화 기록이 길어져도 프롬프트에서 빠지지 않는다.

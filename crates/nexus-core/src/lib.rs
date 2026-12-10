@@ -20,5 +20,6 @@ pub mod reference;
 pub mod repo;
 pub mod sandbox;
 pub mod skills;
+pub mod snapshot;
 pub mod sop;
 pub mod templates;

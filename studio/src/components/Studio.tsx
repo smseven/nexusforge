@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, subscribe } from '@/lib/api';
 import { deriveRun, edgeId } from '@/lib/runState';
-import type { Bootstrap, EngineInfo, HarnessConfig, RepoLink, RunEvent, RunSummary, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
+import type { Bootstrap, EngineInfo, HarnessConfig, RepoLink, RunConfig, RunEvent, RunSummary, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
 import { clipLine } from '@/lib/ui';
 
 import { Changes } from './Changes';
@@ -189,7 +189,7 @@ export function Studio() {
   const [checkingSandbox, setCheckingSandbox] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [folderOpen, setFolderOpen] = useState(false);
-  // 지난 실행을 읽기 전용으로 연 상태. 서버가 기억하지 못하는 실행이라 이어서 지시하거나 재개할 수 없다.
+  // 지난 실행을 읽기 전용으로 연 상태. 서버가 기억하지 못하고 실행 설정 스냅샷으로 되살릴 수도 없어, 이어서 지시하거나 재개할 수 없다.
   const [chatArchived, setChatArchived] = useState(false);
   const [sopArchived, setSopArchived] = useState(false);
 
@@ -424,6 +424,19 @@ export function Studio() {
   const sop = mode === 'chat' ? interactiveSop : (boot?.sops.find((s) => s.id === sopId) ?? null);
   const events = mode === 'chat' ? chatEvents : sopEvents;
   const archived = mode === 'chat' ? chatArchived : sopArchived;
+  // 열어 둔 실행을 시작할 때 고정한 설정. 하네스 탭이 지금 적용된 하네스가 아니라 그 실행의 하네스를 보여 준다.
+  const openRunId = mode === 'chat' ? (chat?.id ?? null) : runId;
+  const [runConfig, setRunConfig] = useState<RunConfig | null>(null);
+  useEffect(() => {
+    setRunConfig(null);
+    if (!openRunId) return;
+    let stale = false;
+    // 스냅샷을 남기기 전에 만든 실행에는 없다. 그때는 지금 적용된 하네스를 보여 준다.
+    api.runConfig(openRunId).then((config) => !stale && setRunConfig(config), () => {});
+    return () => {
+      stale = true;
+    };
+  }, [openRunId]);
   const run = useMemo(() => {
     if (!sop) return null;
     const view = deriveRun(sop, events);
@@ -1113,7 +1126,7 @@ export function Studio() {
       <div className="stepper">
         <ElapsedTime events={events} interactive={isChat} frozen={archived} />
         {archived && (
-          <span className="badge-archived" role="status" title="서버가 기억하지 못하는 지난 실행입니다. 기록과 파일을 볼 수 있고 저장소 변경은 커밋할 수 있지만, 이어서 실행하거나 지시할 수는 없습니다.">
+          <span className="badge-archived" role="status" title="실행 설정이 남아 있지 않아(또는 그 엔진을 쓸 수 없어) 이어 갈 수 없는 지난 실행입니다. 기록과 파일을 볼 수 있고 저장소 변경은 커밋할 수 있지만, 이어서 실행하거나 지시할 수는 없습니다.">
             지난 실행 · 읽기 전용
           </span>
         )}
@@ -1279,9 +1292,11 @@ export function Studio() {
           )}
           {tab === 'harness' && (
             <HarnessSummary
-              config={applied?.config ?? boot.harness}
+              config={runConfig?.harness ?? applied?.config ?? boot.harness}
               source={
-                applied
+                runConfig
+                  ? `이 ${isChat ? '대화를' : '실행을'} 시작할 때 고정한 하네스입니다(${runConfig.harnessName === 'project' ? '프로젝트 harness.toml' : '하네스 생성기 설정'} · 설정 버전 ${runConfig.hash}). 서버를 다시 시작해도 이 규칙 그대로 이어집니다.`
+                  : applied
                   ? `하네스 생성기로 만든 설정(${applied.label})입니다. ${isChat ? '새 대화' : '다음 실행'}부터 이 규칙이 적용됩니다.`
                   : '프로젝트의 harness.toml 입니다. 에이전트의 모든 명령과 파일 쓰기가 이 규칙을 통과해야 실행됩니다.'
               }

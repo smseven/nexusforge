@@ -247,6 +247,6 @@ pub enum RunStatus {
     Running,
     Completed,
     Failed,
-    /// 사용자가 멈췄다. 실패와 함께 같은 서버 프로세스 안에서 재개할 수 있다.
+    /// 사용자가 멈췄거나, 서버가 꺼지면서 끝나지 못했다. 실패와 함께 재개할 수 있다.
     Stopped,
 }
