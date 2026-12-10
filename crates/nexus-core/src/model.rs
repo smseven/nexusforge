@@ -214,7 +214,15 @@ pub enum EventBody {
     RepoAttached { source: String, base: String, base_branch: Option<String>, branch: String, dirty: usize },
     /// 사람의 요청으로 작업 폴더의 변경을 커밋해 원본 저장소의 `branch` 에 올렸다.
     #[serde(rename = "repo.committed", rename_all = "camelCase")]
-    RepoCommitted { branch: String, commit: String, files: usize, message: String },
+    /// `secrets` 는 커밋할 변경에 있던 시크릿 경고 가운데 사람이 확인하고 넘어간 수다(없었으면 싣지 않는다).
+    RepoCommitted {
+        branch: String,
+        commit: String,
+        files: usize,
+        message: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        secrets: usize,
+    },
     /// 참조 문서 폴더 `folder` 를 이 실행에 연결했다. `always` 는 매번 싣는 문서, `on_demand` 는 필요할 때 읽는
     /// 문서 수, `demoted` 는 `항상` 폴더에 있지만 한도 때문에 필요 시 참조로 옮긴 문서다. 내용은 싣지 않는다.
     #[serde(rename = "reference.attached", rename_all = "camelCase")]
@@ -229,6 +237,10 @@ pub enum EventBody {
     /// 에이전트가 참조 문서 `path` 를 읽었다(문서 폴더 기준 상대 경로). 내용은 싣지 않는다.
     #[serde(rename = "reference.read", rename_all = "camelCase")]
     ReferenceRead { step_id: String, role: String, path: String },
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

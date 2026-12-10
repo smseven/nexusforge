@@ -187,10 +187,10 @@ async fn agent_edits_the_checkout_and_only_a_human_commit_reaches_the_branch() {
     assert_eq!(git(&source, &["branch", "--list", "nexus/*"]), "");
 
     // 확인한 내용과 다르면 커밋하지 않는다.
-    assert!(link.commit(&workspace, "sub 추가", "0000").unwrap_err().to_string().contains("다시 확인"));
-    assert!(link.commit(&workspace, "  ", &changes.tree).is_err());
+    assert!(link.commit(&workspace, "sub 추가", "0000", false).unwrap_err().to_string().contains("다시 확인"));
+    assert!(link.commit(&workspace, "  ", &changes.tree, false).is_err());
 
-    let done = link.commit(&workspace, "sub 함수 추가", &changes.tree).unwrap();
+    let done = link.commit(&workspace, "sub 함수 추가", &changes.tree, false).unwrap();
     assert_eq!((done.branch.as_str(), done.files), (link.branch.as_str(), 2));
     assert_eq!(git(&source, &["rev-parse", &link.branch]), done.commit);
     assert_eq!(git(&source, &["log", "-1", "--format=%s", &link.branch]), "sub 함수 추가");
@@ -203,12 +203,12 @@ async fn agent_edits_the_checkout_and_only_a_human_commit_reaches_the_branch() {
 
     let after = link.changes(&workspace).unwrap();
     assert!(after.files.is_empty() && after.committed);
-    assert!(link.commit(&workspace, "again", &after.tree).unwrap_err().to_string().contains("커밋할 변경이 없습니다"));
+    assert!(link.commit(&workspace, "again", &after.tree, false).unwrap_err().to_string().contains("커밋할 변경이 없습니다"));
 
     // 이어서 한 작업은 같은 브랜치에 쌓인다.
     write(&workspace, "src/mul.mjs", "export const mul = (a, b) => a * b;\n");
     let next = link.changes(&workspace).unwrap();
-    let second = link.commit(&workspace, "mul 추가", &next.tree).unwrap();
+    let second = link.commit(&workspace, "mul 추가", &next.tree, false).unwrap();
     assert_eq!(git(&source, &["rev-parse", &link.branch]), second.commit);
     assert_eq!(git(&source, &["rev-parse", &format!("{}~1", link.branch)]), done.commit);
 
@@ -221,7 +221,7 @@ async fn agent_edits_the_checkout_and_only_a_human_commit_reaches_the_branch() {
     assert_eq!((relink.branch.as_str(), relink.base.as_str()), (link.branch.as_str(), head.as_str()));
     let pending = relink.changes(&reopened.workspace()).unwrap();
     assert_eq!(pending.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["src/pow.mjs"]);
-    let later = relink.commit(&reopened.workspace(), "pow 추가", &pending.tree).unwrap();
+    let later = relink.commit(&reopened.workspace(), "pow 추가", &pending.tree, false).unwrap();
     assert_eq!(git(&source, &["rev-parse", &link.branch]), later.commit);
     assert!(!source.join("hook-ran").exists(), "다시 연 실행에서도 저장소의 훅을 실행하지 않는다");
     // 다시 열어도 기록에는 아무것도 덧붙이지 않는다.
@@ -245,7 +245,7 @@ async fn agent_edits_the_checkout_and_only_a_human_commit_reaches_the_branch() {
     git(&source, &["branch", "-f", &link.branch, "HEAD"]);
     write(&workspace, "src/div.mjs", "export const div = (a, b) => a / b;\n");
     let third = link.changes(&workspace).unwrap();
-    let err = link.commit(&workspace, "div 추가", &third.tree).unwrap_err().to_string();
+    let err = link.commit(&workspace, "div 추가", &third.tree, false).unwrap_err().to_string();
     assert!(err.contains("덮어쓰지 않았습니다"), "{err}");
     assert_eq!(git(&source, &["log", "-1", "--format=%s", &link.branch]), "elsewhere");
 }

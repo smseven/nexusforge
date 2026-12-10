@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { resolve, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
@@ -222,8 +223,84 @@ try {
   assert(git('show', `${sopBranch}:src/math.mjs`).includes('subtract'));
   assert(!git('show', `${sopBranch}:src/math.mjs`).includes('multiply'), '두 실행은 서로의 변경을 보지 않는다');
   assertSourceUntouched();
+
+  // 3) 커밋 전 시크릿 재스캔: 실행한 명령이 만든 파일처럼, 가드레일을 거치지 않고 작업 폴더에 생긴 파일.
+  const api = (path, body) => fetch(`http://127.0.0.1:4779${path}`, body === undefined ? undefined : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const listRuns = async () => (await (await api('/api/runs')).json()).runs;
+  const sopRun = (await listRuns()).find((r) => r.kind === 'sop');
+  const chatRun = (await listRuns()).find((r) => r.kind === 'chat');
+  const workspaceOf = (run) => join(fixture, 'data', 'runs', run.id, 'workspace');
+  await writeFile(join(workspaceOf(sopRun), 'src', 'local-config.mjs'), 'export const region = "kr";\nexport const apiKey = "abcdefgh12345678";\n');
+  await tab(/^변경/).click();
+  const warning = page.locator('.secret-warning');
+  await warning.waitFor();
+  assert((await warning.textContent()).includes('1곳') && (await warning.textContent()).includes('src/local-config.mjs:2'));
+  assert(!(await warning.textContent()).includes('abcdefgh12345678'), '경고 목록에 값 자체는 싣지 않는다');
+  const commitButton = page.getByRole('button', { name: '브랜치에 커밋', exact: true });
+  assert(await commitButton.isDisabled(), '확인 표시 전에는 커밋할 수 없다');
+  // 화면을 거치지 않고 요청해도 서버가 거절한다.
+  const pending = (await (await api(`/api/runs/${sopRun.id}/changes`)).json()).changes;
+  assert.deepEqual(pending.secrets, [{ path: 'src/local-config.mjs', line: 2, kind: 'hardcoded_secret' }]);
+  const sopTip = git('rev-parse', sopBranch);
+  const refusedCommit = await api(`/api/runs/${sopRun.id}/commit`, { message: 'config', tree: pending.tree });
+  assert.equal(refusedCommit.status, 409);
+  assert((await refusedCommit.json()).error.includes('시크릿으로 보이는 값'));
+  assert.equal(git('rev-parse', sopBranch), sopTip, '거절된 커밋은 브랜치를 바꾸지 않는다');
+  await page.screenshot({ path: '.nexus/repo-secret-warning.png', fullPage: true });
+  await warning.getByRole('checkbox').check();
+  await page.getByLabel('커밋 메시지').fill('로컬 설정 추가');
+  await commitButton.click();
+  await warning.waitFor({ state: 'detached', timeout: 30_000 });
+  assert.notEqual(git('rev-parse', sopBranch), sopTip, '확인 표시를 하면 커밋된다');
+  assert.equal(git('rev-parse', `${sopBranch}~1`), sopTip);
+  await tab(/^타임라인/).click();
+  await page.locator('.tl-row', { hasText: '시크릿 경고 1곳을 사람이 확인함' }).waitFor();
+  assertSourceUntouched();
+
+  // 4) 지난 실행 삭제: 화면에 열려 있는 실행은 지울 수 없고, 커밋하지 않은 변경이 있으면 한 번 더 묻는다.
+  const worktreeCount = () => execFileSync('git', ['-C', sample, 'worktree', 'list'], { encoding: 'utf8' }).trim().split('\n').length;
+  assert.equal(worktreeCount(), 3, '원본과 두 실행의 작업 폴더');
+  await writeFile(join(workspaceOf(chatRun), 'scratch.txt'), 'not committed\n');
+  await page.getByRole('button', { name: '지난 실행', exact: true }).click();
+  const historyDialog = page.getByRole('dialog', { name: '지난 실행' });
+  const chatRow = historyDialog.locator('.history-list li', { hasText: 'multiply' });
+  await chatRow.waitFor();
+  assert(await chatRow.getByRole('button', { name: /삭제$/ }).isDisabled(), '대화 모드에 열려 있는 실행은 지울 수 없다');
+  assert(await historyDialog.locator('.history-list li', { hasText: 'subtract' }).getByRole('button', { name: /삭제$/ }).isDisabled());
+  await page.keyboard.press('Escape');
+  await historyDialog.waitFor({ state: 'detached' });
+  // 대화 모드에서 새 대화를 시작해 그 실행을 놓는다(커밋하지 않은 변경이 있어 먼저 묻는다).
+  await page.getByRole('tab', { name: '대화형 개발', exact: true }).click();
+  await page.getByRole('button', { name: '새 대화', exact: true }).click();
+  await ask.getByRole('button', { name: '두고 새 대화 시작', exact: true }).click();
+  await page.locator('.bubble-user').waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: '지난 실행', exact: true }).click();
+  await chatRow.waitFor();
+  await chatRow.getByRole('button', { name: /삭제$/ }).click();
+  const confirmDelete = chatRow.getByRole('alertdialog', { name: '실행 삭제' });
+  assert((await confirmDelete.textContent()).includes('되돌릴 수 없습니다') && (await confirmDelete.textContent()).includes(chatBranch));
+  await confirmDelete.getByRole('button', { name: '취소', exact: true }).click();
+  assert.equal(await chatRow.count(), 1, '취소하면 그대로 남는다');
+  await chatRow.getByRole('button', { name: /삭제$/ }).click();
+  await confirmDelete.getByRole('button', { name: '지우기', exact: true }).click();
+  // 커밋하지 않은 변경이 있어 서버가 지우지 않고 개수를 알려 준다.
+  await confirmDelete.getByRole('button', { name: '변경까지 지우기', exact: true }).waitFor();
+  assert((await confirmDelete.textContent()).includes('커밋하지 않은 변경이 1개'));
+  assert(existsSync(join(fixture, 'data', 'runs', chatRun.id)), '확인받기 전에는 지우지 않는다');
+  await page.screenshot({ path: '.nexus/repo-delete-confirm.png', fullPage: true });
+  await confirmDelete.getByRole('button', { name: '변경까지 지우기', exact: true }).click();
+  await chatRow.waitFor({ state: 'detached', timeout: 30_000 });
+  assert((await historyDialog.locator('[role=status]').textContent()).includes(chatBranch), '결과 브랜치가 남아 있다고 알려 준다');
+  assert(!existsSync(join(fixture, 'data', 'runs', chatRun.id)), '기록 폴더가 사라진다');
+  assert.equal(worktreeCount(), 2, '그 실행의 worktree 만 사라진다');
+  assert(branches().includes(chatBranch) && branches().includes(sopBranch), '결과 브랜치는 지우지 않는다');
+  assert(git('show', `${chatBranch}:src/math.mjs`).includes('multiply'));
+  assert.equal((await listRuns()).some((r) => r.id === chatRun.id), false);
+  assert.equal((await api(`/api/runs/${chatRun.id}/delete`, {})).status, 404, '지운 실행은 더 찾을 수 없다');
+  assert.equal((await api('/api/runs/..%2F..%2Fharness/delete', {})).status, 404, '실행 id 가 아닌 값은 경로로 쓰지 않는다');
+  assertSourceUntouched();
   assert.deepEqual(errors, []);
-  console.log(`PASS: existing repository in chat and SOP (${runtime}); reviewed diff, human commit to ${chatBranch} and ${sopBranch}; source branch and working tree untouched; no browser errors.`);
+  console.log(`PASS: existing repository in chat and SOP (${runtime}); reviewed diff, human commit to ${chatBranch} and ${sopBranch}; a secret-looking value blocks the commit until a human reviews it; a past run is deleted with its worktree while its result branch stays; source branch and working tree untouched; no browser errors.`);
 } finally {
   await browser?.close();
   server.kill();

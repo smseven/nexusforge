@@ -188,6 +188,20 @@ impl Run {
         }
     }
 
+    /// 이 실행의 기록을 통째로 지운다: 감사 로그, 작업 폴더, 체크포인트, 붙인 자료, 실행 설정 스냅샷.
+    /// 저장소를 연결한 실행이면 작업 폴더를 원본 저장소의 worktree 에서 먼저 떼어 낸다. 결과 브랜치는 남긴다.
+    /// 되돌릴 수 없다. 사람이 요청했을 때만, 진행 중이 아닌 실행에 부른다.
+    pub fn remove(&self) -> anyhow::Result<()> {
+        if let Some(repo) = &self.repo {
+            repo.detach(&self.workspace())?;
+        }
+        if self.dir.exists() {
+            std::fs::remove_dir_all(&self.dir)
+                .map_err(|e| anyhow::anyhow!("실행 기록 폴더를 지우지 못했습니다({}): {e}", self.dir.display()))?;
+        }
+        Ok(())
+    }
+
     /// 이 실행의 기록 폴더 (작업공간, 체크포인트, 감사 로그의 부모)
     pub fn dir(&self) -> &Path {
         &self.dir

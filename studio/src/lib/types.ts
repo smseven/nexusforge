@@ -255,13 +255,27 @@ export interface RepoChanges {
     tree: string;
     head: string;
     committed: boolean;
+    /** 커밋할 변경에서 새로 들어온 줄 가운데 시크릿으로 보이는 곳(앞에서 50개까지). 값은 싣지 않는다. */
+    secrets: SecretFinding[];
+    secretsTotal: number;
   };
+}
+
+/** 커밋할 변경에서 시크릿으로 보이는 한 줄 */
+export interface SecretFinding {
+  path: string;
+  /** 바뀐 뒤 파일에서의 줄 번호 */
+  line: number;
+  /** 걸린 패턴: aws_access_key, api_key, private_key, hardcoded_secret */
+  kind: string;
 }
 
 export interface Committed {
   branch: string;
   commit: string;
   files: number;
+  /** 사람이 확인하고 넘어간 시크릿 경고 수 */
+  secrets: number;
 }
 
 export interface Bootstrap {
@@ -344,7 +358,7 @@ export type RunEventBody =
       skippedMore: number;
     }
   | { type: 'reference.read'; stepId: string; role: string; path: string }
-  | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string };
+  | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string; secrets?: number };
 
 export type RunEvent = RunEventBody & { seq: number; ts: number; runId: string };
 

@@ -1340,7 +1340,7 @@ export function Studio() {
         />
       )}
       {historyOpen && (
-        <History sops={boot.sops} currentId={activeRunId} onOpen={openRun} onClose={() => setHistoryOpen(false)} />
+        <History sops={boot.sops} currentId={activeRunId} openIds={[chat?.id, runId].filter((id): id is string => !!id)} onOpen={openRun} onClose={() => setHistoryOpen(false)} />
       )}
       {briefOpen && (
         <ProjectBrief

@@ -33,19 +33,52 @@ function statusOf(run: RunSummary): { label: string; tone: string } {
 export function History({
   sops,
   currentId,
+  openIds,
   onOpen,
   onClose,
 }: {
   sops: Sop[];
   /** 지금 화면에 열려 있는 실행 */
   currentId: string | null;
+  /** 화면이 붙들고 있는 실행(보고 있지 않은 모드의 것까지). 이 실행들은 지울 수 없다. */
+  openIds: string[];
   onOpen: (run: RunSummary) => void;
   onClose: () => void;
 }) {
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  // 삭제를 확인받는 중인 실행. `uncommitted` 는 함께 사라질 커밋하지 않은 변경 수(서버가 알려 준 뒤에 채운다).
+  const [confirming, setConfirming] = useState<{ id: string; uncommitted: number } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   useEscape(onClose);
+
+  const remove = async (run: RunSummary, discardChanges: boolean) => {
+    setDeleting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await api.deleteRun(run.id, discardChanges);
+      if (!result.ok) {
+        // 커밋하지 않은 변경이 있다. 한 번 더 확인받는다.
+        setConfirming({ id: run.id, uncommitted: result.uncommitted });
+        return;
+      }
+      setConfirming(null);
+      setRuns((list) => (list ?? []).filter((r) => r.id !== run.id));
+      setNotice(
+        result.branch && run.commits > 0
+          ? `지웠습니다. 결과 브랜치 ${result.branch} 와 그 커밋은 원본 저장소에 남아 있습니다.`
+          : '지웠습니다.',
+      );
+    } catch (e) {
+      setConfirming(null);
+      setError((e as Error).message);
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   useEffect(() => {
     api
@@ -67,7 +100,7 @@ export function History({
           <div>
             <h2>지난 실행</h2>
             <p>
-              열면 기록과 파일을 다시 볼 수 있고, 저장소를 연결한 실행은 남은 변경을 커밋할 수 있습니다. 서버가 아직 기억하는 실행은 이어서 쓸 수 있고, 그 밖의 실행은 읽기 전용으로 열립니다.
+              열면 기록과 파일을 다시 볼 수 있고, 저장소를 연결한 실행은 남은 변경을 커밋할 수 있습니다. 이어서 쓸 수 없는 실행은 읽기 전용으로 열립니다. 필요 없는 실행은 지울 수 있습니다.
             </p>
           </div>
           <button className="btn btn-ghost" onClick={onClose} aria-label="닫기">
@@ -77,6 +110,7 @@ export function History({
 
         <div className="history">
           {error && <p className="msg-bad">{error}</p>}
+          {notice && <p className="panel-note" role="status">{notice}</p>}
           {runs === null && !error && <p className="panel-note">기록을 읽는 중…</p>}
           {runs !== null && runs.length === 0 && <p className="panel-note">아직 실행한 기록이 없습니다.</p>}
           {runs !== null && runs.length > 6 && (
@@ -94,6 +128,8 @@ export function History({
             {shown.map((r) => {
               const status = statusOf(r);
               const current = r.id === currentId;
+              const held = openIds.includes(r.id);
+              const asking = confirming?.id === r.id ? confirming : null;
               return (
                 <li key={r.id} className={current ? 'is-current' : ''}>
                   <div className="history-main">
@@ -116,6 +152,31 @@ export function History({
                   <button className="btn" onClick={() => onOpen(r)} disabled={current} aria-label={`${r.title} 열기`}>
                     {current ? '열려 있음' : '열기'}
                   </button>
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() => setConfirming({ id: r.id, uncommitted: 0 })}
+                    disabled={held || deleting || asking !== null}
+                    aria-label={`${r.title} 삭제`}
+                    title={held ? '화면에 열려 있는 실행은 지울 수 없습니다. 새 대화나 새 실행을 시작한 뒤에 지우세요.' : '이 실행의 기록과 작업 폴더를 지웁니다.'}
+                  >
+                    삭제
+                  </button>
+                  {asking && (
+                    <div className="history-confirm" role="alertdialog" aria-label="실행 삭제">
+                      <span>
+                        {asking.uncommitted > 0
+                          ? `커밋하지 않은 변경이 ${asking.uncommitted}개 있습니다. 지우면 함께 사라집니다.`
+                          : '기록, 작업 폴더, 붙인 자료를 지웁니다. 되돌릴 수 없습니다.'}
+                        {r.repo && ` 결과 브랜치 ${r.repo.branch} 는 지우지 않습니다.`}
+                      </span>
+                      <button className="btn btn-danger" onClick={() => void remove(r, asking.uncommitted > 0)} disabled={deleting}>
+                        {deleting ? '지우는 중…' : asking.uncommitted > 0 ? '변경까지 지우기' : '지우기'}
+                      </button>
+                      <button className="btn" onClick={() => setConfirming(null)} disabled={deleting}>
+                        취소
+                      </button>
+                    </div>
+                  )}
                 </li>
               );
             })}

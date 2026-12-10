@@ -866,10 +866,14 @@ async fn run_changes(State(state): State<Shared>, Path(id): Path<String>) -> Res
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CommitRequest {
     message: String,
     /// 사람이 확인한 변경의 식별자(`changes.tree`). 그 뒤에 작업 폴더가 바뀌었으면 커밋하지 않는다.
     tree: String,
+    /// 변경에 시크릿으로 보이는 값이 있을 때, 사람이 확인하고 커밋하기로 했는지. 없으면 그런 변경은 커밋하지 않는다.
+    #[serde(default)]
+    secrets_reviewed: bool,
 }
 
 /// 사람이 확인한 변경을 커밋해 원본 저장소의 결과 브랜치에 올린다. 에이전트는 이 경로를 부를 수 없다.
@@ -887,7 +891,7 @@ async fn run_commit(
     let message = req.message.trim().to_string();
     let done = {
         let message = message.clone();
-        tokio::task::spawn_blocking(move || link.commit(&workspace, &message, &req.tree))
+        tokio::task::spawn_blocking(move || link.commit(&workspace, &message, &req.tree, req.secrets_reviewed))
             .await
             .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
             .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?
@@ -897,8 +901,61 @@ async fn run_commit(
         commit: done.commit.clone(),
         files: done.files,
         message,
+        secrets: done.secrets,
     });
     Ok(Json(json!(done)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DeleteRequest {
+    /// 저장소를 연결한 실행에 커밋하지 않은 변경이 있어도 지운다. 사람이 확인했을 때만 보낸다.
+    #[serde(default)]
+    discard_changes: bool,
+}
+
+/// 실행의 기록과 작업 폴더를 지운다. 사람이 지난 실행 목록에서 요청했을 때만 부른다.
+/// 진행 중인 실행은 지우지 않는다. 저장소를 연결한 실행에 커밋하지 않은 변경이 있으면 `discardChanges` 없이는 지우지 않는다.
+/// 작업 폴더는 원본 저장소의 worktree 에서 떼어 내고, 결과 브랜치(`nexus/<실행 id>`)는 남긴다.
+async fn run_delete(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<DeleteRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    if run_busy(&state, &run) {
+        return Err(api_error(StatusCode::CONFLICT, "진행 중인 실행은 지울 수 없습니다. 먼저 중단하세요"));
+    }
+    let branch = run.repo().map(|link| link.branch.clone());
+    if let (Some(link), false) = (run.repo().cloned(), req.discard_changes) {
+        let workspace = run.workspace();
+        // 작업 폴더가 이미 없거나 읽을 수 없으면 잃을 변경도 없다.
+        let pending = tokio::task::spawn_blocking(move || link.changes(&workspace).map(|c| c.files.len()).unwrap_or(0))
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if pending > 0 {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("커밋하지 않은 변경이 {pending}개 있습니다. 지우면 함께 사라집니다"),
+                    "uncommitted": pending,
+                })),
+            ));
+        }
+    }
+    // 지우는 동안 새 지시나 재개가 시작되지 않게, 먼저 서버의 기억에서 뺀다.
+    state.chats.lock().unwrap().remove(&id);
+    state.sop_runs.lock().unwrap().remove(&id);
+    state.runs.lock().unwrap().remove(&id);
+    if run_busy(&state, &run) {
+        return Err(api_error(StatusCode::CONFLICT, "진행 중인 실행은 지울 수 없습니다. 먼저 중단하세요"));
+    }
+    let removed = {
+        let run = run.clone();
+        tokio::task::spawn_blocking(move || run.remove()).await.map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    };
+    removed.map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true, "branch": branch })))
 }
 
 /// 장기 메모리 목록
@@ -1027,6 +1084,7 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/runs/{id}/attachment", get(run_attachment))
         .route("/api/runs/{id}/changes", get(run_changes))
         .route("/api/runs/{id}/commit", post(run_commit))
+        .route("/api/runs/{id}/delete", post(run_delete))
         .route("/api/memory", get(memory_list))
         .route("/api/memory/{id}/delete", post(memory_delete))
         .route("/api/insights", get(insights_get))

@@ -56,8 +56,24 @@ export const api = {
       model,
     }),
   changes: (runId: string) => request<RepoChanges>(`/api/runs/${runId}/changes`),
-  commit: (runId: string, message: string, tree: string) =>
-    request<Committed>(`/api/runs/${runId}/commit`, { message, tree }),
+  /** `secretsReviewed` 는 변경에 시크릿 경고가 있을 때, 사람이 확인하고 커밋하기로 했다는 표시다. */
+  commit: (runId: string, message: string, tree: string, secretsReviewed = false) =>
+    request<Committed>(`/api/runs/${runId}/commit`, { message, tree, secretsReviewed }),
+  /**
+   * 실행의 기록과 작업 폴더를 지운다. 저장소를 연결한 실행에 커밋하지 않은 변경이 있으면 지우지 않고
+   * 그 개수(`uncommitted`)를 돌려준다. 확인을 받은 뒤 `discardChanges` 로 다시 부른다.
+   */
+  deleteRun: async (runId: string, discardChanges = false): Promise<{ ok: true; branch: string | null } | { ok: false; uncommitted: number }> => {
+    const res = await fetch(`${BASE}/api/runs/${runId}/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ discardChanges }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { error?: string; uncommitted?: number; branch?: string | null };
+    if (res.ok) return { ok: true, branch: data.branch ?? null };
+    if (res.status === 409 && typeof data.uncommitted === 'number') return { ok: false, uncommitted: data.uncommitted };
+    throw new Error(data.error ?? `요청이 실패했습니다 (${res.status})`);
+  },
   /** 지시를 보낸다. `attachments` 의 `data` 는 base64(또는 data URL)다. */
   sendMessage: (sessionId: string, text: string, attachments: { name: string; data: string }[] = []) =>
     request<{ ok: boolean }>(`/api/chat/${sessionId}/messages`, { text, attachments }),

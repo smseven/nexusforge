@@ -2412,6 +2412,63 @@ select:focus-visible,
 .changes-warn {
   color: var(--amber);
 }
+/* 커밋 전 시크릿 경고: 확인 표시를 해야 커밋할 수 있다 */
+.secret-warning {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--red-soft);
+  background: var(--warn-bg);
+  font-size: 12.5px;
+}
+.secret-warning b {
+  color: var(--red-soft);
+}
+.secret-warning p {
+  margin: 0;
+  color: var(--text-2);
+}
+.secret-warning ul {
+  margin: 0;
+  padding-left: 18px;
+  max-height: 160px;
+  overflow: auto;
+}
+.secret-warning code {
+  overflow-wrap: anywhere;
+}
+.secret-warning label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.btn-danger {
+  border-color: var(--red-soft);
+  color: var(--red-soft);
+}
+/* 지난 실행 삭제 확인: 그 줄 아래에 한 줄로 펼친다 */
+.history-list li {
+  flex-wrap: wrap;
+}
+.history-confirm {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.history-confirm span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .changes-done {
   display: flex;
   flex-direction: column;

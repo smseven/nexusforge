@@ -6,6 +6,12 @@ import { api } from '@/lib/api';
 import type { RepoChanges } from '@/lib/types';
 
 const STATUS_LABEL: Record<string, string> = { A: '추가', M: '수정', D: '삭제', T: '종류 변경' };
+const SECRET_LABEL: Record<string, string> = {
+  aws_access_key: 'AWS 액세스 키',
+  api_key: 'API 키',
+  private_key: '개인 키',
+  hardcoded_secret: '코드에 적힌 비밀값',
+};
 
 function diffLineClass(line: string): string {
   if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ')) return 'df-meta';
@@ -38,6 +44,8 @@ export function Changes({
   const [committing, setCommitting] = useState(false);
   const [reload, setReload] = useState(0);
   const [copied, setCopied] = useState(false);
+  // 시크릿 경고를 확인했다는 표시. 확인한 내용(tree)이 바뀌면 다시 확인해야 한다.
+  const [reviewedTree, setReviewedTree] = useState<string | null>(null);
 
   useEffect(() => {
     let stale = false;
@@ -59,7 +67,7 @@ export function Changes({
     setCommitting(true);
     setError(null);
     try {
-      await api.commit(runId, message.trim() || defaultMessage, data.changes.tree);
+      await api.commit(runId, message.trim() || defaultMessage, data.changes.tree, reviewedTree === data.changes.tree);
       setMessage('');
     } catch (e) {
       setError((e as Error).message);
@@ -76,6 +84,8 @@ export function Changes({
   const { repo, changes } = data;
   const working = busy || data.busy;
   const last = commits[commits.length - 1];
+  const secretsReviewed = reviewedTree === changes.tree;
+  const needsReview = changes.secretsTotal > 0 && !secretsReviewed;
 
   return (
     <div className="files changes">
@@ -144,6 +154,31 @@ export function Changes({
             ))}
           </pre>
           {changes.truncated && <p className="panel-note">변경이 커서 앞부분만 표시했습니다. 커밋에는 전체가 들어갑니다.</p>}
+          {changes.secretsTotal > 0 && (
+            <div className="secret-warning" role="alert">
+              <b>시크릿으로 보이는 값이 {changes.secretsTotal}곳 있습니다</b>
+              <p>
+                에이전트가 쓴 파일은 쓸 때 검사하지만, 실행한 명령이 만든 파일은 여기서 처음 검사합니다. 커밋하면 저장소 기록에 남으니, 실제 비밀값이면 지우고 환경 변수로 옮기세요.
+              </p>
+              <ul>
+                {changes.secrets.map((s) => (
+                  <li key={`${s.path}:${s.line}`}>
+                    <code>{s.path}:{s.line}</code> {SECRET_LABEL[s.kind] ?? s.kind}
+                  </li>
+                ))}
+                {changes.secretsTotal > changes.secrets.length && <li>그 밖에 {changes.secretsTotal - changes.secrets.length}곳</li>}
+              </ul>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={secretsReviewed}
+                  onChange={(e) => setReviewedTree(e.target.checked ? changes.tree : null)}
+                  disabled={working || committing}
+                />
+                위 값을 확인했고, 실제 비밀값이 아니므로 커밋합니다
+              </label>
+            </div>
+          )}
           <div className="commit-form">
             <input
               className="goal"
@@ -156,8 +191,14 @@ export function Changes({
             <button
               className="btn btn-primary"
               onClick={commit}
-              disabled={working || committing || !(message.trim() || defaultMessage)}
-              title={working ? '에이전트가 작업을 끝낸 뒤에 커밋할 수 있습니다.' : `원본 저장소의 ${repo.branch} 브랜치에 커밋합니다.`}
+              disabled={working || committing || needsReview || !(message.trim() || defaultMessage)}
+              title={
+                working
+                  ? '에이전트가 작업을 끝낸 뒤에 커밋할 수 있습니다.'
+                  : needsReview
+                    ? '시크릿으로 보이는 값을 확인한 뒤에 커밋할 수 있습니다.'
+                    : `원본 저장소의 ${repo.branch} 브랜치에 커밋합니다.`
+              }
             >
               {committing ? '커밋하는 중…' : '브랜치에 커밋'}
             </button>

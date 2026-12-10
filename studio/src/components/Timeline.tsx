@@ -239,6 +239,7 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
           <b>{e.message.split(/\r?\n/)[0]}</b>
           <small>
             {e.branch} · {e.commit.slice(0, 12)} · 파일 {e.files}개
+            {e.secrets ? ` · 시크릿 경고 ${e.secrets}곳을 사람이 확인함` : ''}
           </small>
         </Row>
       );

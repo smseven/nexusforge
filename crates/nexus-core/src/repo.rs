@@ -19,6 +19,9 @@ use crate::config::HarnessConfig;
 /// 화면에 싣는 diff 의 최대 크기(바이트)
 const DIFF_LIMIT: usize = 200_000;
 
+/// 화면에 싣는 시크릿 경고의 최대 개수. 전체 개수는 따로 알려 준다.
+const SECRET_LIMIT: usize = 50;
+
 /// 저장소를 연결한 실행에서 에이전트가 쓸 수 없는 git 명령. 커밋과 브랜치 조작은 하네스만 한다.
 const AGENT_BLOCKED_GIT: [&str; 14] = [
     "git commit",
@@ -76,6 +79,21 @@ pub struct Changes {
     pub head: String,
     /// 이 실행에서 이미 커밋한 것이 있는지
     pub committed: bool,
+    /// 커밋할 변경에서 새로 들어온 줄 가운데 시크릿으로 보이는 곳(앞에서 `SECRET_LIMIT` 개까지).
+    /// 하나라도 있으면 사람이 확인했다고 표시해야 커밋할 수 있다.
+    pub secrets: Vec<SecretFinding>,
+    /// 시크릿으로 보이는 곳의 전체 개수
+    pub secrets_total: usize,
+}
+
+/// 커밋할 변경에서 시크릿으로 보이는 한 줄. 값 자체는 싣지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecretFinding {
+    pub path: String,
+    /// 바뀐 뒤 파일에서의 줄 번호(1부터)
+    pub line: usize,
+    /// 걸린 패턴의 이름(`guardrails::scan_secrets`)
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +101,45 @@ pub struct Committed {
     pub branch: String,
     pub commit: String,
     pub files: usize,
+    /// 사람이 확인하고 넘어간 시크릿 경고 수. 경고가 없었으면 0.
+    pub secrets: usize,
+}
+
+/// 문맥 없는(`-U0`) diff 에서 새로 들어온 줄만 시크릿 스캔한다. 원래 있던 줄은 보지 않는다.
+fn scan_added_lines(diff: &str) -> Vec<SecretFinding> {
+    let mut found = Vec::new();
+    let mut path: Option<String> = None;
+    let mut in_hunk = false;
+    let mut line_no = 0usize;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            path = None;
+            in_hunk = false;
+        } else if !in_hunk && line.starts_with("+++ ") {
+            // 삭제된 파일은 `/dev/null` 이다. 특수 문자가 든 경로는 따옴표로 감싸 나온다.
+            let target = line[4..].trim_end_matches('\t').trim_matches('"');
+            path = target.strip_prefix("b/").map(String::from);
+        } else if line.starts_with("@@ ") {
+            // @@ -a,b +c,d @@
+            in_hunk = true;
+            line_no = line
+                .split(' ')
+                .find(|part| part.starts_with('+'))
+                .and_then(|part| part[1..].split(',').next())
+                .and_then(|start| start.parse().ok())
+                .unwrap_or(1);
+        } else if in_hunk {
+            if let Some(added) = line.strip_prefix('+') {
+                if let (Some(path), Some((_, kind))) = (&path, crate::guardrails::scan_secrets(added).first()) {
+                    found.push(SecretFinding { path: path.clone(), line: line_no, kind: kind.to_string() });
+                }
+                line_no += 1;
+            } else if line.starts_with(' ') {
+                line_no += 1;
+            }
+        }
+    }
+    found
 }
 
 fn git(dir: &Path, hooks_off: Option<&Path>) -> Command {
@@ -267,11 +324,48 @@ impl RepoLink {
             .collect())
     }
 
+    /// 스테이징된 변경(커밋할 내용)에서 새로 들어온 줄의 시크릿 경고.
+    /// 에이전트의 쓰기는 가드레일이 스캔하지만, 실행한 명령이 만들어 낸 파일은 여기서 처음 걸러진다.
+    fn staged_secrets(&self, workspace: &Path) -> Result<Vec<SecretFinding>> {
+        let mut cmd = self.git(workspace);
+        cmd.args(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "HEAD"]);
+        Ok(scan_added_lines(&output(cmd)?))
+    }
+
+    /// 이 실행의 작업 폴더(worktree)를 원본 저장소에서 떼어 낸다. 실행을 지울 때만 부른다.
+    /// 작업 폴더의 커밋하지 않은 변경은 함께 사라진다. 결과 브랜치와 그 커밋은 원본 저장소에 그대로 남긴다.
+    /// 원본 저장소가 없어졌거나 이 작업 폴더를 더는 worktree 로 알지 못하면 아무것도 하지 않는다
+    /// (남은 폴더는 부르는 쪽이 지운다).
+    pub fn detach(&self, workspace: &Path) -> Result<()> {
+        let source = Path::new(&self.source);
+        if !workspace.exists() || !source.is_dir() {
+            return Ok(());
+        }
+        let mut cmd = git(source, Some(&self.hooks_off));
+        cmd.args(["worktree", "list", "--porcelain"]);
+        let Ok(listed) = output(cmd) else { return Ok(()) };
+        let Ok(target) = std::fs::canonicalize(workspace) else { return Ok(()) };
+        let registered = listed
+            .lines()
+            .filter_map(|l| l.strip_prefix("worktree "))
+            .any(|path| std::fs::canonicalize(path).is_ok_and(|p| p == target));
+        if !registered {
+            return Ok(());
+        }
+        let mut cmd = git(source, Some(&self.hooks_off));
+        cmd.args(["worktree", "remove", "--force"]).arg(workspace);
+        output(cmd).context("작업 폴더(worktree)를 원본 저장소에서 떼어 내지 못했습니다")?;
+        Ok(())
+    }
+
     /// 아직 커밋하지 않은 변경과 그 diff
     pub fn changes(&self, workspace: &Path) -> Result<Changes> {
         let tree = self.stage(workspace)?;
         let head = self.head(workspace)?;
         let files = self.changed_since(workspace, "HEAD")?;
+        let mut secrets = self.staged_secrets(workspace)?;
+        let secrets_total = secrets.len();
+        secrets.truncate(SECRET_LIMIT);
         let mut cmd = self.git(workspace);
         cmd.args(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"]);
         let mut diff = output(cmd)?;
@@ -283,12 +377,13 @@ impl RepoLink {
             }
             diff.truncate(cut);
         }
-        Ok(Changes { files, diff, truncated, tree, committed: head != self.base, head })
+        Ok(Changes { files, diff, truncated, tree, committed: head != self.base, head, secrets, secrets_total })
     }
 
     /// 확인한 내용(`expected_tree`)을 커밋하고, 원본 저장소의 결과 브랜치가 그 커밋을 가리키게 한다.
     /// 사람의 요청으로만 호출한다.
-    pub fn commit(&self, workspace: &Path, message: &str, expected_tree: &str) -> Result<Committed> {
+    /// 커밋할 변경에 시크릿으로 보이는 값이 있으면, 사람이 확인했다고 표시했을 때(`secrets_reviewed`)만 커밋한다.
+    pub fn commit(&self, workspace: &Path, message: &str, expected_tree: &str, secrets_reviewed: bool) -> Result<Committed> {
         let message = message.trim();
         if message.is_empty() {
             bail!("커밋 메시지를 입력하세요");
@@ -296,6 +391,15 @@ impl RepoLink {
         let tree = self.stage(workspace)?;
         if tree != expected_tree {
             bail!("확인한 뒤에 작업 폴더가 바뀌었습니다. 변경 내용을 다시 확인하세요");
+        }
+        let secrets = self.staged_secrets(workspace)?;
+        if let (Some(first), false) = (secrets.first(), secrets_reviewed) {
+            bail!(
+                "커밋할 변경에 시크릿으로 보이는 값이 {}곳 있습니다({}:{} 등). 변경 탭에서 확인하고, 시크릿이 아니면 확인했다고 표시한 뒤 커밋하세요",
+                secrets.len(),
+                first.path,
+                first.line
+            );
         }
         let before = self.head(workspace)?;
         let mut cmd = self.git(workspace);
@@ -343,13 +447,44 @@ impl RepoLink {
                 output(cmd).with_context(|| format!("브랜치 '{}' 를 만들지 못했습니다", self.branch))?;
             }
         }
-        Ok(Committed { branch: self.branch.clone(), commit, files })
+        Ok(Committed { branch: self.branch.clone(), commit, files, secrets: secrets.len() })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_only_added_lines_and_reports_new_line_numbers() {
+        let diff = [
+            "diff --git a/src/config.js b/src/config.js",
+            "index 111..222 100644",
+            "--- a/src/config.js",
+            "+++ b/src/config.js",
+            "@@ -2 +2,2 @@ export const a = 1;",
+            "-const password = \"oldpassword123\";",
+            "+const region = \"ap-northeast-2\";",
+            "+const apiKey = \"abcdefgh12345678\";",
+            "@@ -10,0 +12 @@",
+            "++++ b/not-a-header",
+            "diff --git a/gone.env b/gone.env",
+            "--- a/gone.env",
+            "+++ /dev/null",
+            "@@ -1 +0,0 @@",
+            "-TOKEN=\"abcdefgh12345678\"",
+            "diff --git a/keys/id_rsa b/keys/id_rsa",
+            "--- /dev/null",
+            "+++ b/keys/id_rsa",
+            "@@ -0,0 +1,2 @@",
+            "+-----BEGIN OPENSSH PRIVATE KEY-----",
+            "+AKIAABCDEFGHIJKLMNOP",
+        ]
+        .join("\n");
+        let found: Vec<String> = scan_added_lines(&diff).iter().map(|f| format!("{}:{} {}", f.path, f.line, f.kind)).collect();
+        assert_eq!(found, ["src/config.js:3 hardcoded_secret", "keys/id_rsa:1 private_key", "keys/id_rsa:2 aws_access_key"]);
+        assert!(scan_added_lines("").is_empty());
+    }
 
     #[test]
     fn harden_adds_git_protection_once() {
