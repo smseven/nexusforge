@@ -136,6 +136,24 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
           <code>{e.hash}</code> <small>파일 {e.files}개</small>
         </Row>
       );
+    case 'requirements.checked': {
+      const label = { verified: '통과 확인', covered: '테스트 있음', failed: '실패', untested: '테스트 없음' } as const;
+      const good = (status: keyof typeof label) => status === 'verified' || status === 'covered';
+      const lacking = e.items.filter((item) => !good(item.status)).length;
+      return (
+        <Row tone={lacking === 0 ? 'ok' : e.required ? 'bad' : 'warn'} tag="요구사항">
+          <b>
+            {e.items.length}개 가운데 {e.items.length - lacking}개에 테스트가 있습니다
+          </b>{' '}
+          <small>{e.required ? '완료 조건에 포함' : '참고용(완료 조건에 넣으려면 exit_criteria.require_requirements)'}</small>
+          {e.items.map((item) => (
+            <span key={item.id} className={`tl-check ${good(item.status) ? 'ok' : 'bad'}`} title={item.tests.join(', ')}>
+              {good(item.status) ? '✓' : '✗'} <code>{item.id}</code> {label[item.status]} <small>{item.text}</small>
+            </span>
+          ))}
+        </Row>
+      );
+    }
     case 'exit.checked':
       return (
         <Row tone={e.met ? 'ok' : 'bad'} tag="완료 조건">

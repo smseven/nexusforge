@@ -143,6 +143,14 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
           tone: e.approved ? 'ok' : 'bad',
         });
         break;
+      case 'requirements.checked': {
+        const lacking = e.items.filter((item) => item.status === 'failed' || item.status === 'untested').length;
+        Object.assign(role(e.role), {
+          activity: lacking === 0 ? `요구사항 ${e.items.length}개에 테스트 있음` : `요구사항 ${lacking}개에 통과한 테스트 없음`,
+          tone: lacking === 0 ? 'ok' : 'warn',
+        });
+        break;
+      }
       case 'exit.checked':
         view.exit = { met: e.met, items: e.items };
         Object.assign(role(e.role), {

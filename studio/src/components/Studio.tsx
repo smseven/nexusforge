@@ -126,6 +126,8 @@ function HarnessSummary({ config, source }: { config: HarnessConfig; source: str
         <dd>{exit.min_test_coverage == null ? '기준 없음' : `${exit.min_test_coverage}% 이상`}</dd>
         <dt>자가 수정 한도</dt>
         <dd>{exit.max_self_heal_retries}회, 넘으면 서킷 브레이커</dd>
+        <dt>요구사항 추적</dt>
+        <dd>{exit.require_requirements ? '필수: 요구사항 ID 마다 통과한 테스트가 있어야 완료' : '참고: 판정만 기록'}</dd>
       </dl>
     </div>
   );

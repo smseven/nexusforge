@@ -288,8 +288,18 @@ impl ChatSession {
             requested_media: Mutex::new(Vec::new()),
         };
         session.refresh_reference().await;
+        // 목표에 ID 를 붙여 적은 요구사항이 있으면, 하네스가 완료 게이트에서 ID 로 테스트를 찾아 판정한다는 것을 알린다.
+        let ids: Vec<String> = crate::requirements::extract(goal).into_iter().map(|r| r.id).collect();
+        let tracking = if ids.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nREQUIREMENT TRACKING: the requirements above carry IDs ({}). At the final gate the harness judges each one from the tests, not from what you say: a requirement counts only when a test file names its ID and that test passes. When you write a test for a requirement, put the exact ID in the test name (for example: test('AC-1: ...')). Do not rename or invent IDs.",
+                ids.join(", ")
+            )
+        };
         session.remember(format!(
-            "PROJECT REQUIREMENTS AND DESIGN STACK:\n{goal}\nSOP: {}\nYour role: {} — {}\nRole responsibilities: {}\nCurrent step: {}\nStep acceptance criteria: {}\nEarlier role handoffs:\n{}\nComplete ONLY this step. Read earlier artifacts from the workspace before changing them. Write durable artifacts for downstream roles. Never claim completion without checking your work.",
+            "PROJECT REQUIREMENTS AND DESIGN STACK:\n{goal}{tracking}\nSOP: {}\nYour role: {} — {}\nRole responsibilities: {}\nCurrent step: {}\nStep acceptance criteria: {}\nEarlier role handoffs:\n{}\nComplete ONLY this step. Read earlier artifacts from the workspace before changing them. Write durable artifacts for downstream roles. Never claim completion without checking your work.",
             sop.name, role.name, role.title, role.description.as_deref().unwrap_or(""),
             step.title, step.goal.as_deref().unwrap_or(&step.title), context.join("\n"),
         ));

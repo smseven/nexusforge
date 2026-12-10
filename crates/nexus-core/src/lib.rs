@@ -18,6 +18,7 @@ pub mod model;
 pub mod provider;
 pub mod reference;
 pub mod repo;
+pub mod requirements;
 pub mod sandbox;
 pub mod search;
 pub mod skills;

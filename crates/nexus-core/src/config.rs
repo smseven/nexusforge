@@ -86,6 +86,15 @@ pub struct ExitCriteria {
     /// pre_exit 출력에서 커버리지(%)를 뽑아내는 정규식. 첫 캡처 그룹이 숫자여야 한다.
     pub coverage_regex: String,
     pub max_self_heal_retries: u32,
+    /// 목표에 ID 를 붙여 적은 요구사항(`- AC-1: ...`)마다 그 ID 를 단 테스트가 통과해야 완료로 본다.
+    /// 꺼져 있어도 판정 결과는 기록에 남는다(참고용). 꺼진 값은 설정을 내보낼 때 적지 않는다
+    /// (이 항목이 생기기 전에 남긴 실행 설정 스냅샷의 해시가 달라지지 않게 하기 위해서다).
+    #[serde(skip_serializing_if = "is_false")]
+    pub require_requirements: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for ExitCriteria {
@@ -95,6 +104,7 @@ impl Default for ExitCriteria {
             min_test_coverage: None,
             coverage_regex: r"all files\s*\|\s*([\d.]+)".into(),
             max_self_heal_retries: 3,
+            require_requirements: false,
         }
     }
 }

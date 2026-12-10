@@ -479,6 +479,41 @@ impl Engine {
                             },
                         });
                     }
+                    // 목표에 ID 를 붙여 적은 요구사항이 있으면, 그 ID 를 단 테스트와 방금 돌린 검증의 출력으로 판정한다.
+                    let requirements = crate::requirements::extract(goal);
+                    let mut requirement_items = Vec::new();
+                    if !requirements.is_empty() {
+                        let suite_passed = hook.result.passed && !hook.result.commands.is_empty();
+                        let tests = crate::requirements::read_tests(&workspace, &run.files().unwrap_or_default(), &self.config);
+                        requirement_items = crate::requirements::evaluate(&requirements, &tests, &hook.output, suite_passed);
+                        if criteria.require_requirements {
+                            use crate::requirements::Verdict;
+                            let count = |v: Verdict| requirement_items.iter().filter(|i| i.status == v).count();
+                            let ok = crate::requirements::all_met(&requirement_items, suite_passed);
+                            let lacking: Vec<&str> = requirement_items
+                                .iter()
+                                .filter(|i| matches!(i.status, Verdict::Failed | Verdict::Untested))
+                                .map(|i| i.id.as_str())
+                                .take(8)
+                                .collect();
+                            items.push(ExitItem {
+                                label: format!("요구사항 {}개 모두 테스트로 검증", requirement_items.len()),
+                                ok,
+                                detail: if ok {
+                                    format!("통과 확인 {}개, 테스트 있음 {}개", count(Verdict::Verified), count(Verdict::Covered))
+                                } else if lacking.is_empty() {
+                                    "최종 검증이 통과하지 않아 확정할 수 없습니다".into()
+                                } else {
+                                    format!(
+                                        "실패 {}개, 테스트 없음 {}개: {}",
+                                        count(Verdict::Failed),
+                                        count(Verdict::Untested),
+                                        lacking.join(", ")
+                                    )
+                                },
+                            });
+                        }
+                    }
                     items.push(ExitItem {
                         label: format!("자가 수정 {max_retries}회 이내"),
                         ok: worst_attempts <= max_retries,
@@ -494,6 +529,14 @@ impl Engine {
                         result: hook.result,
                     });
                     self.pace().await;
+                    if !requirement_items.is_empty() {
+                        run.emit(EventBody::RequirementsChecked {
+                            step_id: sid.clone(),
+                            role: rid.clone(),
+                            required: criteria.require_requirements,
+                            items: requirement_items,
+                        });
+                    }
                     run.emit(EventBody::ExitChecked { step_id: sid.clone(), role: rid.clone(), met, items });
                     if !met {
                         return Err("완료 조건을 충족하지 못했습니다".into());

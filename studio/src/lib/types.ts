@@ -59,6 +59,8 @@ export interface HarnessConfig {
     min_test_coverage?: number | null;
     coverage_regex: string;
     max_self_heal_retries: number;
+    /** 목표의 요구사항(ID)마다 그 ID 를 단 테스트가 통과해야 완료로 본다. 꺼져 있으면 서버가 이 값을 보내지 않는다. */
+    require_requirements?: boolean;
   };
 }
 
@@ -337,6 +339,7 @@ export type RunEventBody =
   | { type: 'approval.resolved'; stepId: string; role: string; approved: boolean }
   | { type: 'checkpoint.saved'; stepId: string; role: string; hash: string; files: number }
   | { type: 'exit.checked'; stepId: string; role: string; met: boolean; items: ExitItem[] }
+  | { type: 'requirements.checked'; stepId: string; role: string; required: boolean; items: RequirementItem[] }
   | { type: 'step.completed'; stepId: string; role: string }
   | { type: 'chat.user'; stepId: string; role: string; text: string; attachments?: AttachmentInfo[] }
   | { type: 'tool.read'; stepId: string; role: string; path: string; bytes: number }
@@ -362,6 +365,19 @@ export type RunEventBody =
   | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string; secrets?: number };
 
 export type RunEvent = RunEventBody & { seq: number; ts: number; runId: string };
+
+/**
+ * 목표에 ID 를 붙여 적은 요구사항 하나의 판정.
+ * verified: 그 ID 를 단 테스트가 최종 검증에서 통과로 나왔다. covered: 테스트 파일은 있지만 결과 줄을 확인하지 못했다.
+ * failed: 그 테스트가 실패로 나왔다. untested: 그 ID 를 단 테스트가 없다.
+ */
+export interface RequirementItem {
+  id: string;
+  text: string;
+  status: 'verified' | 'covered' | 'failed' | 'untested';
+  /** 그 ID 가 든 테스트 파일 */
+  tests: string[];
+}
 
 /** `항상` 폴더에 있지만 필요 시 참조로 옮긴 문서와 이유 */
 export interface ReferenceDemoted {

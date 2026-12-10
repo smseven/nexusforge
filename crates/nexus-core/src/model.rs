@@ -179,6 +179,10 @@ pub enum EventBody {
     CheckpointSaved { step_id: String, role: String, hash: String, files: usize },
     #[serde(rename = "exit.checked", rename_all = "camelCase")]
     ExitChecked { step_id: String, role: String, met: bool, items: Vec<ExitItem> },
+    /// 완료 게이트에서 목표의 요구사항(ID 를 붙여 적은 것)마다 판정한 결과.
+    /// `required` 는 이 판정이 완료 조건에 들어갔는지(`exit_criteria.require_requirements`)다.
+    #[serde(rename = "requirements.checked", rename_all = "camelCase")]
+    RequirementsChecked { step_id: String, role: String, required: bool, items: Vec<crate::requirements::RequirementItem> },
     #[serde(rename = "step.completed", rename_all = "camelCase")]
     StepCompleted { step_id: String, role: String },
     #[serde(rename = "chat.user", rename_all = "camelCase")]
