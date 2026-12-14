@@ -114,10 +114,10 @@ pub fn is_test_path(path: &str) -> bool {
 pub fn read_tests(workspace: &Path, files: &[String], config: &HarnessConfig) -> Vec<(String, String)> {
     files
         .iter()
-        .filter(|f| is_test_path(f) && guardrails::check_path(config, f).is_none())
+        .filter(|f| is_test_path(f))
+        .filter_map(|rel| Some((rel, guardrails::resolve(config, workspace, rel).ok()?)))
         .take(TEST_FILE_LIMIT)
-        .filter_map(|rel| {
-            let path = workspace.join(rel);
+        .filter_map(|(rel, path)| {
             let meta = std::fs::metadata(&path).ok()?;
             if !meta.is_file() || meta.len() > TEST_FILE_BYTES {
                 return None;
@@ -132,10 +132,33 @@ pub fn read_tests(workspace: &Path, files: &[String], config: &HarnessConfig) ->
 fn line_result(line: &str) -> Option<bool> {
     let lower = line.to_lowercase();
     let word = |w: &str| lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == w);
-    if line.contains('✖') || line.contains('✕') || line.contains('✗') || lower.contains("not ok") || word("fail") || word("failed") || word("failure") {
+    // 줄 맨 앞의 표시가 판정이다. 테스트 이름에 든 낱말("returns 400 on auth failure")은 판정이 아니다.
+    let head = line.trim_start();
+    let head_lower = head.to_lowercase();
+    if head.starts_with(['✖', '✕', '✗']) || head_lower.starts_with("not ok") || head_lower.starts_with("fail") {
         return Some(false);
     }
-    if line.contains('✔') || line.contains('✓') || word("ok") || word("pass") || word("passed") {
+    if head.starts_with(['✔', '✓']) || head_lower.starts_with("ok ") || head_lower.starts_with("pass") {
+        return Some(true);
+    }
+    // 줄 끝의 판정: cargo test("test x ... ok" / "... FAILED"), pytest("x PASSED" / "x FAILED")
+    let tail = lower.trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric()).find(|t| !t.is_empty()).unwrap_or("");
+    match tail {
+        "failed" | "fail" | "error" => return Some(false),
+        "ok" | "passed" | "pass" => return Some(true),
+        _ => {}
+    }
+    // 표시가 줄 중간에 있는 형식. 실패 표시가 있으면 실패다.
+    if line.contains('✖') || line.contains('✕') || line.contains('✗') || lower.contains("not ok") {
+        return Some(false);
+    }
+    if line.contains('✔') || line.contains('✓') {
+        return Some(true);
+    }
+    if word("failed") || word("fail") {
+        return Some(false);
+    }
+    if word("ok") || word("passed") || word("pass") {
         return Some(true);
     }
     None
@@ -198,6 +221,32 @@ mod tests {
         assert!(!mentions("AC-10 과 AC-11", "AC-1"));
         assert!(!mentions("XAC-1, PAC-1, X-AC-1", "AC-1"));
         assert!(mentions("AC-10, AC-1", "AC-1"));
+    }
+
+    #[test]
+    fn a_verdict_is_read_from_the_marker_not_from_words_in_the_test_name() {
+        // 통과한 테스트의 이름에 fail·failure·error 가 들어 있어도 통과다.
+        for line in [
+            "✔ AC-1: returns 400 on auth failure (1.2ms)",
+            "ok 3 - AC-2 rejects a failed login",
+            "test ac_3_reports_failure_reason ... ok",
+            "tests/test_auth.py::test_ac_4_fail_closed PASSED",
+            "  ✓ AC-5 shows an error when the request fails (12 ms)",
+            "PASS src/ac6.failure.test.js",
+        ] {
+            assert_eq!(line_result(line), Some(true), "{line}");
+        }
+        for line in [
+            "✖ AC-1: returns 400 on auth failure (1.2ms)",
+            "not ok 3 - AC-2 passes the ok check",
+            "test ac_3_is_ok ... FAILED",
+            "tests/test_auth.py::test_ac_4_ok FAILED",
+            "  ✕ AC-5 passed through (12 ms)",
+            "FAIL src/ac6.ok.test.js",
+        ] {
+            assert_eq!(line_result(line), Some(false), "{line}");
+        }
+        assert_eq!(line_result("AC-1 is covered in the plan"), None);
     }
 
     #[test]

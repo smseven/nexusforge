@@ -1,10 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { api } from '@/lib/api';
 import type { FolderListing } from '@/lib/types';
-import { useEscape } from '@/lib/ui';
+import { useDialog } from '@/lib/ui';
 
 /**
  * 이 PC 의 폴더를 따라 들어가며 고르는 창. 브라우저의 폴더 선택 창은 실제 경로를 알려 주지 않으므로,
@@ -30,35 +30,41 @@ export function FolderPicker({
   const [query, setQuery] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  useEscape(onClose);
+  const dialog = useDialog<HTMLDivElement>(onClose);
+  // 마지막으로 보낸 요청의 번호. 늦게 도착한 앞선 요청의 답이 나중에 고른 폴더의 목록을 덮어쓰지 않게 한다.
+  const latest = useRef(0);
 
   const go = (path?: string) => {
+    const ticket = ++latest.current;
     setLoading(true);
     return api
       .folders(path)
       .then((r) => {
+        if (ticket !== latest.current) return;
         setListing(r);
         setTyped(r.path);
         setQuery('');
         setError(null);
       })
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setLoading(false));
+      .catch((e: Error) => ticket === latest.current && setError(e.message))
+      .finally(() => ticket === latest.current && setLoading(false));
   };
 
   // 적어 둔 경로에서 시작하고, 그 폴더를 열 수 없으면 홈 폴더에서 시작한다.
   useEffect(() => {
     const start = initial?.trim();
+    const ticket = ++latest.current;
     setLoading(true);
     api
       .folders(start || undefined)
       .catch(() => api.folders())
       .then((r) => {
+        if (ticket !== latest.current) return;
         setListing(r);
         setTyped(r.path);
       })
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setLoading(false));
+      .catch((e: Error) => ticket === latest.current && setError(e.message))
+      .finally(() => ticket === latest.current && setLoading(false));
     // 처음 열 때 한 번만 읽는다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -68,7 +74,7 @@ export function FolderPicker({
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal modal-narrow" role="dialog" aria-modal="true" aria-label={title}>
+      <div ref={dialog} className="modal modal-narrow" role="dialog" aria-modal="true" aria-label={title}>
         <header className="modal-head">
           <div>
             <h2>{title}</h2>

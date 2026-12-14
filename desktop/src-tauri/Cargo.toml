@@ -16,3 +16,4 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["net"] }
 nexus-server = { path = "../../crates/nexus-server" }
+nexus-core = { path = "../../crates/nexus-core" }

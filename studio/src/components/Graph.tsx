@@ -174,8 +174,10 @@ function Packet({ a, c, b, kind }: { a: Pt; c: Pt; b: Pt; kind: HandoffKind }) {
   useEffect(() => {
     let frame = 0;
     const started = performance.now();
+    // 움직임을 줄이도록 설정한 사용자에게는 이동 없이 도착 지점에서 잠깐 보여 주기만 한다.
+    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const tick = (now: number) => {
-      const raw = Math.min(1, (now - started) / 1100);
+      const raw = still ? 0.9 : Math.min(1, (now - started) / 1100);
       const t = raw < 0.5 ? 2 * raw * raw : 1 - Math.pow(-2 * raw + 2, 2) / 2;
       const { a, c, b } = geo.current;
       const p = quad(a, c, b, t);
@@ -183,7 +185,7 @@ function Packet({ a, c, b, kind }: { a: Pt; c: Pt; b: Pt; kind: HandoffKind }) {
         ref.current.setAttribute('transform', `translate(${p.x} ${p.y})`);
         ref.current.style.opacity = raw > 0.92 ? String((1 - raw) / 0.080) : '1';
       }
-      if (raw < 1) frame = requestAnimationFrame(tick);
+      if (raw < 1 && !still) frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);

@@ -59,6 +59,10 @@ pub struct Step {
     pub verify: Option<String>,
     #[serde(default)]
     pub gate: Option<Gate>,
+    /// 이 게이트에서 반려되거나 완료 조건을 못 채웠을 때 되돌아가 다시 할 단계의 id.
+    /// 적지 않으면 바로 앞의 작업 단계(게이트가 아닌 단계)로 돌아간다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework: Option<String>,
     #[serde(default)]
     pub handoff: Vec<Handoff>,
 }
@@ -174,7 +178,14 @@ pub enum EventBody {
     #[serde(rename = "approval.requested", rename_all = "camelCase")]
     ApprovalRequested { step_id: String, role: String, summary: String },
     #[serde(rename = "approval.resolved", rename_all = "camelCase")]
-    ApprovalResolved { step_id: String, role: String, approved: bool },
+    ApprovalResolved {
+        step_id: String,
+        role: String,
+        approved: bool,
+        /// 반려한 사람이 적은 사유. 재개하면 재작업 단계의 에이전트에게 전달된다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     #[serde(rename = "checkpoint.saved", rename_all = "camelCase")]
     CheckpointSaved { step_id: String, role: String, hash: String, files: usize },
     #[serde(rename = "exit.checked", rename_all = "camelCase")]

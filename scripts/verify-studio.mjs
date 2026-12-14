@@ -88,11 +88,11 @@ try {
   await page.locator('.approval').waitFor({ timeout: 240_000 });
   assert.equal(await page.locator('.st-pending').count(), 2);
   const timerBefore = await page.getByRole('timer').textContent();
-  await page.getByRole('button', { name: '산출물', exact: true }).click();
+  await page.getByRole('tab', { name: '산출물', exact: true }).click();
   await page.getByRole('button', { name: /design\.md/ }).click();
   assert((await page.locator('.file-content').textContent()).length > 30);
   await page.screenshot({ path: '.nexus/studio-approval.png', fullPage: true });
-  await page.getByRole('button', { name: /타임라인/ }).click();
+  await page.getByRole('tab', { name: /타임라인/ }).click();
   // 승인 대기에서 멈춘 뒤 재개하면 같은 단계의 승인을 다시 요청해야 한다.
   await page.getByRole('button', { name: '중단', exact: true }).click();
   await page.locator('.run-status.rs-stopped').waitFor({ timeout: 30_000 });
@@ -119,7 +119,7 @@ try {
   await page.getByRole('button', { name: '중단', exact: true }).waitFor();
   await page.getByRole('button', { name: '보내기', exact: true }).waitFor({ timeout: 300_000 });
   assert.equal(await page.locator('.bubble-error').count(), 0);
-  await page.getByRole('button', { name: '파일', exact: true }).click();
+  await page.getByRole('tab', { name: '파일', exact: true }).click();
   await page.getByRole('button', { name: /square\.test\.mjs/ }).waitFor();
   await page.screenshot({ path: '.nexus/studio-chat.png', fullPage: true });
   assert.deepEqual(errors, []);

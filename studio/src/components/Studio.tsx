@@ -434,7 +434,20 @@ export function Studio() {
     if (!openRunId) return;
     let stale = false;
     // 스냅샷을 남기기 전에 만든 실행에는 없다. 그때는 지금 적용된 하네스를 보여 준다.
-    api.runConfig(openRunId).then((config) => !stale && setRunConfig(config), () => {});
+    api.runConfig(openRunId).then((config) => {
+      if (stale) return;
+      setRunConfig(config);
+      // 상단 바의 엔진·모델도 그 실행의 것으로 맞춘다. 지난 실행을 열었을 때 지금 고른 엔진이 보이면
+      // 붙일 수 있는 자료 종류까지 잘못 표시된다.
+      const known = config.engine !== null && boot?.engines.some((e) => e.id === config.engine);
+      if (config.kind === 'chat' && known) {
+        setEngineId(config.engine ?? '');
+        setModelId(config.model ?? '');
+      } else if (config.kind === 'sop' && (known || config.engine === null)) {
+        setSopEngine(config.engine ?? '');
+        setSopModel(config.model ?? '');
+      }
+    }, () => {});
     return () => {
       stale = true;
     };
@@ -716,12 +729,17 @@ export function Studio() {
     // 그러지 않으면 응답과 첫 이벤트 사이에 잠깐 "보내기"로 되돌아갔다가 다시 "중단"으로 바뀐다.
   };
 
+  // 반려 사유. 재개하면 다시 할 단계의 에이전트에게 전달된다.
+  const [rejectReason, setRejectReason] = useState('');
   const approve = useCallback(
     (approved: boolean) => {
       if (!runId || !run?.approval) return;
-      api.approve(runId, run.approval.stepId, approved).catch((e: Error) => setError(e.message));
+      api
+        .approve(runId, run.approval.stepId, approved, approved ? undefined : rejectReason.trim() || undefined)
+        .then(() => setRejectReason(''))
+        .catch((e: Error) => setError(e.message));
     },
-    [runId, run?.approval],
+    [runId, run?.approval, rejectReason],
   );
 
   if (bootError) {
@@ -1219,7 +1237,16 @@ export function Studio() {
               </div>
             </div>
           )}
-          {!pendingLeave && (error || (!isChat && run.failReason)) && <div className="banner banner-bad">{error ?? run.failReason}</div>}
+          {!pendingLeave && (error || (!isChat && run.failReason)) && (
+            <div className="banner banner-bad" role="alert">
+              <span>{error ?? run.failReason}</span>
+              {error && (
+                <button className="banner-close" onClick={() => setError(null)} aria-label="오류 알림 닫기" title="닫기">
+                  ×
+                </button>
+              )}
+            </div>
+          )}
           {!pendingLeave && !isChat && run.status === 'completed' && <div className="banner banner-ok">완료 조건을 충족해 실행을 마쳤습니다</div>}
           {!pendingLeave && !isChat && !error && !sopArchived && run.status === 'stopped' && (
             <div className="banner banner-warn">
@@ -1229,9 +1256,9 @@ export function Studio() {
         </section>
 
         <aside className="side">
-          <nav className="tabs">
+          <nav className="tabs" role="tablist" aria-label="실행 정보">
             {tabs.map((t) => (
-              <button key={t.id} className={tab === t.id ? 'is-on' : ''} onClick={() => setTab(t.id)}>
+              <button key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? 'is-on' : ''} onClick={() => setTab(t.id)}>
                 {t.label}
                 {t.count !== undefined && <small>{t.count}</small>}
               </button>
@@ -1279,6 +1306,15 @@ export function Studio() {
                 <div className="approval">
                   <b>승인이 필요합니다</b>
                   <span>{run.approval.summary}</span>
+                  <textarea
+                    className="approval-reason"
+                    value={rejectReason}
+                    onChange={(e) => setRejectReason(e.target.value)}
+                    maxLength={2000}
+                    rows={2}
+                    placeholder="반려 사유 (선택) · 재개하면 앞 단계를 이 사유대로 다시 합니다"
+                    aria-label="반려 사유"
+                  />
                   <div>
                     <button className="btn btn-primary" onClick={() => approve(true)}>
                       승인

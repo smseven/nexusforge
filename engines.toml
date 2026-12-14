@@ -105,43 +105,45 @@ id = "gpt-6-luna"
 name = "GPT-6 Luna"
 description = "가장 가벼운 모델. 양이 많고 범위가 좁은 작업용."
 
-# 아래는 이 PC 에 설치돼 있지 않아 실제 호출을 확인하지 못한 항목이다.
-[[engine]]
-id = "gemini"
-name = "Gemini (Google 계정)"
-description = "Gemini CLI. 설치 후 옵션이 맞는지 확인이 필요하다."
-command = "gemini {model_arg} -p \"\""
-output = "text"
-login_hint = "터미널에서 gemini 를 실행해 Google 계정으로 로그인하세요."
-timeout_ms = 180000
-model_arg = "-m {model}"
-
-[[engine.model]]
-id = "gemini-3.1-pro-preview"
-name = "Gemini 3.1 Pro (미리보기)"
-description = "가장 뛰어난 Pro 모델. 미리보기 권한이 필요할 수 있다."
-
-[[engine.model]]
-id = "gemini-3-pro-preview"
-name = "Gemini 3 Pro (미리보기)"
-description = "이전 Pro 미리보기 모델."
-
-[[engine.model]]
-id = "gemini-3.8-flash"
-name = "Gemini 3.8 Flash"
-description = "최신 Flash 모델."
-
-[[engine.model]]
-id = "gemini-3.5-flash"
-name = "Gemini 3.5 Flash"
-description = "이전 Flash 모델."
-
-[[engine.model]]
-id = "gemini-3.5-flash-lite"
-name = "Gemini 3.5 Flash-Lite"
-description = "가장 가벼운 모델."
-
-[[engine.model]]
-id = "gemini-2.5-pro"
-name = "Gemini 2.5 Pro"
-description = "안정판 Pro 모델."
+# Gemini CLI 는 꺼 둔다. 모든 도구(파일 읽기, 웹 검색, 셸)를 끄는 공식 옵션을 확인하지 못했다.
+# 도구가 켜진 엔진은 하네스를 거치지 않고 행동할 수 있다(AGENTS.md: 엔진 CLI 에는 도구를 주지 않는다).
+# 쓰려면 설치한 버전에서 도구를 끄는 방법을 확인해 command 에 넣은 뒤 아래 주석을 푼다.
+# [[engine]]
+# id = "gemini"
+# name = "Gemini (Google 계정)"
+# description = "Gemini CLI. 설치 후 옵션이 맞는지 확인이 필요하다."
+# command = "gemini {model_arg} -p \"\""
+# output = "text"
+# login_hint = "터미널에서 gemini 를 실행해 Google 계정으로 로그인하세요."
+# timeout_ms = 180000
+# model_arg = "-m {model}"
+#
+# [[engine.model]]
+# id = "gemini-3.1-pro-preview"
+# name = "Gemini 3.1 Pro (미리보기)"
+# description = "가장 뛰어난 Pro 모델. 미리보기 권한이 필요할 수 있다."
+#
+# [[engine.model]]
+# id = "gemini-3-pro-preview"
+# name = "Gemini 3 Pro (미리보기)"
+# description = "이전 Pro 미리보기 모델."
+#
+# [[engine.model]]
+# id = "gemini-3.8-flash"
+# name = "Gemini 3.8 Flash"
+# description = "최신 Flash 모델."
+#
+# [[engine.model]]
+# id = "gemini-3.5-flash"
+# name = "Gemini 3.5 Flash"
+# description = "이전 Flash 모델."
+#
+# [[engine.model]]
+# id = "gemini-3.5-flash-lite"
+# name = "Gemini 3.5 Flash-Lite"
+# description = "가장 가벼운 모델."
+#
+# [[engine.model]]
+# id = "gemini-2.5-pro"
+# name = "Gemini 2.5 Pro"
+# description = "안정판 Pro 모델."

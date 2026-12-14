@@ -118,7 +118,13 @@ fn scan_added_lines(diff: &str) -> Vec<SecretFinding> {
         } else if !in_hunk && line.starts_with("+++ ") {
             // 삭제된 파일은 `/dev/null` 이다. 특수 문자가 든 경로는 따옴표로 감싸 나온다.
             let target = line[4..].trim_end_matches('\t').trim_matches('"');
-            path = target.strip_prefix("b/").map(String::from);
+            // 접두사를 고정해 부르지만, 접두사가 없는 줄을 만나도 그 파일의 줄을 건너뛰지 않는다.
+            // 건너뛰면 시크릿 경고가 조용히 0건이 된다.
+            path = match target.strip_prefix("b/") {
+                Some(path) => Some(path.to_string()),
+                None if target == "/dev/null" => None,
+                None => Some(target.to_string()),
+            };
         } else if line.starts_with("@@ ") {
             // @@ -a,b +c,d @@
             in_hunk = true;
@@ -148,7 +154,9 @@ fn git(dir: &Path, hooks_off: Option<&Path>) -> Command {
     if let Some(dir) = hooks_off {
         c.arg("-c").arg(format!("core.hooksPath={}", dir.display()));
     }
-    c.args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]);
+    // core.symlinks=false: 저장소에 추적된 심볼릭 링크를 링크가 아닌 일반 파일로 꺼낸다.
+    // 링크로 꺼내면 작업 폴더 밖을 가리킬 수 있다(하네스는 컨테이너 밖에서 파일을 읽고 쓴다).
+    c.args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "core.symlinks=false"]);
     c.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -324,11 +332,25 @@ impl RepoLink {
             .collect())
     }
 
+    /// 두 트리(또는 커밋) 사이의 파일 변경
+    fn changed_between(&self, workspace: &Path, from: &str, to: &str) -> Result<usize> {
+        let mut cmd = self.git(workspace);
+        cmd.args(["diff", "--no-renames", "--name-only", "-z", from, to]);
+        Ok(output(cmd)?.split('\0').filter(|p| !p.is_empty()).count())
+    }
+
+    /// `from` 에서 `to` 로 새로 들어온 줄의 시크릿 경고
+    fn secrets_between(&self, workspace: &Path, from: &str, to: &str) -> Result<Vec<SecretFinding>> {
+        let mut cmd = self.git(workspace);
+        cmd.args(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U0", from, to]);
+        Ok(scan_added_lines(&output(cmd)?))
+    }
+
     /// 스테이징된 변경(커밋할 내용)에서 새로 들어온 줄의 시크릿 경고.
     /// 에이전트의 쓰기는 가드레일이 스캔하지만, 실행한 명령이 만들어 낸 파일은 여기서 처음 걸러진다.
     fn staged_secrets(&self, workspace: &Path) -> Result<Vec<SecretFinding>> {
         let mut cmd = self.git(workspace);
-        cmd.args(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "HEAD"]);
+        cmd.args(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U0", "HEAD"]);
         Ok(scan_added_lines(&output(cmd)?))
     }
 
@@ -367,7 +389,7 @@ impl RepoLink {
         let secrets_total = secrets.len();
         secrets.truncate(SECRET_LIMIT);
         let mut cmd = self.git(workspace);
-        cmd.args(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"]);
+        cmd.args(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"]);
         let mut diff = output(cmd)?;
         let truncated = diff.len() > DIFF_LIMIT;
         if truncated {
@@ -392,7 +414,9 @@ impl RepoLink {
         if tree != expected_tree {
             bail!("확인한 뒤에 작업 폴더가 바뀌었습니다. 변경 내용을 다시 확인하세요");
         }
-        let secrets = self.staged_secrets(workspace)?;
+        // 이 뒤로는 인덱스가 아니라 확인한 트리(`tree`)만 쓴다. 그사이 다른 요청이 인덱스를 바꿔도
+        // 확인하지 않은 내용이 커밋되지 않는다.
+        let secrets = self.secrets_between(workspace, "HEAD", &tree)?;
         if let (Some(first), false) = (secrets.first(), secrets_reviewed) {
             bail!(
                 "커밋할 변경에 시크릿으로 보이는 값이 {}곳 있습니다({}:{} 등). 변경 탭에서 확인하고, 시크릿이 아니면 확인했다고 표시한 뒤 커밋하세요",
@@ -410,18 +434,23 @@ impl RepoLink {
         cmd.args(["rev-parse", "--verify", "-q", &branch_ref]);
         let tip = line(cmd).ok().filter(|t| !t.is_empty());
 
-        let files = self.changed_since(workspace, "HEAD")?.len();
-        if tree == head_tree {
+        let files = self.changed_between(workspace, "HEAD", &tree)?;
+        let commit = if tree == head_tree {
             // 새로 커밋할 내용은 없다. 앞선 커밋을 브랜치에 반영하지 못한 경우만 이어서 처리한다.
             if before == self.base || tip.as_deref() == Some(before.as_str()) {
                 bail!("커밋할 변경이 없습니다");
             }
+            before.clone()
         } else {
+            // 확인한 트리 그대로 커밋 객체를 만들고, HEAD 가 그대로일 때만 옮긴다.
             let mut cmd = self.git(workspace);
-            cmd.args(["commit", "-m", message]);
-            output(cmd).context("커밋하지 못했습니다")?;
-        }
-        let commit = self.head(workspace)?;
+            cmd.args(["commit-tree", &tree, "-p", &before, "-m", message]);
+            let created = line(cmd).context("커밋하지 못했습니다")?;
+            let mut cmd = self.git(workspace);
+            cmd.args(["update-ref", "-m", "nexusforge: commit", "HEAD", &created, &before]);
+            output(cmd).context("커밋하는 사이에 작업 폴더의 커밋이 바뀌었습니다. 변경 내용을 다시 확인하세요")?;
+            created
+        };
 
         match tip {
             Some(tip) if tip == commit => {}
@@ -484,6 +513,10 @@ mod tests {
         let found: Vec<String> = scan_added_lines(&diff).iter().map(|f| format!("{}:{} {}", f.path, f.line, f.kind)).collect();
         assert_eq!(found, ["src/config.js:3 hardcoded_secret", "keys/id_rsa:1 private_key", "keys/id_rsa:2 aws_access_key"]);
         assert!(scan_added_lines("").is_empty());
+        // 사용자 git 설정(diff.noprefix)으로 접두사가 없어져도 경고를 놓치지 않는다.
+        let bare = ["diff --git src/a.js src/a.js", "--- src/a.js", "+++ src/a.js", "@@ -0,0 +1 @@", "+AKIAABCDEFGHIJKLMNOP"].join("\n");
+        let found: Vec<String> = scan_added_lines(&bare).iter().map(|f| format!("{}:{} {}", f.path, f.line, f.kind)).collect();
+        assert_eq!(found, ["src/a.js:1 aws_access_key"]);
     }
 
     #[test]

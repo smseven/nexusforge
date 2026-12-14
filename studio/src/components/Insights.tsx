@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 
 import { api } from '@/lib/api';
 import type { EngineInfo, InsightStats, Proposal } from '@/lib/types';
-import { useEscape } from '@/lib/ui';
+import { useDialog } from '@/lib/ui';
 
 const EFFECT: Record<Proposal['effect'], { label: string; tone: string; hint: string }> = {
   knowledge: { label: '스킬 추가', tone: 'skill', hint: '통제 수준은 그대로 두고 에이전트에게 방법을 가르칩니다.' },
@@ -97,7 +97,7 @@ export function Insights({
 }) {
   const [stats, setStats] = useState<InsightStats | null>(null);
   const [proposals, setProposals] = useState<Proposal[]>([]);
-  useEscape(onClose);
+  const dialog = useDialog<HTMLDivElement>(onClose);
   const [engine, setEngine] = useState(defaultEngine);
   const [drafting, setDrafting] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -155,7 +155,7 @@ export function Insights({
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label="개선 제안">
+      <div ref={dialog} className="modal" role="dialog" aria-modal="true" aria-label="개선 제안">
         <header className="modal-head">
           <div>
             <h2>개선 제안</h2>

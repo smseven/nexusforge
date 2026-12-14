@@ -11,7 +11,12 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     }
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.is_dir() {
+        // 링크(심볼릭 링크, 정션)는 따라가지 않는다. 작업 폴더 밖을 가리킬 수 있다.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             collect(&path, out)?;
         } else {
             out.push(path);
@@ -68,7 +73,8 @@ pub fn snapshot_files(workspace: &Path, files: &[String], dest: &Path) -> Result
     std::fs::create_dir_all(dest)?;
     for rel in files {
         let source = workspace.join(rel);
-        if !source.is_file() {
+        // 링크는 복사하지 않는다. 가리키는 곳이 작업 폴더 밖일 수 있다.
+        if !std::fs::symlink_metadata(&source).is_ok_and(|m| m.is_file()) {
             continue;
         }
         let target = dest.join(rel);

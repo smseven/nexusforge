@@ -1,8 +1,8 @@
 //! 장기 메모리. 대화가 끝나도 남는 결정 사항과 프로젝트 사실을 파일(JSONL)에 쌓고,
 //! 다음 대화의 프롬프트에 싣는다. 사람이 Studio 에서 보고 지울 수 있다.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
@@ -24,6 +24,9 @@ pub struct MemoryEntry {
     pub session: String,
 }
 
+/// 메모 파일을 고치는 동안 잡는 잠금. 대화 여럿이 동시에 메모를 남길 수 있다.
+static WRITE: Mutex<()> = Mutex::new(());
+
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     path: PathBuf,
@@ -42,18 +45,18 @@ impl MemoryStore {
     }
 
     fn save_all(&self, entries: &[MemoryEntry]) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file = std::fs::File::create(&self.path)?;
+        let mut text = String::new();
         for entry in entries {
-            writeln!(file, "{}", serde_json::to_string(entry)?)?;
+            text.push_str(&serde_json::to_string(entry)?);
+            text.push('\n');
         }
-        Ok(())
+        crate::fsutil::write_atomic(&self.path, text.as_bytes())
     }
 
     /// 메모를 남긴다. 시크릿으로 보이는 값이 있거나 같은 내용이 이미 있으면 거부한다.
     pub fn add(&self, text: &str, session: &str) -> Result<MemoryEntry> {
+        // 읽고-고치고-쓰는 사이에 다른 대화가 끼어들어 메모가 사라지지 않게 한다.
+        let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
             bail!("빈 메모는 남길 수 없습니다");
@@ -81,6 +84,7 @@ impl MemoryStore {
 
     /// 메모를 지운다. 지웠으면 true.
     pub fn remove(&self, id: &str) -> Result<bool> {
+        let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let entries = self.list();
         let kept: Vec<MemoryEntry> = entries.iter().filter(|e| e.id != id).cloned().collect();
         if kept.len() == entries.len() {

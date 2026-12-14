@@ -7,7 +7,9 @@
 - 엔진 로직은 `crates/nexus-core` 에만 둔다. 서버와 데스크톱 앱은 얇은 껍데기다.
 - Studio 는 `nexus_core::model` 의 이벤트 JSON 만 보고 화면을 만든다. 화면 상태는 이벤트 목록에서 계산한다(`studio/src/lib/runState.ts`).
 - SOP·스킬·하네스 프리셋·브리프 템플릿은 코드가 아니라 파일이다. 새 절차나 스택, 업종을 코드에 하드코딩하지 않는다.
-- 에이전트의 명령과 파일 읽기·쓰기는 반드시 `guardrails` 를 거친 뒤 실행한다. 이를 우회하는 경로를 만들지 않는다.
+- 에이전트의 명령과 파일 읽기·쓰기는 반드시 `guardrails` 를 거친 뒤 실행한다. 이를 우회하는 경로를 만들지 않는다. 작업 폴더의 파일을 여는 곳은 `guardrails::resolve` 로 경로를 얻는다(링크를 거치는 경로를 막는다). 경로를 확인하기 전에 그 경로의 파일을 열지 않는다.
+- 셸 명령 문자열에 에이전트가 정한 값(파일 이름 등)을 넣을 때는 인자 하나로 감싼다(`hooks::fill_file`). 그대로 이어 붙이지 않는다.
+- 로컬 API 는 `Host`·`Origin` 검사(`guard_local`)를 거친다. 이 검사를 건너뛰는 경로를 만들지 않는다.
 - AI 엔진 CLI 에는 도구를 주지 않는다(`engines.toml` 의 명령에서 도구를 끄고, 작업 폴더가 아닌 빈 폴더에서 실행). 엔진이 직접 파일을 쓰게 하면 하네스가 무의미해진다.
 - 작업 폴더 내용 검색(`search.rs`, `search` 동작)도 하네스가 수행한다. 검색하게 하려고 엔진의 도구를 켜지 않는다. 작업 폴더의 파일 목록에 있는 파일만 보고, 보호 경로는 읽지 않으며, 찾은 내용을 이벤트나 감사 로그에 싣지 않는다.
 - 참조 문서 폴더의 문서도 하네스가 읽어 엔진에 넘긴다. 작업 폴더에 복사하지 않고, 고른 폴더 밖을 읽지 않으며, 쓰는 경로를 만들지 않는다. 내용을 이벤트나 감사 로그에 싣지 않는다.
@@ -23,7 +25,7 @@
 
 ## 검증
 
-- Rust: `cargo test --workspace`, `cargo clippy --workspace`. Docker 테스트는 Docker 가 꺼져 있으면 `SKIPPED` 를 출력하고 건너뛰므로, 샌드박스를 고쳤으면 Docker 를 켜고 `-- --nocapture` 로 건너뛰지 않았는지 확인한다.
+- Rust: `cargo test --workspace`, `cargo clippy --workspace`. 서버 경계(API 를 부를 수 있는 출처, 파일 조회, 이벤트 이어받기)를 바꿨으면 `crates/nexus-server/tests/api.rs` 에 테스트를 더한다. Docker 테스트는 Docker 가 꺼져 있으면 `SKIPPED` 를 출력하고 건너뛰므로, 샌드박스를 고쳤으면 Docker 를 켜고 `-- --nocapture` 로 건너뛰지 않았는지 확인한다.
 - Studio: `cd studio && npx tsc --noEmit && npm run build`
 - 화면을 바꿨으면 서버를 띄워 SOP 를 끝까지 실행해 보고(승인 포함), 대화형 개발로 지시 하나를 끝까지 보내 본다. `node scripts/verify-studio.mjs` 가 이 과정을 브라우저로 자동 확인한다.
 - SOP 실행이나 대화 루프(`chat.rs`, `engine.rs`, `provider.rs`)를 바꿨으면 서버를 띄워 `node scripts/verify-live.mjs` 로 실제 엔진 검증을 다시 돌린다. Docker 를 쓸 수 없는 PC 에서만 `--host` 를 붙이고, 그 사실을 보고에 적는다.

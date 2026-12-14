@@ -27,6 +27,8 @@ const MAX_ITERATIONS: u32 = 12;
 const MAX_MALFORMED_REPLIES: u32 = 2;
 /// 프롬프트에 싣는 대화 기록의 최대 길이(문자)
 const TRANSCRIPT_BUDGET: usize = 28_000;
+/// 행동 결과 한 덩어리(`RESULTS:`)의 최대 길이(문자)
+const RESULT_BUDGET: usize = TRANSCRIPT_BUDGET / 2;
 const READ_LIMIT: usize = 8_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -84,9 +86,8 @@ pub struct Reply {
     pub done: bool,
 }
 
-/// 엔진 출력에서 첫 번째 JSON 객체를 찾아낸다(코드 블록이나 앞뒤 설명이 붙어 있어도 된다).
-fn extract_json(text: &str) -> Option<&str> {
-    let start = text.find('{')?;
+/// `start` 의 `{` 에서 시작해 짝이 맞는 `}` 까지를 잘라 낸다.
+fn balanced(text: &str, start: usize) -> Option<&str> {
     let (mut depth, mut in_str, mut escaped) = (0usize, false, false);
     for (i, ch) in text[start..].char_indices() {
         if in_str {
@@ -113,10 +114,35 @@ fn extract_json(text: &str) -> Option<&str> {
     None
 }
 
+/// 엔진 출력에서 행동 객체를 찾아낸다. 코드 블록이나 앞뒤 설명이 붙어 있어도 되고,
+/// 설명에 `{id}` 같은 중괄호가 먼저 나와도 그 뒤의 객체를 찾는다. 못 찾으면 이유를 돌려준다.
+fn find_reply(text: &str) -> std::result::Result<Reply, String> {
+    let mut first_error = None;
+    let mut from = 0;
+    while let Some(offset) = text[from..].find('{') {
+        let start = from + offset;
+        from = start + 1;
+        match balanced(text, start) {
+            Some(json) => match serde_json::from_str::<Reply>(json) {
+                Ok(reply) => return Ok(reply),
+                Err(e) => {
+                    first_error.get_or_insert_with(|| e.to_string());
+                    // 틀린 객체는 통째로 건너뛴다. 그 안쪽의 작은 객체를 답으로 잘못 읽지 않는다.
+                    from = start + json.len();
+                }
+            },
+            None => {
+                first_error.get_or_insert_with(|| "JSON 객체가 닫히지 않았습니다".to_string());
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| "JSON 객체가 없습니다".to_string()))
+}
+
 /// 엔진 답을 해석한다. 약속한 형식이 아니면 전체를 사용자에게 하는 말로 보고 턴을 끝낸다.
 pub fn parse_reply(text: &str) -> Reply {
-    extract_json(text)
-        .and_then(|json| serde_json::from_str::<Reply>(json).ok())
+    find_reply(text)
+        .ok()
         .filter(|r| !r.actions.is_empty() || r.done)
         .unwrap_or_else(|| Reply { actions: vec![Action::Say { text: text.trim().to_string() }], done: true })
 }
@@ -231,6 +257,8 @@ pub struct ChatSession {
     transcript: Mutex<Vec<String>>,
     busy: AtomicBool,
     cancel: AtomicBool,
+    /// 중단 요청을 기다리는 엔진 호출에 알린다.
+    cancel_signal: tokio::sync::Notify,
     turns: AtomicU32,
     sop_mode: bool,
     /// 사용자가 대화를 시작할 때 정한 프로젝트 브리프(PRD, 스택, 아키텍처, 컨벤션). 프롬프트에 항상 실린다.
@@ -261,9 +289,17 @@ impl ChatSession {
     ) -> Result<(), String> {
         let role = sop.role(&step.role).ok_or("SOP 역할이 없습니다")?;
         let harness = sop.roles.iter().find(|r| r.kind == RoleKind::Harness).ok_or("하네스 역할이 없습니다")?;
-        let context: Vec<String> = run.events().iter().filter_map(|event| match &event.body {
+        let mut context: Vec<String> = run.events().iter().filter_map(|event| match &event.body {
             EventBody::AgentMessage { role, text, .. } => Some(format!("{role}: {text}")),
-            EventBody::ApprovalResolved { approved, .. } => Some(format!("Human approval: {approved}")),
+            EventBody::ApprovalResolved { approved, reason, .. } => Some(match (approved, reason) {
+                (true, _) => "Human approval: approved".to_string(),
+                (false, Some(reason)) => format!("Human approval: REJECTED. Reason given by the reviewer: {reason}"),
+                (false, None) => "Human approval: REJECTED (no reason given)".to_string(),
+            }),
+            EventBody::ExitChecked { met: false, items, .. } => Some(format!(
+                "Exit criteria NOT met: {}",
+                items.iter().filter(|i| !i.ok).map(|i| format!("{} ({})", i.label, i.detail)).collect::<Vec<_>>().join("; ")
+            )),
             EventBody::RunFailed { reason } => Some(format!(
                 "An earlier attempt failed: {reason}. The run was resumed from the unfinished step; fix the cause instead of repeating the same attempt."
             )),
@@ -272,13 +308,19 @@ impl ChatSession {
             )),
             _ => None,
         }).collect();
+        // 이미 끝냈던 단계를 다시 하는 것이면(뒤의 게이트에서 반려·미달) 그 사실을 알린다.
+        if run.events().iter().any(|e| matches!(&e.body, EventBody::StepCompleted { step_id, .. } if step_id == &step.id)) {
+            context.push(
+                "You already completed this step once, but a later gate rejected the result (see the rejection or the unmet exit criteria above). Redo this step now: read your earlier artifacts and change them so that the stated reason is resolved. Do not just repeat the earlier output.".to_string(),
+            );
+        }
         let data = run.dir().parent().and_then(Path::parent).ok_or("데이터 경로가 없습니다")?;
         let session = Self {
             memory: MemoryStore::new(data), run: run.clone(), model, config, skills,
             loaded_skills: Mutex::new(step.skills.clone()),
             human: String::new(), agent: role.id.clone(), harness: harness.id.clone(),
             transcript: Mutex::new(Vec::new()), busy: AtomicBool::new(true),
-            cancel: AtomicBool::new(false), turns: AtomicU32::new(0),
+            cancel: AtomicBool::new(false), cancel_signal: tokio::sync::Notify::new(), turns: AtomicU32::new(0),
             sop_mode: true,
             // SOP 에서는 목표(PRD) 자체가 대화 기록의 고정 항목으로 실린다.
             brief: Mutex::new(None),
@@ -345,7 +387,7 @@ impl ChatSession {
             harness: id_of(RoleKind::Harness)?,
             transcript: Mutex::new(Vec::new()),
             busy: AtomicBool::new(false),
-            cancel: AtomicBool::new(false),
+            cancel: AtomicBool::new(false), cancel_signal: tokio::sync::Notify::new(),
             turns: AtomicU32::new(0),
             sop_mode: false,
             brief: Mutex::new(None),
@@ -450,20 +492,30 @@ impl ChatSession {
         self.busy.load(Ordering::SeqCst)
     }
 
-    /// 진행 중인 턴을 다음 엔진 호출 전에 멈춘다.
+    /// 진행 중인 턴을 멈춘다. 엔진의 답을 기다리는 중이면 그 호출을 끊고, 이미 받은 답의 행동은 실행하지 않는다.
     pub fn stop(&self) {
         if self.is_busy() {
             self.cancel.store(true, Ordering::SeqCst);
+            self.cancel_signal.notify_waiters();
         }
     }
 
     fn remember(&self, entry: String) {
         let mut t = self.transcript.lock().unwrap();
+        // 결과 한 덩어리가 기록 전체를 밀어내지 않게 한다. 잘렸다는 것을 알려 다시 나눠 읽게 한다.
+        let entry = if entry.starts_with("RESULTS:") && entry.chars().count() > RESULT_BUDGET {
+            format!("{}\n… (results truncated: ask for fewer files or commands in one reply)", clip(&entry, RESULT_BUDGET))
+        } else {
+            entry
+        };
         t.push(entry);
         // 오래된 기록부터 버려 프롬프트 길이를 일정하게 유지한다.
         while t.len() > 2 && t.iter().map(|e| e.chars().count()).sum::<usize>() > TRANSCRIPT_BUDGET {
             // SOP의 PRD·역할·인수 조건은 결과가 길어져도 끝까지 유지한다.
-            t.remove(if self.sop_mode { 1 } else { 0 });
+            // 대화에서는 지금 처리 중인 지시(마지막 USER 항목)를 끝까지 유지한다.
+            let keep = if self.sop_mode { 0 } else { t.iter().rposition(|e| e.starts_with("USER:")).unwrap_or(usize::MAX) };
+            let oldest = if keep == 0 { 1 } else { 0 };
+            t.remove(oldest);
         }
     }
 
@@ -925,7 +977,12 @@ Now reply with the next JSON object."#,
         let mut malformed = 0u32;
 
         for _ in 0..MAX_ITERATIONS {
-            if self.cancel.load(Ordering::SeqCst) || (self.sop_mode && run.stop_requested()) {
+            // 중단 알림은 깃발을 확인하기 전에 걸어 둔다. 확인과 대기 사이에 온 요청을 놓치지 않는다.
+            let cancelled = self.cancel_signal.notified();
+            tokio::pin!(cancelled);
+            cancelled.as_mut().enable();
+            let stopped = || self.cancel.load(Ordering::SeqCst) || (self.sop_mode && run.stop_requested());
+            if stopped() {
                 return Err(STOPPED_BY_USER.into());
             }
             // 붙인 이미지·PDF 는 엔진 호출마다 다시 넘긴다(CLI 호출은 앞선 호출을 기억하지 않는다).
@@ -939,7 +996,11 @@ Now reply with the next JSON object."#,
                     _ = run.stopped() => return Err(STOPPED_BY_USER.into()),
                 }
             } else {
-                self.model.complete_with(&prompt, &media).await
+                // 대화의 중단 요청도 엔진 응답을 기다리지 않는다.
+                tokio::select! {
+                    answer = self.model.complete_with(&prompt, &media) => answer,
+                    _ = &mut cancelled => return Err(STOPPED_BY_USER.into()),
+                }
             };
             run.emit(EventBody::EngineCall {
                 step_id: sid.to_string(),
@@ -949,10 +1010,19 @@ Now reply with the next JSON object."#,
                 ok: answer.is_ok(),
             });
             let answer = answer.map_err(|e| format!("{e:#}"))?;
+            // 답이 온 사이에 중단을 요청했으면 그 답의 행동(파일 쓰기, 명령)은 실행하지 않는다.
+            if stopped() {
+                return Err(STOPPED_BY_USER.into());
+            }
             let reply = if self.sop_mode {
-                let parsed = extract_json(&answer)
-                    .ok_or_else(|| "JSON 객체가 없거나 닫히지 않았습니다".to_string())
-                    .and_then(|json| serde_json::from_str::<Reply>(json).map_err(|e| e.to_string()));
+                // 행동도 없고 끝났다고도 하지 않는 답은 진행이 없다. 형식 오류로 쳐서 한도 안에서만 다시 받는다.
+                let parsed = find_reply(&answer).and_then(|reply| {
+                    if reply.actions.is_empty() && !reply.done {
+                        Err("행동이 없고 \"done\" 도 true 가 아닙니다".to_string())
+                    } else {
+                        Ok(reply)
+                    }
+                });
                 match parsed {
                     Ok(reply) => {
                         malformed = 0;
@@ -986,7 +1056,7 @@ Now reply with the next JSON object."#,
                         run.emit(EventBody::AgentMessage { step_id: sid.to_string(), role: agent.clone(), text });
                     }
                     Action::Read { path, from } => {
-                        if let Some(v) = guardrails::check_path(cfg, &path) {
+                        if let Some(v) = guardrails::resolve(cfg, &workspace, &path).err() {
                             results.push(format!("read {path} -> BLOCKED ({}): {}", v.rule, v.detail));
                             action_failed = true;
                             run.emit(EventBody::GuardrailBlocked {
@@ -998,7 +1068,7 @@ Now reply with the next JSON object."#,
                             });
                             continue;
                         }
-                        match std::fs::read_to_string(workspace.join(&path)) {
+                        match std::fs::read_to_string(guardrails::resolve(cfg, &workspace, &path).expect("위에서 확인했다")) {
                             Ok(content) => {
                                 run.emit(EventBody::ToolRead {
                                     step_id: sid.to_string(),
@@ -1103,7 +1173,7 @@ Now reply with the next JSON object."#,
                         }
                     }
                     Action::Edit { path, find, replace } => {
-                        if let Some(v) = guardrails::check_path(cfg, &path) {
+                        if let Some(v) = guardrails::resolve(cfg, &workspace, &path).err() {
                             results.push(format!("edit {path} -> BLOCKED ({}): {}", v.rule, v.detail));
                             action_failed = true;
                             run.emit(EventBody::GuardrailBlocked {
@@ -1170,17 +1240,10 @@ Now reply with the next JSON object."#,
                         }
                     }
                     Action::Write { path, content } => {
-                        // 기존 저장소의 큰 파일은 일부만 읽은 채 통째로 덮어쓰면 잘린다. 부분 수정만 허용한다.
-                        let oversized = run.repo().is_some()
-                            && std::fs::read_to_string(workspace.join(&path)).is_ok_and(|old| old.chars().count() > READ_LIMIT);
-                        if oversized && guardrails::check_path(cfg, &path).is_none() {
-                            action_failed = true;
-                            results.push(format!(
-                                "write {path} -> ERROR: this existing file is too long to rewrite whole. Use \"edit\" to change the parts you need."
-                            ));
-                            continue;
-                        }
-                        if let Some(v) = guardrails::check_write(cfg, &path, &content) {
+                        // 가드레일이 먼저다. 경로와 내용을 확인하기 전에는 그 경로의 파일을 열지 않는다.
+                        let blocked = guardrails::check_write(cfg, &path, &content)
+                            .or_else(|| guardrails::resolve(cfg, &workspace, &path).err());
+                        if let Some(v) = blocked {
                             results.push(format!("write {path} -> BLOCKED ({}): {}", v.rule, v.detail));
                             action_failed = true;
                             run.emit(EventBody::GuardrailBlocked {
@@ -1193,6 +1256,18 @@ Now reply with the next JSON object."#,
                             continue;
                         }
                         let target = workspace.join(&path);
+                        // 기존 저장소의 큰 파일은 일부만 읽은 채 통째로 덮어쓰면 잘린다. 부분 수정만 허용한다.
+                        // 크기부터 본다: 글자 수는 바이트 수를 넘지 않으므로 작은 파일은 읽지 않아도 된다.
+                        let oversized = run.repo().is_some()
+                            && std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() > READ_LIMIT as u64)
+                            && std::fs::read_to_string(&target).is_ok_and(|old| old.chars().count() > READ_LIMIT);
+                        if oversized {
+                            action_failed = true;
+                            results.push(format!(
+                                "write {path} -> ERROR: this existing file is too long to rewrite whole. Use \"edit\" to change the parts you need."
+                            ));
+                            continue;
+                        }
                         let saved = target
                             .parent()
                             .map(std::fs::create_dir_all)
@@ -1349,6 +1424,13 @@ Now reply with the next JSON object."#,
                 }
             }
 
+            // 검사가 실패한 채로는 끝낼 수 없다. 고치지 않고 끝났다고만 하는 답은 완료로 치지 않는다.
+            if failures > 0 && written.is_empty() && !must_continue {
+                results.push(
+                    "checks -> STILL FAILING: the last check of your changes failed and you have not fixed it. Fix the reported files before finishing.".into(),
+                );
+                must_continue = true;
+            }
             let had_results = !results.is_empty();
             {
                 // 결과의 첫 줄만 남긴다: "read docs/plan.md ->", "run `node --test` -> exit Some(0)", "checks -> PASSED".
@@ -1389,5 +1471,14 @@ mod tests {
         assert_eq!(reply.actions, [Action::Say { text: "그냥 설명만 한 답".into() }]);
         // 형식이 틀린 JSON 도 말로 취급한다.
         assert!(parse_reply("{\"actions\": \"oops\"}").done);
+    }
+
+    #[test]
+    fn finds_the_action_object_after_braces_in_the_preamble() {
+        let text = "경로의 {id} 자리를 바꾸겠습니다. { 이건 JSON 이 아님 }\n{\"actions\":[{\"type\":\"say\",\"text\":\"완료\"}],\"done\":true}";
+        let reply = parse_reply(text);
+        assert_eq!(reply.actions, [Action::Say { text: "완료".into() }]);
+        assert!(find_reply("설명만 {id} 있고 객체는 없음").is_err());
+        assert!(find_reply("{\"actions\":[").unwrap_err().contains("닫히지"));
     }
 }

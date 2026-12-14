@@ -19,6 +19,8 @@ export interface Step {
   skills: string[];
   verify?: string | null;
   gate?: 'approval' | 'exit' | null;
+  /** 게이트에서 반려·미달이면 되돌아가 다시 할 단계 id. 없으면 바로 앞의 작업 단계 */
+  rework?: string | null;
   handoff: { to: string; artifact: string }[];
 }
 
@@ -336,7 +338,7 @@ export type RunEventBody =
   | { type: 'circuit.open'; stepId: string; role: string; attempts: number }
   | { type: 'handoff'; stepId: string; from: string; to: string; artifact: string; kind: HandoffKind }
   | { type: 'approval.requested'; stepId: string; role: string; summary: string }
-  | { type: 'approval.resolved'; stepId: string; role: string; approved: boolean }
+  | { type: 'approval.resolved'; stepId: string; role: string; approved: boolean; reason?: string | null }
   | { type: 'checkpoint.saved'; stepId: string; role: string; hash: string; files: number }
   | { type: 'exit.checked'; stepId: string; role: string; met: boolean; items: ExitItem[] }
   | { type: 'requirements.checked'; stepId: string; role: string; required: boolean; items: RequirementItem[] }

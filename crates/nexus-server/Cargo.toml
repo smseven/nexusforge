@@ -16,6 +16,9 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tower-http = { version = "0.7.1", features = ["fs", "cors"] }
 
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+
 [[bin]]
 name = "nexusforge"
 path = "src/main.rs"

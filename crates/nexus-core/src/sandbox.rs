@@ -6,11 +6,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::config::{HarnessConfig, Runtime};
-use crate::hooks::{run_shell, CommandOutput};
+use crate::hooks::{read_capped, run_shell, CommandOutput, OUTPUT_LIMIT};
 
 /// 컨테이너 안에서 작업공간이 보이는 경로
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
@@ -105,12 +104,11 @@ async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -
             }
         }
     };
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut stderr = child.stderr.take().expect("stderr piped");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
     let work = async {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let (_, _, status) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), child.wait());
+        let (mut out, err, status) =
+            tokio::join!(read_capped(stdout, OUTPUT_LIMIT), read_capped(stderr, OUTPUT_LIMIT), child.wait());
         out.extend_from_slice(&err);
         (status.ok().and_then(|s| s.code()), String::from_utf8_lossy(&out).into_owned())
     };
@@ -134,10 +132,32 @@ async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -
     }
 }
 
+/// `docker run` 에 그대로 넘기는 설정 값이 옵션으로 읽히지 않는지 확인한다.
+/// `-` 로 시작하는 이미지 이름은 `--privileged` 같은 옵션을 끼워 넣을 수 있다.
+fn check_docker_values(cfg: &HarnessConfig) -> Result<(), String> {
+    for (label, value) in [("image", &cfg.sandbox.image), ("network", &cfg.sandbox.network)] {
+        let bad = value.is_empty() || value.starts_with('-') || value.chars().any(|c| c.is_whitespace() || c.is_control());
+        if bad {
+            return Err(format!("sandbox.{label} 값 '{value}' 은(는) 쓸 수 없습니다"));
+        }
+    }
+    // 컨테이너가 호스트의 네트워크·다른 컨테이너의 네트워크에 붙지 못하게 한다.
+    let network = cfg.sandbox.network.to_lowercase();
+    if network == "host" || network.starts_with("container:") {
+        return Err(format!("sandbox.network = '{}' 는 격리를 깨므로 쓸 수 없습니다", cfg.sandbox.network));
+    }
+    Ok(())
+}
+
 /// 설정된 런타임으로 명령 하나를 실행한다. Docker 를 쓸 수 없어도 호스트로 넘어가지 않고 실패한다.
 pub async fn exec(cfg: &HarnessConfig, command: &str, workspace: &Path) -> CommandOutput {
     match cfg.sandbox.runtime {
-        Runtime::Docker => run_docker(cfg, command, workspace).await,
+        Runtime::Docker => {
+            if let Err(why) = check_docker_values(cfg) {
+                return CommandOutput { exit_code: None, output: why, duration_ms: 0, timed_out: false };
+            }
+            run_docker(cfg, command, workspace).await
+        }
         Runtime::Host => run_shell(command, workspace, cfg.sandbox.timeout_ms).await,
     }
 }
@@ -274,6 +294,26 @@ mod tests {
         assert!(!image_listed(list, "alpine"));
         assert!(!image_listed(list, "node@sha256:abc"));
         assert!(!image_listed("", "node:24-alpine"));
+    }
+
+    #[tokio::test]
+    async fn option_like_or_host_sharing_values_are_refused_before_docker_runs() {
+        for (image, network) in [("--privileged", "none"), ("node:24", "--network=host"), ("node 24", "none"), ("node:24", "host"), ("node:24", "container:abc")] {
+            let mut cfg = HarnessConfig::parse("[sandbox]\nruntime = 'docker'\n").unwrap();
+            cfg.sandbox.image = image.into();
+            cfg.sandbox.network = network.into();
+            let out = exec(&cfg, "node -v", Path::new(".")).await;
+            assert!(out.exit_code.is_none() && out.output.contains("쓸 수 없습니다"), "{image} {network}: {}", out.output);
+        }
+        let ok = HarnessConfig::parse("[sandbox]\nruntime = 'docker'\nimage = 'registry.local:5000/tools/node:24'\nnetwork = 'bridge'\n").unwrap();
+        assert!(check_docker_values(&ok).is_ok());
+    }
+
+    #[test]
+    fn a_missing_harness_file_does_not_mean_running_on_the_host() {
+        let dir = std::env::temp_dir().join(format!("nexus-no-harness-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(HarnessConfig::load(&dir).unwrap().sandbox.runtime, Runtime::Docker);
     }
 
     #[tokio::test]

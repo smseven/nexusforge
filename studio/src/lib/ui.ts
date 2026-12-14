@@ -23,6 +23,50 @@ export function useEscape(onClose: () => void) {
   }, []);
 }
 
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * 대화상자의 키보드 동작: Esc 로 닫기(`useEscape`), 열 때 대화상자로 포커스 옮기기,
+ * Tab 이 대화상자 밖으로 나가지 않게 하기, 닫을 때 열기 전의 자리로 포커스 돌려주기.
+ * 돌려주는 `ref` 를 `role="dialog"` 요소에 단다.
+ */
+export function useDialog<T extends HTMLElement>(onClose: () => void) {
+  useEscape(onClose);
+  const ref = useRef<T>(null);
+  useEffect(() => {
+    const el = ref.current;
+    const before = document.activeElement as HTMLElement | null;
+    if (el && !el.contains(document.activeElement)) {
+      if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1');
+      el.focus({ preventScroll: true });
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab' || !el) return;
+      const items = [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((n) => n.offsetParent !== null);
+      if (items.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey && (active === first || active === el)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    el?.addEventListener('keydown', onKey);
+    return () => {
+      el?.removeEventListener('keydown', onKey);
+      if (before && before.isConnected) before.focus({ preventScroll: true });
+    };
+  }, []);
+  return ref;
+}
+
 /**
  * 새 항목이 쌓이는 목록을 맨 아래에 붙여 둔다. 사용자가 위로 올려 읽는 중이면 끌어내리지 않는다.
  * 돌려주는 `ref` 는 스크롤되는 요소에, `onScroll` 은 그 요소의 스크롤 이벤트에 단다.

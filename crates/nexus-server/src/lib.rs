@@ -75,6 +75,47 @@ fn api_error(status: StatusCode, message: impl ToString) -> ApiError {
     (status, Json(json!({ "error": message.to_string() })))
 }
 
+/// 개발용 Studio(next dev)의 출처. 이 출처에서 오는 요청만 다른 출처여도 받는다.
+const DEV_ORIGINS: [&str; 2] = ["http://localhost:3000", "http://127.0.0.1:3000"];
+
+/// `Host` 가 이 PC 를 가리키는 이름인가(포트는 무엇이든). 다른 이름이면 이 서버를 다른 사이트 주소로 부른 것이다.
+fn is_local_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(name, port)| if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }),
+    };
+    matches!(name.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+/// 이 요청을 받아도 되는가. 받을 수 없으면 이유를 돌려준다.
+/// 로컬 API 는 파일을 쓰고 명령을 실행한다. 127.0.0.1 에만 열려 있어도, 사용자가 연 다른 웹사이트가
+/// 브라우저를 시켜 부를 수 있다: 자기 도메인을 127.0.0.1 로 바꿔 가리키거나(DNS rebinding),
+/// 본문 없는 POST 를 보내는(CSRF) 방법이다. `Host` 와 `Origin` 으로 둘을 막는다.
+fn request_allowed(headers: &axum::http::HeaderMap) -> Result<(), &'static str> {
+    let text = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    let host = text(header::HOST).ok_or("Host 헤더가 없습니다")?;
+    if !is_local_host(host) {
+        return Err("이 서버는 127.0.0.1, localhost 주소로만 부를 수 있습니다");
+    }
+    // 브라우저는 다른 출처에서 보내는 요청에 Origin 을 붙인다. 붙어 있으면 이 서버 자신이거나 개발용 Studio 여야 한다.
+    if let Some(origin) = text(header::ORIGIN) {
+        let same = origin.strip_prefix("http://").is_some_and(|rest| rest.eq_ignore_ascii_case(host));
+        if !same && !DEV_ORIGINS.contains(&origin) {
+            return Err("다른 웹사이트에서 온 요청은 받지 않습니다");
+        }
+    } else if headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()).is_some_and(|site| site == "cross-site") {
+        return Err("다른 웹사이트에서 온 요청은 받지 않습니다");
+    }
+    Ok(())
+}
+
+async fn guard_local(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    match request_allowed(request.headers()) {
+        Ok(()) => next.run(request).await,
+        Err(why) => api_error(StatusCode::FORBIDDEN, why).into_response(),
+    }
+}
+
 /// SOP·스킬·하네스 설정을 매번 디스크에서 다시 읽는다. 파일을 추가하면 새로고침만으로 반영된다.
 async fn bootstrap(State(state): State<Shared>) -> Result<Json<Value>, ApiError> {
     let root = &state.cfg.root;
@@ -474,17 +515,25 @@ async fn run_config(State(state): State<Shared>, Path(id): Path<String>) -> Resu
     })))
 }
 
+/// 실행 이벤트를 흘려보낸다. 이벤트마다 번호(`id`)를 붙여, 연결이 끊겼다 다시 붙은 화면이
+/// `Last-Event-ID` 로 그 뒤의 이벤트만 이어받게 한다.
 async fn run_events(
     State(state): State<Shared>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let run = find_run(&state, &id)?;
+    let after: u64 = headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     let (past, rx) = run.subscribe();
     let last = past.last().map(|e| e.seq).unwrap_or(0);
-    let live = BroadcastStream::new(rx).filter_map(move |r| async move { r.ok().filter(|e| e.seq > last) });
-    let stream = stream::iter(past)
+    // 화면이 느려 놓친 이벤트가 생기면(Lagged) 흐름을 끝낸다. 화면이 다시 붙으면서 기록에서 빠진 것을 이어받는다.
+    // 조용히 건너뛰면 화면 상태가 기록과 어긋난 채로 남는다.
+    let live = BroadcastStream::new(rx)
+        .take_while(|r| futures::future::ready(r.is_ok()))
+        .filter_map(move |r| async move { r.ok().filter(|e| e.seq > last) });
+    let stream = stream::iter(past.into_iter().filter(move |e| e.seq > after))
         .chain(live)
-        .map(|e| Ok(Event::default().data(serde_json::to_string(&e).unwrap_or_default())));
+        .map(|e| Ok(Event::default().id(e.seq.to_string()).data(serde_json::to_string(&e).unwrap_or_default())));
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -493,6 +542,9 @@ async fn run_events(
 struct Approval {
     step_id: String,
     approved: bool,
+    /// 반려 사유. 재개하면 재작업 단계의 에이전트에게 전달된다.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 async fn approve(
@@ -501,7 +553,10 @@ async fn approve(
     Json(req): Json<Approval>,
 ) -> Result<Json<Value>, ApiError> {
     let run = find_run(&state, &id)?;
-    if run.resolve_approval(&req.step_id, req.approved) {
+    if req.reason.as_deref().is_some_and(|r| r.chars().count() > 2_000) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "사유가 너무 깁니다. 2,000자 이하로 줄이세요"));
+    }
+    if run.resolve_approval_with(&req.step_id, req.approved, req.reason) {
         Ok(Json(json!({ "ok": true })))
     } else {
         Err(api_error(StatusCode::CONFLICT, "대기 중인 승인 요청이 없습니다"))
@@ -826,14 +881,18 @@ async fn run_file(
     Query(q): Query<FileQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let run = find_run(&state, &id)?;
-    // 보호 경로 규칙 없이 "작업 폴더 밖 금지"만 적용한다.
-    if let Some(v) = guardrails::check_path(&HarnessConfig::default(), &q.path) {
-        return Err(api_error(StatusCode::BAD_REQUEST, v.detail));
-    }
-    let bytes = std::fs::read(run.workspace().join(&q.path)).map_err(|_| api_error(StatusCode::NOT_FOUND, "파일이 없습니다"))?;
-    const LIMIT: usize = 200_000;
-    let truncated = bytes.len() > LIMIT;
-    let content = String::from_utf8_lossy(&bytes[..bytes.len().min(LIMIT)]).into_owned();
+    // 보호 경로 규칙 없이 "작업 폴더 밖 금지"만 적용한다. 링크를 거쳐 작업 폴더 밖을 읽지도 않는다.
+    let path = guardrails::resolve(&HarnessConfig::default(), &run.workspace(), &q.path)
+        .map_err(|v| api_error(StatusCode::BAD_REQUEST, v.detail))?;
+    // 화면에 보여 줄 만큼만 읽는다. 큰 파일을 통째로 메모리에 올리지 않는다.
+    const LIMIT: u64 = 200_000;
+    use std::io::Read as _;
+    let file = std::fs::File::open(&path).map_err(|_| api_error(StatusCode::NOT_FOUND, "파일이 없습니다"))?;
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes).map_err(|_| api_error(StatusCode::NOT_FOUND, "파일을 읽을 수 없습니다"))?;
+    let truncated = size > LIMIT;
+    let content = String::from_utf8_lossy(&bytes).into_owned();
     Ok(Json(json!({ "path": q.path, "content": content, "truncated": truncated })))
 }
 
@@ -1119,6 +1178,8 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/chat/{id}/stop", post(chat_stop))
         .with_state(state)
         .fallback_service(ServeDir::new(&studio).fallback(ServeFile::new(studio.join("index.html"))))
+        // 다른 사이트 주소로 부른 요청과 다른 웹사이트가 보낸 요청은 어떤 경로든 받지 않는다.
+        .layer(axum::middleware::from_fn(guard_local))
         // 다른 웹사이트가 이 로컬 API 를 부르지 못하게, 개발용 Studio(next dev) 출처만 허용한다.
         .layer(
             CorsLayer::new()

@@ -102,6 +102,9 @@ pub fn check(name: &str, data: &[u8], media_kinds: &[Kind]) -> Result<Kind> {
     Ok(kind)
 }
 
+/// 보관할 파일 이름의 최대 길이(글자)
+const NAME_LIMIT: usize = 80;
+
 /// 보관할 파일 이름. 경로 구분자와 제어 문자를 없애고 길이를 제한한다.
 fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
@@ -110,7 +113,9 @@ fn safe_name(name: &str) -> String {
         .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '(' | ')') { c } else { '_' })
         .collect();
     let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
-    let limited: String = cleaned.chars().take(80).collect();
+    let limited: String = cleaned.chars().take(NAME_LIMIT).collect();
+    // 자른 자리가 점이나 공백이면 떼어 낸다. 그대로 두면 다시 정리했을 때 이름이 달라져 읽을 수 없게 된다.
+    let limited = limited.trim_matches(|c| c == '.' || c == ' ').to_string();
     if limited.is_empty() {
         "attachment".into()
     } else {
@@ -145,7 +150,11 @@ impl Store {
         let mut stored = shown.clone();
         let mut n = 2;
         while self.dir.join(&stored).exists() {
-            stored = format!("{stem}-{n}{ext}");
+            // 번호를 붙여도 길이 제한 안에 들게 이름 앞부분을 줄인다. 넘으면 보관한 자료를 다시 읽지 못한다.
+            let suffix = format!("-{n}{ext}");
+            let room = NAME_LIMIT.saturating_sub(suffix.chars().count());
+            let short: String = stem.chars().take(room).collect();
+            stored = safe_name(&format!("{}{suffix}", short.trim_end_matches(['.', ' '])));
             n += 1;
         }
         std::fs::write(self.dir.join(&stored), data)?;
@@ -204,6 +213,19 @@ mod tests {
         assert_eq!((note.name.as_str(), note.kind), ("_메모_.md", Kind::Text));
         assert_eq!(store.read_text("_메모_.md").unwrap(), "# 제목\n");
         assert!(dir.join("attachments").join("화면 캡처.png").is_file(), "실행 기록 폴더의 attachments 아래에 둔다");
+
+        // 길이 제한에 걸리는 이름도 번호를 붙여 보관한 뒤 다시 읽을 수 있다.
+        let long = format!("{}.md", "가".repeat(120));
+        let names: Vec<String> = (0..3).map(|_| store.save(&long, "# 긴 이름\n".as_bytes()).unwrap().name).collect();
+        assert!(names.iter().all(|n| n.chars().count() <= NAME_LIMIT), "{names:?}");
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{names:?}");
+        for name in &names {
+            assert_eq!(store.read_text(name).unwrap(), "# 긴 이름\n");
+        }
+        // 잘린 자리가 점이어도 다시 읽을 수 있다.
+        let dotted = format!("{}.{}.txt", "a".repeat(79), "b");
+        let saved = store.save(&dotted, b"x").unwrap();
+        assert_eq!(store.read_text(&saved.name).unwrap(), "x");
 
         assert!(store.save("empty.txt", b"").unwrap_err().to_string().contains("빈 파일"));
         assert!(store.save("app.zip", b"PK\x03\x04\x00\x00binary").unwrap_err().to_string().contains("읽을 수 없는 형식"));

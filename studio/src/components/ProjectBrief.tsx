@@ -3,7 +3,7 @@
 import { useState } from 'react';
 
 import type { BriefField, BriefTemplate, HarnessPreset } from '@/lib/types';
-import { useEscape } from '@/lib/ui';
+import { useDialog } from '@/lib/ui';
 
 type Kind = BriefTemplate['kind'];
 
@@ -91,7 +91,7 @@ export function ProjectBrief({
 }) {
   const [value, setValue] = useState<ProjectBriefValue>(() => initial ?? emptyBrief());
   const [withHarness, setWithHarness] = useState(true);
-  useEscape(onClose);
+  const dialog = useDialog<HTMLDivElement>(onClose);
 
   const pick = (kind: Kind, id: string) => templates.find((t) => t.kind === kind && t.id === id) ?? null;
   /** 고른 템플릿들의 같은 항목을 업종 → 아키텍처 → 언어 순으로 이어 붙인다. */
@@ -132,7 +132,7 @@ export function ProjectBrief({
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal modal-wide" role="dialog" aria-modal="true" aria-label="프로젝트 설정">
+      <div ref={dialog} className="modal modal-wide" role="dialog" aria-modal="true" aria-label="프로젝트 설정">
         <header className="modal-head">
           <div>
             <h2>프로젝트 설정</h2>

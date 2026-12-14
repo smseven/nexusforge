@@ -44,8 +44,9 @@ export const api = {
   runConfig: (runId: string) => request<RunConfig>(`/api/runs/${runId}/config`),
   stopRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/stop`, {}),
   resumeRun: (runId: string) => request<{ ok: boolean }>(`/api/runs/${runId}/resume`, {}),
-  approve: (runId: string, stepId: string, approved: boolean) =>
-    request<{ ok: boolean }>(`/api/runs/${runId}/approval`, { stepId, approved }),
+  /** 승인 요청에 답한다. 반려 사유는 재개할 때 다시 할 단계의 에이전트에게 전달된다. */
+  approve: (runId: string, stepId: string, approved: boolean, reason?: string) =>
+    request<{ ok: boolean }>(`/api/runs/${runId}/approval`, { stepId, approved, reason }),
   startChat: (engine: string, harnessToml?: string, repoPath?: string, brief?: string, referencePath?: string, model?: string) =>
     request<{ sessionId: string; engine: string; harness: string; workspace: string }>('/api/chat', {
       engine,
@@ -107,9 +108,16 @@ export const api = {
     request<{ path: string }>('/api/harness/save', { path, toml, overwrite }),
 };
 
+/** 연결이 끊긴 뒤 브라우저가 다시 붙기를 기다리는 시간. 넘으면 끊긴 것으로 알린다. */
+const RECONNECT_GRACE_MS = 15_000;
+
 /**
- * 실행 이벤트를 구독한다. 실행이 끝나면 스스로 닫는다. 돌려주는 함수로 직접 닫을 수도 있다.
- * `keepOpen` 이면 끝난 뒤에도 열어 둔다(저장소를 연결한 실행은 끝난 뒤에 커밋 이벤트가 온다).
+ * 실행 이벤트를 구독한다. 실행이 완료되면 스스로 닫는다. 돌려주는 함수로 직접 닫을 수도 있다.
+ * `keepOpen` 이면 완료된 뒤에도 열어 둔다(저장소를 연결한 실행은 끝난 뒤에 커밋 이벤트가 온다).
+ * 실패하거나 멈춘 실행은 재개할 수 있으므로 닫지 않는다.
+ *
+ * 연결이 끊기면 브라우저가 알아서 다시 붙고, 서버는 마지막으로 받은 번호 뒤의 이벤트만 다시 보낸다.
+ * 그래도 같은 이벤트가 두 번 오면 번호(`seq`)로 걸러 낸다.
  */
 export function subscribe(
   runId: string,
@@ -118,17 +126,39 @@ export function subscribe(
   keepOpen = false,
 ): () => void {
   const source = new EventSource(`${BASE}/api/runs/${runId}/events`);
+  let lastSeq = 0;
+  let giveUp: ReturnType<typeof setTimeout> | null = null;
+  const settle = () => {
+    if (giveUp) clearTimeout(giveUp);
+    giveUp = null;
+  };
+  const close = () => {
+    settle();
+    source.close();
+  };
+  source.onopen = settle;
   source.onmessage = (m) => {
+    settle();
     const event = JSON.parse(m.data) as RunEvent;
+    if (event.seq <= lastSeq) return;
+    lastSeq = event.seq;
     onEvent(event);
-    if (!keepOpen && (event.type === 'run.completed' || event.type === 'run.failed')) {
-      source.close();
-    }
+    if (!keepOpen && event.type === 'run.completed') close();
   };
   source.onerror = () => {
-    if (source.readyState === EventSource.CLOSED) return;
-    source.close();
-    onError();
+    // 서버가 거절했으면(없는 실행 등) 브라우저가 다시 붙지 않는다.
+    if (source.readyState === EventSource.CLOSED) {
+      settle();
+      onError();
+      return;
+    }
+    // 다시 붙는 중이다. 한동안 붙지 못하면 끊긴 것으로 본다.
+    if (!giveUp) {
+      giveUp = setTimeout(() => {
+        close();
+        onError();
+      }, RECONNECT_GRACE_MS);
+    }
   };
-  return () => source.close();
+  return close;
 }

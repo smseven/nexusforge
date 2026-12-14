@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 
 import { api } from '@/lib/api';
 import type { RunSummary, Sop } from '@/lib/types';
-import { useEscape } from '@/lib/ui';
+import { useDialog } from '@/lib/ui';
 
 const time = new Intl.DateTimeFormat('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 
@@ -52,7 +52,7 @@ export function History({
   const [confirming, setConfirming] = useState<{ id: string; uncommitted: number } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  useEscape(onClose);
+  const dialog = useDialog<HTMLDivElement>(onClose);
 
   const remove = async (run: RunSummary, discardChanges: boolean) => {
     setDeleting(true);
@@ -95,7 +95,7 @@ export function History({
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label="지난 실행">
+      <div ref={dialog} className="modal" role="dialog" aria-modal="true" aria-label="지난 실행">
         <header className="modal-head">
           <div>
             <h2>지난 실행</h2>

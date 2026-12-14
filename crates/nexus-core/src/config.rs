@@ -114,11 +114,14 @@ impl HarnessConfig {
         Ok(toml::from_str(text)?)
     }
 
-    /// `<root>/harness.toml` 을 읽는다. 파일이 없으면 기본값.
+    /// `<root>/harness.toml` 을 읽는다. 파일이 없으면 기본값이되, 명령은 컨테이너에서 실행한다.
+    /// 설정 파일을 잃어버렸다고 격리 없이 이 PC 에서 명령을 실행하게 되지 않게 한다.
     pub fn load(root: &Path) -> Result<Self> {
         let path = root.join("harness.toml");
         if !path.is_file() {
-            return Ok(Self::default());
+            let mut config = Self::default();
+            config.sandbox.runtime = Runtime::Docker;
+            return Ok(config);
         }
         let text = std::fs::read_to_string(&path)?;
         Self::parse(&text).with_context(|| format!("harness.toml 오류: {}", path.display()))

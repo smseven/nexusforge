@@ -1,0 +1,147 @@
+//! 서버 경계 테스트: 누가 로컬 API 를 부를 수 있는지, 작업 폴더 파일 조회가 폴더 밖으로 나가지 않는지.
+
+use std::path::PathBuf;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use nexus_server::{router, AppConfig};
+use tower::ServiceExt as _;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn app(name: &str) -> (axum::Router, PathBuf) {
+    let data = std::env::temp_dir().join(format!("nexus-server-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let cfg = AppConfig { root: root(), data: data.clone(), studio: data.join("studio"), pace_ms: 0 };
+    (router(cfg), data)
+}
+
+fn request(method: &str, uri: &str, headers: &[(&str, &str)], body: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    builder.body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap()
+}
+
+async fn status(app: &axum::Router, req: Request<Body>) -> StatusCode {
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+async fn json(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+    let response = app.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+#[tokio::test]
+async fn only_this_pc_and_this_page_may_call_the_api() {
+    let (app, _) = app("guard");
+    let local = [("host", "127.0.0.1:4777")];
+    assert_eq!(status(&app, request("GET", "/api/bootstrap", &local, None)).await, StatusCode::OK);
+    assert_eq!(status(&app, request("GET", "/api/bootstrap", &[("host", "localhost:4777")], None)).await, StatusCode::OK);
+    assert_eq!(status(&app, request("GET", "/api/bootstrap", &[("host", "[::1]:4777")], None)).await, StatusCode::OK);
+
+    // 다른 사이트의 도메인이 127.0.0.1 을 가리키게 해 부르는 요청(DNS rebinding)
+    for host in ["evil.example:4777", "evil.example", "127.0.0.1.evil.example:4777", "localhost.evil.example"] {
+        assert_eq!(status(&app, request("GET", "/api/bootstrap", &[("host", host)], None)).await, StatusCode::FORBIDDEN, "{host}");
+    }
+    assert_eq!(status(&app, request("GET", "/api/bootstrap", &[], None)).await, StatusCode::FORBIDDEN);
+
+    // 다른 웹사이트가 보내는 본문 없는 POST(CSRF). 실행이 없어도 404 가 아니라 403 이어야 한다.
+    let cross = [("host", "127.0.0.1:4777"), ("origin", "https://evil.example")];
+    for path in ["/api/runs/x/stop", "/api/runs/x/resume", "/api/chat/x/stop", "/api/memory/x/delete", "/api/runs/x/delete"] {
+        assert_eq!(status(&app, request("POST", path, &cross, None)).await, StatusCode::FORBIDDEN, "{path}");
+    }
+    let other_port = [("host", "127.0.0.1:4777"), ("origin", "http://127.0.0.1:8080")];
+    assert_eq!(status(&app, request("POST", "/api/runs/x/stop", &other_port, None)).await, StatusCode::FORBIDDEN);
+    let fetch_site = [("host", "127.0.0.1:4777"), ("sec-fetch-site", "cross-site")];
+    assert_eq!(status(&app, request("POST", "/api/runs/x/stop", &fetch_site, None)).await, StatusCode::FORBIDDEN);
+
+    // 이 서버가 내준 화면과 개발용 Studio 는 부를 수 있다(없는 실행이라 404).
+    let same = [("host", "127.0.0.1:4777"), ("origin", "http://127.0.0.1:4777")];
+    assert_eq!(status(&app, request("POST", "/api/runs/x/stop", &same, None)).await, StatusCode::NOT_FOUND);
+    let dev = [("host", "127.0.0.1:4777"), ("origin", "http://localhost:3000")];
+    assert_eq!(status(&app, request("POST", "/api/runs/x/stop", &dev, None)).await, StatusCode::NOT_FOUND);
+    // 브라우저가 아닌 호출(검증 스크립트)은 Origin 이 없다.
+    assert_eq!(status(&app, request("POST", "/api/runs/x/stop", &local, None)).await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn workspace_file_api_stays_inside_the_workspace() {
+    let (app, data) = app("files");
+    let local = [("host", "127.0.0.1:4777")];
+    let body = r#"{"sopId":"fullstack-feature","goal":"링크 확인"}"#;
+    let (code, started) = json(&app, request("POST", "/api/runs", &local, Some(body))).await;
+    assert_eq!(code, StatusCode::OK, "{started}");
+    let id = started["runId"].as_str().unwrap().to_string();
+    let stop = request("POST", &format!("/api/runs/{id}/stop"), &local, None);
+    let _ = status(&app, stop).await;
+
+    let workspace: PathBuf = {
+        let (_, files) = json(&app, request("GET", &format!("/api/runs/{id}/files"), &local, None)).await;
+        PathBuf::from(files["workspace"].as_str().unwrap())
+    };
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("big.txt"), "가".repeat(100_000)).unwrap();
+    let outside = data.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "비밀 내용").unwrap();
+    #[cfg(windows)]
+    let linked = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(workspace.join("link")).arg(&outside).output().is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let linked = std::os::unix::fs::symlink(&outside, workspace.join("link")).is_ok();
+    assert!(linked);
+
+    let file = |path: &str| request("GET", &format!("/api/runs/{id}/file?path={path}"), &local, None);
+    let (code, body) = json(&app, file("link/secret.txt")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert!(!body.to_string().contains("비밀 내용"));
+    assert_eq!(status(&app, file("../outside/secret.txt")).await, StatusCode::BAD_REQUEST);
+    // 큰 파일은 앞부분만 읽어 돌려준다.
+    let (code, body) = json(&app, file("big.txt")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["truncated"], true);
+    // 잘린 자리의 글자 하나는 대체 문자가 될 수 있다.
+    assert!(body["content"].as_str().unwrap().len() <= 200_003);
+}
+
+/// 이벤트 흐름의 앞부분을 글로 읽는다. 흐름은 끝나지 않으므로 잠깐만 읽는다.
+async fn read_events(app: &axum::Router, req: Request<Body>) -> String {
+    use futures::StreamExt as _;
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let mut text = String::new();
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    text
+}
+
+#[tokio::test]
+async fn events_carry_ids_and_a_reconnect_gets_only_what_it_missed() {
+    let (app, _) = app("events");
+    let local = [("host", "127.0.0.1:4777")];
+    let (_, started) = json(&app, request("POST", "/api/runs", &local, Some(r#"{"sopId":"fullstack-feature","goal":"이벤트 확인"}"#))).await;
+    let id = started["runId"].as_str().unwrap().to_string();
+    let _ = status(&app, request("POST", &format!("/api/runs/{id}/stop"), &local, None)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let all = read_events(&app, request("GET", &format!("/api/runs/{id}/events"), &local, None)).await;
+    let ids: Vec<u64> = all.lines().filter_map(|l| l.strip_prefix("id:")).map(|v| v.trim().parse().unwrap()).collect();
+    assert!(ids.len() >= 2 && ids[0] == 1, "{all}");
+    assert!(ids.windows(2).all(|w| w[1] == w[0] + 1), "{ids:?}");
+
+    let resume = [("host", "127.0.0.1:4777"), ("last-event-id", "1")];
+    let rest = read_events(&app, request("GET", &format!("/api/runs/{id}/events"), &resume, None)).await;
+    let rest_ids: Vec<u64> = rest.lines().filter_map(|l| l.strip_prefix("id:")).map(|v| v.trim().parse().unwrap()).collect();
+    assert_eq!(rest_ids, ids[1..], "이미 받은 이벤트는 다시 보내지 않는다");
+}

@@ -2166,6 +2166,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "tower",
  "tower-http 0.7.1",
 ]
 
@@ -2173,6 +2174,7 @@ dependencies = [
 name = "nexusforge-desktop"
 version = "0.1.0"
 dependencies = [
+ "nexus-core",
  "nexus-server",
  "tauri",
  "tauri-build",

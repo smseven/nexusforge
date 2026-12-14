@@ -637,6 +637,86 @@ x"[..])).collect();
         nexus_core::checkpoint::list_files(&s.run.workspace()).unwrap().is_empty()
     }
 
+    /// 깨진 코드를 쓴 뒤 고치지 않고 "끝났다"고만 하면 완료가 아니다. 고쳐야 끝난다.
+    #[tokio::test]
+    async fn a_failed_check_cannot_be_skipped_by_claiming_done() {
+        let model = Scripted::new(&[
+            r#"{"actions":[{"type":"write","path":"b.mjs","content":"const x = (;"}],"done":false}"#,
+            r#"{"actions":[{"type":"say","text":"다 됐습니다"}],"done":true}"#,
+            r#"{"actions":[{"type":"write","path":"b.mjs","content":"export const x = 1;\n"}],"done":true}"#,
+        ]);
+        let s = session(model.clone(), "chat-no-skip");
+        assert!(s.try_begin());
+        s.clone().run_turn("모듈 하나 만들어줘".into()).await;
+        let prompts = model.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3, "끝났다는 말만으로는 턴이 끝나지 않는다");
+        assert!(prompts[2].contains("STILL FAILING"), "{}", prompts[2]);
+        let t = types(&s.run.events());
+        assert!(t.contains(&"step.completed".to_string()) && !t.contains(&"turn.failed".to_string()), "{t:?}");
+        assert_eq!(std::fs::read_to_string(s.run.workspace().join("b.mjs")).unwrap(), "export const x = 1;\n");
+    }
+
+    /// 답이 늦는 모델. 중단 요청이 엔진 호출을 기다리지 않는지 본다.
+    struct Slow;
+
+    #[async_trait]
+    impl ChatModel for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        async fn complete(&self, _prompt: &str) -> anyhow::Result<String> {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            Ok(r#"{"actions":[{"type":"write","path":"late.mjs","content":"export const late = 1;\n"}],"done":true}"#.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_a_waiting_engine_call_and_runs_none_of_its_actions() {
+        let sop = load_sops(&root()).unwrap().into_iter().find(|s| s.interactive).unwrap();
+        let s = ChatSession::new(&sop, Arc::new(Slow), host_config(), SkillRegistry::load(&root()).unwrap(), &data_dir("chat-stop")).unwrap();
+        assert!(s.try_begin());
+        let turn = tokio::spawn(s.clone().run_turn("오래 걸리는 일".into()));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        s.stop();
+        turn.await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "중단이 엔진 답을 기다렸다");
+        assert!(!s.is_busy());
+        assert!(!s.run.workspace().join("late.mjs").exists());
+        let failed = s.run.events().iter().any(|e| matches!(&e.body, EventBody::TurnFailed { reason, .. } if reason.contains("중단")));
+        assert!(failed, "{:?}", types(&s.run.events()));
+    }
+
+    /// 작업 폴더 안의 링크를 거쳐 폴더 밖을 읽거나 쓰지 못한다.
+    #[tokio::test]
+    async fn links_inside_the_workspace_cannot_be_used_to_leave_it() {
+        let model = Scripted::new(&[
+            r#"{"actions":[{"type":"read","path":"link/secret.txt"},{"type":"write","path":"link/new.txt","content":"x"},{"type":"edit","path":"link/secret.txt","find":"비밀","replace":"y"},{"type":"search","query":"비밀"}],"done":false}"#,
+            r#"{"actions":[{"type":"say","text":"끝"}],"done":true}"#,
+        ]);
+        let s = session(model.clone(), "chat-links");
+        let outside = data_dir("chat-links-outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "비밀 내용").unwrap();
+        let workspace = s.run.workspace();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(workspace.join("link")).arg(&outside).output().is_ok_and(|o| o.status.success());
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&outside, workspace.join("link")).is_ok();
+        assert!(linked, "링크를 만들지 못했습니다");
+
+        assert!(s.try_begin());
+        s.clone().run_turn("링크를 읽어줘".into()).await;
+        let prompts = model.prompts.lock().unwrap();
+        assert!(!prompts[1].contains("비밀 내용"), "링크 너머의 내용이 프롬프트에 실렸다");
+        let blocked = s.run.events().iter().filter(|e| matches!(&e.body, EventBody::GuardrailBlocked { rule, .. } if rule == "path_escape")).count();
+        assert_eq!(blocked, 3, "읽기·쓰기·수정이 모두 막혀야 한다");
+        assert!(!outside.join("new.txt").exists());
+        assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap(), "비밀 내용");
+        // 체크포인트도 링크를 따라가지 않는다.
+        assert!(nexus_core::checkpoint::list_files(&workspace).unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn engine_failure_and_circuit_breaker_end_the_turn_but_not_the_session() {
         let broken = r#"{"actions":[{"type":"write","path":"b.mjs","content":"const x = (;"}],"done":false}"#;

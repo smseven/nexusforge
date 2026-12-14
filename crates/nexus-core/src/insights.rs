@@ -170,8 +170,25 @@ fn now() -> u64 {
 static SKILL_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{1,40}$").unwrap());
 
 /// 허용 목록에 넣자고 제안할 수 없는 명령. 임의 코드 실행·다운로드·권한 상승으로 이어진다.
-const NEVER_ALLOW: [&str; 14] =
-    ["sh", "bash", "zsh", "cmd", "powershell", "pwsh", "curl", "wget", "docker", "sudo", "ssh", "nc", "rm", "git push"];
+/// 프로그램 이름으로 맞춘다: `/bin/sh`, `cmd.exe`, `PowerShell.EXE` 도 같은 것으로 본다.
+const NEVER_ALLOW: [&str; 34] = [
+    "sh", "bash", "zsh", "dash", "ash", "fish", "ksh", "csh", "busybox", "cmd", "powershell", "pwsh", "wsl",
+    "python", "python3", "perl", "ruby", "php", "lua", "env", "xargs", "find", "nohup", "eval", "exec",
+    "curl", "wget", "docker", "sudo", "su", "ssh", "scp", "nc", "rm",
+];
+/// 첫 낱말과 둘째 낱말로 맞추는 금지 명령
+const NEVER_ALLOW_PAIRS: [&str; 2] = ["git push", "git config"];
+
+/// 명령의 프로그램 이름: 경로와 실행 파일 확장자를 떼고 소문자로 바꾼다.
+fn program_name(word: &str) -> String {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com", ".ps1", ".sh"] {
+        if let Some(stem) = base.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    base
+}
 
 /// 제안 하나가 받아들일 수 있는 형태인지 검사한다. 통과하면 효과 분류를 돌려준다.
 pub fn validate(change: &Change, cfg: &HarnessConfig, existing_skills: &[String]) -> Result<Effect> {
@@ -206,10 +223,13 @@ pub fn validate(change: &Change, cfg: &HarnessConfig, existing_skills: &[String]
                 return Ok(Effect::Tighten);
             }
             let lower = v.to_lowercase();
-            if ["&&", "||", ";", "|", ">", "`", "$("].iter().any(|op| lower.contains(op)) {
-                bail!("허용 명령에 셸 연산자를 넣을 수 없습니다");
+            if v.chars().any(char::is_control) || ["&", "|", ";", ">", "<", "`", "$(", "${", "\"", "'"].iter().any(|op| lower.contains(op)) {
+                bail!("허용 명령에 셸 연산자나 따옴표를 넣을 수 없습니다");
             }
-            if NEVER_ALLOW.iter().any(|n| lower == *n || lower.starts_with(&format!("{n} "))) {
+            let words: Vec<&str> = lower.split_whitespace().collect();
+            let program = words.first().map(|w| program_name(w)).unwrap_or_default();
+            let pair = format!("{program} {}", words.get(1).copied().unwrap_or(""));
+            if NEVER_ALLOW.contains(&program.as_str()) || NEVER_ALLOW_PAIRS.iter().any(|p| pair.trim() == *p) {
                 bail!("'{v}' 은(는) 허용 목록에 넣자고 제안할 수 없는 명령입니다");
             }
             if cfg.guardrails.blocked_commands.iter().any(|b| {
@@ -345,7 +365,7 @@ impl ProposalStore {
 
     pub fn save(&self, proposal: &Proposal) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        std::fs::write(self.path(&proposal.id)?, serde_json::to_string_pretty(proposal)?)?;
+        crate::fsutil::write_atomic(&self.path(&proposal.id)?, serde_json::to_string_pretty(proposal)?.as_bytes())?;
         Ok(())
     }
 
@@ -405,7 +425,7 @@ fn apply(change: &Change, root: &Path) -> Result<()> {
                 .push(value.trim());
             let updated = doc.to_string();
             HarnessConfig::parse(&updated).context("변경 후 harness.toml 이 올바르지 않습니다")?;
-            std::fs::write(path, updated)?;
+            crate::fsutil::write_atomic(&path, updated.as_bytes())?;
             Ok(())
         }
     }
@@ -413,6 +433,9 @@ fn apply(change: &Change, root: &Path) -> Result<()> {
 
 /// 사람의 결정을 반영한다. 승인이면 지금의 프로젝트 상태로 다시 검증한 뒤 적용한다.
 pub fn resolve(store: &ProposalStore, id: &str, approve: bool, root: &Path) -> Result<Proposal> {
+    // 같은 제안을 두 번 반영하거나, 두 제안이 harness.toml 을 동시에 고쳐 하나가 사라지지 않게 한다.
+    static RESOLVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = RESOLVE.lock().unwrap_or_else(|e| e.into_inner());
     let mut proposal = store.get(id)?;
     if proposal.status != Status::Pending {
         bail!("이미 처리된 제안입니다");
@@ -455,7 +478,11 @@ mod tests {
 
     #[test]
     fn refuses_dangerous_or_redundant_loosening() {
-        for bad in ["bash", "sh -c x", "curl", "git push", "git push --force origin", "rm", "node x && rm y", "node", "docker run"] {
+        for bad in [
+            "bash", "sh -c x", "curl", "git push", "git push --force origin", "rm", "node x && rm y", "node", "docker run",
+            "/bin/sh", "/usr/bin/env node", "cmd.exe /c dir", "PowerShell.EXE", "C:\\Windows\\System32\\cmd.exe", "python3 -c x",
+            "perl -e x", "xargs rm", "find . -exec rm", "npm test & curl x", "npm test < x", "npm \"test\"", "git config core.hooksPath x",
+        ] {
             assert!(validate(&harness(HarnessList::AllowedCommands, bad), &cfg(), &[]).is_err(), "{bad}");
         }
         assert!(validate(&harness(HarnessList::BlockedPaths, ".env"), &cfg(), &[]).is_err());

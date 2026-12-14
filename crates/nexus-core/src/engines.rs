@@ -8,10 +8,13 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::attachments::Kind;
-use crate::hooks::{kill_tree, shell};
+use crate::hooks::{kill_tree, own_group, read_capped, shell, TreeGuard};
+
+/// 엔진 답에서 남겨 둘 최대 크기(바이트). 정상적인 답은 이보다 훨씬 작다.
+const ENGINE_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -223,7 +226,7 @@ impl CliModel {
     /// 명령을 실행해 `input` 을 표준 입력으로 주고 표준 출력을 돌려준다. 실패와 시간 초과는 오류로 돌려준다.
     async fn run(&self, command: &str, input: Vec<u8>) -> Result<String> {
         let hint = self.spec.login_hint.clone().unwrap_or_default();
-        let mut child = shell(command)
+        let mut child = own_group(&mut shell(command))
             .current_dir(&self.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -232,24 +235,28 @@ impl CliModel {
             .spawn()
             .map_err(|e| anyhow!("'{}' 을(를) 실행하지 못했습니다: {e}. {hint}", self.spec.id))?;
         let pid = child.id();
+        // 중단 요청으로 이 호출을 버리면 셸 아래의 CLI 까지 끝낸다. 셸만 죽으면 CLI 가 남아 구독 사용량을 쓴다.
+        let guard = TreeGuard::new(pid);
         let mut stdin = child.stdin.take().expect("stdin piped");
-        let mut stdout = child.stdout.take().expect("stdout piped");
-        let mut stderr = child.stderr.take().expect("stderr piped");
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
         let work = async {
             let write = async {
                 let _ = stdin.write_all(&input).await;
                 let _ = stdin.shutdown().await;
                 drop(stdin);
             };
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let (_, _, _, status) =
-                tokio::join!(write, stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), child.wait());
+            let (_, out, err, status) =
+                tokio::join!(write, read_capped(stdout, ENGINE_OUTPUT_LIMIT), read_capped(stderr, ENGINE_OUTPUT_LIMIT), child.wait());
             (status, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
         };
         let (status, out, err) = match tokio::time::timeout(Duration::from_millis(self.spec.timeout_ms), work).await {
-            Ok(r) => r,
+            Ok(r) => {
+                guard.finished();
+                r
+            }
             Err(_) => {
+                guard.finished();
                 kill_tree(pid).await;
                 bail!("엔진이 {}초 안에 답하지 않아 중단했습니다", self.spec.timeout_ms / 1000);
             }

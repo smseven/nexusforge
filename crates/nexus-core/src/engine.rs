@@ -29,7 +29,7 @@ pub struct Run {
     dir: PathBuf,
     inner: Mutex<RunInner>,
     tx: broadcast::Sender<RunEvent>,
-    approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalAnswer>>>,
     /// 사용자의 중단 요청. 엔진은 안전한 지점(단계 사이, 승인 대기, 엔진 호출 대기)에서 이를 보고 멈춘다.
     stop: watch::Sender<bool>,
     /// 작업 폴더가 기존 저장소의 worktree 이면 그 저장소. 없으면 빈 폴더에서 시작한 실행이다.
@@ -37,6 +37,9 @@ pub struct Run {
     /// 이 실행에 연결한 참조 문서 폴더. 작업 폴더 밖에 있고 읽기만 한다.
     reference: Mutex<Option<PathBuf>>,
 }
+
+/// 승인 요청에 대한 사람의 답: (승인했는지, 반려 사유)
+type ApprovalAnswer = (bool, Option<String>);
 
 /// 중단 요청 때문에 단계를 끝내지 못했을 때 쓰는 사유. 실패와 구분하는 데는 `Run::stop_requested` 를 쓴다.
 pub const STOPPED_BY_USER: &str = "사용자가 중단했습니다";
@@ -292,7 +295,7 @@ impl Run {
         let _ = self.tx.send(event);
     }
 
-    fn wait_approval(&self, step_id: &str) -> oneshot::Receiver<bool> {
+    fn wait_approval(&self, step_id: &str) -> oneshot::Receiver<ApprovalAnswer> {
         let (tx, rx) = oneshot::channel();
         self.approvals.lock().unwrap().insert(step_id.to_string(), tx);
         rx
@@ -314,15 +317,16 @@ impl Run {
         let _ = rx.wait_for(|v| *v).await;
     }
 
-    /// 멈췄거나 실패한 실행을 재개할 준비를 한다. 끝내지 못한 첫 단계의 위치를 돌려준다.
+    /// 멈췄거나 실패한 실행을 재개할 준비를 한다. 다시 시작할 단계의 위치를 돌려준다.
     /// 상태를 바로 진행 중으로 바꿔 같은 실행이 두 번 재개되지 않게 한다.
-    /// 실패한 단계는 처음부터 다시 한다. 승인 단계에서 반려됐다면 승인을 다시 요청하므로 승인을 건너뛸 수 없다.
+    /// 실패한 단계는 처음부터 다시 한다. 게이트(승인, 완료 조건)에서 실패했다면 재작업 단계로 돌아가 다시 한 뒤
+    /// 같은 게이트를 다시 거친다. 게이트를 건너뛸 수는 없다.
     pub fn prepare_resume(&self, sop: &Sop) -> Result<usize, String> {
         let mut inner = self.inner.lock().unwrap();
         if !matches!(inner.status, RunStatus::Stopped | RunStatus::Failed) {
             return Err("멈췄거나 실패한 실행만 재개할 수 있습니다".into());
         }
-        let index = resume_index(sop, &inner.events).ok_or("남은 단계가 없습니다")?;
+        let index = resume_point(sop, &inner.events, inner.status == RunStatus::Failed).ok_or("남은 단계가 없습니다")?;
         inner.status = RunStatus::Running;
         self.stop.send_replace(false);
         Ok(index)
@@ -334,8 +338,14 @@ impl Run {
 
     /// 대기 중인 승인 요청에 답한다. 대기 중인 요청이 없으면 false.
     pub fn resolve_approval(&self, step_id: &str, approved: bool) -> bool {
+        self.resolve_approval_with(step_id, approved, None)
+    }
+
+    /// 사유를 붙여 승인 요청에 답한다. 반려 사유는 재개할 때 재작업 단계의 에이전트에게 전달된다.
+    pub fn resolve_approval_with(&self, step_id: &str, approved: bool, reason: Option<String>) -> bool {
+        let reason = reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
         match self.approvals.lock().unwrap().remove(step_id) {
-            Some(tx) => tx.send(approved).is_ok(),
+            Some(tx) => tx.send((approved, reason)).is_ok(),
             None => false,
         }
     }
@@ -358,6 +368,32 @@ fn resume_index(sop: &Sop, events: &[RunEvent]) -> Option<usize> {
     })
 }
 
+/// 게이트 단계에서 실패했을 때 되돌아갈 단계의 위치: `rework` 로 적은 단계, 없으면 바로 앞의 작업 단계.
+fn rework_index(sop: &Sop, gate: usize) -> Option<usize> {
+    let named = sop.steps[gate].rework.as_ref().and_then(|id| sop.steps[..gate].iter().position(|s| &s.id == id));
+    named.or_else(|| sop.steps[..gate].iter().rposition(|s| s.gate.is_none()))
+}
+
+/// 재개할 때 다시 시작할 단계의 위치.
+/// - 다시 하던 단계(이미 한 번 끝낸 단계)가 끝나지 않은 채 남았으면 그 단계부터다.
+/// - 게이트에서 실패했으면(`failed`) 재작업 단계로 돌아간다. 같은 결과물로 게이트만 다시 거치면 또 실패한다.
+/// - 그 밖에는 아직 끝내지 못한 첫 단계다.
+fn resume_point(sop: &Sop, events: &[RunEvent], failed: bool) -> Option<usize> {
+    let index = resume_index(sop, events)?;
+    let last_started = events.iter().rposition(|e| matches!(e.body, EventBody::StepStarted { .. }));
+    let Some(at) = last_started else { return Some(index) };
+    let EventBody::StepStarted { step_id, .. } = &events[at].body else { return Some(index) };
+    let Some(position) = sop.steps.iter().position(|s| &s.id == step_id) else { return Some(index) };
+    let finished = events[at..].iter().any(|e| matches!(&e.body, EventBody::StepCompleted { step_id: done, .. } if done == step_id));
+    if position < index && !finished {
+        return Some(position);
+    }
+    if failed && position == index && sop.steps[index].gate.is_some() {
+        return rework_index(sop, index).or(Some(index));
+    }
+    Some(index)
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.trim_end().to_string()
@@ -367,8 +403,9 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 impl Engine {
+    /// 시뮬레이션을 눈으로 따라갈 수 있게 이벤트 사이를 띄운다. 실제 엔진은 이미 느리므로 띄우지 않는다.
     async fn pace(&self) {
-        if self.pace_ms > 0 {
+        if self.pace_ms > 0 && self.provider.model().is_none() {
             tokio::time::sleep(Duration::from_millis(self.pace_ms)).await;
         }
     }
@@ -394,7 +431,8 @@ impl Engine {
         match self.run_steps(run, sop, goal, from).await {
             Ok(()) => run.emit(EventBody::RunCompleted {}),
             Err(_) if run.stop_requested() => {
-                let step = resume_index(sop, &run.events()).and_then(|i| sop.steps.get(i));
+                // 재개하면 다시 시작할 단계를 적는다(재작업 중이었다면 그 단계).
+                let step = resume_point(sop, &run.events(), false).and_then(|i| sop.steps.get(i));
                 let (step_id, role) = step.map(|s| (s.id.clone(), s.role.clone())).unwrap_or_default();
                 run.emit(EventBody::RunStopped { step_id, role });
             }
@@ -443,16 +481,19 @@ impl Engine {
                         role: rid.clone(),
                         summary: step.goal.clone().unwrap_or_else(|| step.title.clone()),
                     });
-                    let approved = tokio::select! {
-                        answer = rx => answer.unwrap_or(false),
+                    let (approved, reason) = tokio::select! {
+                        answer = rx => answer.unwrap_or((false, None)),
                         _ = run.stopped() => {
                             run.cancel_approval(&sid);
                             return Err(STOPPED_BY_USER.into());
                         }
                     };
-                    run.emit(EventBody::ApprovalResolved { step_id: sid.clone(), role: rid.clone(), approved });
+                    run.emit(EventBody::ApprovalResolved { step_id: sid.clone(), role: rid.clone(), approved, reason: reason.clone() });
                     if !approved {
-                        return Err(format!("'{}' 단계에서 반려되었습니다", step.title));
+                        return Err(match reason {
+                            Some(reason) => format!("'{}' 단계에서 반려되었습니다: {reason}", step.title),
+                            None => format!("'{}' 단계에서 반려되었습니다", step.title),
+                        });
                     }
                 }
                 Some(Gate::Exit) => {
@@ -586,11 +627,20 @@ impl Engine {
             crate::chat::ChatSession::run_sop_step(
                 run.clone(), sop, step, goal, model, self.config.clone(), self.skills.clone(),
             ).await?;
-            let attempts = run.events().iter().filter_map(|e| match &e.body {
+            let events = run.events();
+            // 이번 시도(마지막 step.started 뒤)의 기록만 본다. 재작업이면 앞선 시도의 기록이 남아 있다.
+            let from = events.iter().rposition(|e| matches!(&e.body, EventBody::StepStarted { step_id, .. } if step_id == &step.id)).unwrap_or(0);
+            let attempt = &events[from..];
+            let attempts = attempt.iter().filter_map(|e| match &e.body {
                 EventBody::SelfHealRetry { step_id, attempt, .. } if step_id == &step.id => Some(*attempt),
                 _ => None,
             }).max().unwrap_or(1);
-            return Ok((attempts, true));
+            // 마지막 수정 후 검사가 통과했는지. 검사를 하지 않은 단계(파일을 바꾸지 않음)는 통과로 본다.
+            let hooks_ok = attempt.iter().rev().find_map(|e| match &e.body {
+                EventBody::HookResult { phase: HookPhase::PostEdit, result, .. } => Some(result.passed),
+                _ => None,
+            }).unwrap_or(true);
+            return Ok((attempts, hooks_ok));
         }
         let sid = step.id.clone();
         let rid = role.id.clone();
@@ -629,7 +679,9 @@ impl Engine {
                         }
                     }
                     AgentAction::Write { path, content } => {
-                        if let Some(v) = guardrails::check_write(&self.config, &path, &content) {
+                        let blocked = guardrails::check_write(&self.config, &path, &content)
+                            .or_else(|| guardrails::resolve(&self.config, workspace, &path).err());
+                        if let Some(v) = blocked {
                             run.emit(EventBody::GuardrailBlocked {
                                 step_id: sid.clone(),
                                 role: rid.clone(),

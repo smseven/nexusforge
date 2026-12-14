@@ -127,7 +127,7 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
     case 'approval.resolved':
       return (
         <Row tone={e.approved ? 'ok' : 'bad'} tag="승인">
-          {e.approved ? '승인했습니다' : '반려했습니다'}
+          {e.approved ? '승인했습니다' : e.reason ? `반려했습니다 · 사유: ${e.reason}` : '반려했습니다'}
         </Row>
       );
     case 'checkpoint.saved':

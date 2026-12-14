@@ -81,14 +81,14 @@ pub fn search(workspace: &Path, files: &[String], config: &HarnessConfig, patter
     let mut targets: Vec<&String> = files
         .iter()
         .filter(|f| scope.is_empty() || f.as_str() == scope || f.starts_with(&folder))
-        .filter(|f| guardrails::check_path(config, f).is_none())
         .collect();
     targets.sort();
 
     let mut outcome = Outcome::default();
     let mut read_bytes = 0u64;
     for rel in targets {
-        let path = workspace.join(rel);
+        // 보호 경로와 링크를 거치는 파일은 읽지 않는다.
+        let Ok(path) = guardrails::resolve(config, workspace, rel) else { continue };
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if !meta.is_file() || meta.len() > FILE_BYTES_LIMIT {
             continue;

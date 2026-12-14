@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 
 import { api } from '@/lib/api';
 import type { Generated, HarnessConfig, HarnessPreset } from '@/lib/types';
-import { useEscape } from '@/lib/ui';
+import { useDialog } from '@/lib/ui';
 
 import { FolderPicker } from './FolderPicker';
 
@@ -45,7 +45,7 @@ export function HarnessGenerator({
   const [hasHarness, setHasHarness] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [picking, setPicking] = useState(false);
-  useEscape(onClose);
+  const dialog = useDialog<HTMLDivElement>(onClose);
 
   // 선택이 바뀔 때마다 미리보기를 다시 만든다.
   useEffect(() => {
@@ -128,7 +128,7 @@ export function HarnessGenerator({
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label="하네스 생성기">
+      <div ref={dialog} className="modal" role="dialog" aria-modal="true" aria-label="하네스 생성기">
         <header className="modal-head">
           <div>
             <h2>하네스 생성기</h2>

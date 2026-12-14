@@ -95,7 +95,7 @@ async fn real_provider_waits_for_approval_shares_artifacts_and_heals() {
     tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
     assert_eq!(run.status(), RunStatus::Completed);
     let prompts = model.prompts.lock().unwrap();
-    assert!(prompts[1].contains("Builder") && prompts[1].contains("plan ready") && prompts[1].contains("Human approval: true"));
+    assert!(prompts[1].contains("Builder") && prompts[1].contains("plan ready") && prompts[1].contains("Human approval: approved"));
     assert!(prompts[2].contains("approved contract"));
     assert!(run.events().iter().any(|e| matches!(&e.body, EventBody::SelfHealRetry { step_id, .. } if step_id == "build")));
     assert_eq!(std::fs::read_to_string(run.workspace().join("app.mjs")).unwrap(), "export const value = 42;");
@@ -192,13 +192,14 @@ async fn stop_interrupts_a_waiting_engine_call_and_resume_redoes_that_step() {
 }
 
 #[tokio::test]
-async fn a_failed_run_resumes_from_the_failed_step_and_rejection_asks_again() {
+async fn a_failed_run_resumes_from_the_failed_step_and_rejection_reworks_before_asking_again() {
     // 형식이 틀린 답이 한도(2번 다시 받기)를 넘어 plan 이 실패한다. 재개하면 plan 부터 다시 하고, 앞의 실패 사유를 알려 준다.
     let (engine, model, run) = setup(&[
         "not json",
         "still not json",
         "never json",
         r#"{"actions":[{"type":"say","text":"planned"}],"done":true}"#,
+        r#"{"actions":[{"type":"say","text":"replanned"}],"done":true}"#,
         r#"{"actions":[{"type":"write","path":"app.mjs","content":"export const v = 1;"}],"done":true}"#,
     ]);
     let engine = Arc::new(engine);
@@ -208,14 +209,25 @@ async fn a_failed_run_resumes_from_the_failed_step_and_rejection_asks_again() {
     let task = tokio::spawn({ let (engine, run) = (engine.clone(), run.clone()); async move { engine.resume(run, sop(), "goal".into(), 0).await } });
     wait_approval(&run).await;
     assert!(model.prompts.lock().unwrap()[3].contains("An earlier attempt failed"));
-    // 반려하면 다시 실패한다. 재개하면 같은 승인을 다시 요청할 뿐 건너뛰지 않는다.
-    assert!(run.resolve_approval("approve", false));
+    // 사유를 적어 반려하면 실패한다. 재개하면 앞의 작업 단계(plan)로 돌아가 사유를 받아 다시 하고, 승인을 다시 요청한다.
+    assert!(run.resolve_approval_with("approve", false, Some("  화면 흐름이 빠졌습니다  ".into())));
     task.await.unwrap();
     assert_eq!(run.status(), RunStatus::Failed);
+    let resolved = run.events().iter().find_map(|e| match &e.body {
+        EventBody::ApprovalResolved { reason, .. } => Some(reason.clone()),
+        _ => None,
+    });
+    assert_eq!(resolved, Some(Some("화면 흐름이 빠졌습니다".to_string())));
     let from = run.prepare_resume(&sop()).unwrap();
-    assert_eq!(sop().steps[from].id, "approve");
+    assert_eq!(sop().steps[from].id, "plan", "반려된 결과물로 승인만 다시 묻지 않는다");
     let task = tokio::spawn({ let run = run.clone(); async move { engine.resume(run, sop(), "goal".into(), from).await } });
     wait_until(&run, |ev| count(ev, |b| matches!(b, EventBody::ApprovalRequested { .. })) == 2).await;
+    {
+        let prompts = model.prompts.lock().unwrap();
+        let redo = prompts.last().unwrap();
+        assert!(redo.contains("REJECTED. Reason given by the reviewer: 화면 흐름이 빠졌습니다"), "{redo}");
+        assert!(redo.contains("You already completed this step once"), "{redo}");
+    }
     assert!(!run.workspace().join("app.mjs").exists(), "nothing is built before approval");
     assert!(run.resolve_approval("approve", true));
     task.await.unwrap();
@@ -234,4 +246,61 @@ async fn a_malformed_reply_is_sent_back_and_the_next_valid_reply_continues() {
     assert_eq!(run.status(), RunStatus::Completed);
     let prompts = model.prompts.lock().unwrap();
     assert!(prompts[1].contains("Your last reply was rejected") && prompts[1].contains("unknown variant"), "{}", prompts[1]);
+}
+
+/// 재작업 단계를 다시 하던 중에 멈추면, 재개는 그 재작업 단계부터다(이미 한 번 끝낸 단계라도).
+#[tokio::test]
+async fn stopping_during_rework_resumes_that_rework_step() {
+    let (engine, model, run) = setup(&[
+        r#"{"actions":[{"type":"say","text":"planned"}],"done":true}"#,
+        r#"{"actions":[{"type":"say","text":"replanned"}],"done":true}"#,
+        r#"{"actions":[{"type":"say","text":"replanned again"}],"done":true}"#,
+        r#"{"actions":[{"type":"write","path":"app.mjs","content":"export const v = 1;"}],"done":true}"#,
+    ]);
+    let engine = Arc::new(engine);
+    let task = tokio::spawn({ let (engine, run) = (engine.clone(), run.clone()); async move { engine.execute(run, sop(), "goal".into()).await } });
+    wait_approval(&run).await;
+    assert!(run.resolve_approval("approve", false));
+    task.await.unwrap();
+    let from = run.prepare_resume(&sop()).unwrap();
+    assert_eq!(sop().steps[from].id, "plan");
+    model.hang_first.store(true, Ordering::SeqCst);
+    let task = tokio::spawn({ let (engine, run) = (engine.clone(), run.clone()); async move { engine.resume(run, sop(), "goal".into(), from).await } });
+    wait_until(&run, |_| model.prompts.lock().unwrap().len() == 2).await;
+    assert!(run.request_stop());
+    task.await.unwrap();
+    assert_eq!(run.status(), RunStatus::Stopped);
+    let from = run.prepare_resume(&sop()).unwrap();
+    assert_eq!(sop().steps[from].id, "plan", "멈춘 재작업 단계를 건너뛰고 승인으로 가지 않는다");
+}
+
+/// 완료 조건을 못 채우면, 재개는 완료 게이트 앞의 작업 단계로 돌아가 고친 뒤 다시 판정한다.
+#[tokio::test]
+async fn unmet_exit_criteria_resume_from_the_step_before_the_gate() {
+    let (engine, model, run) = setup(&[
+        r#"{"actions":[{"type":"say","text":"planned"}],"done":true}"#,
+        r#"{"actions":[{"type":"write","path":"app.mjs","content":"export const v = 1;"}],"done":true}"#,
+        r#"{"actions":[{"type":"write","path":"app.test.mjs","content":"import test from 'node:test';\ntest('ok', () => {});\n"}],"done":true}"#,
+    ]);
+    let mut engine = engine;
+    // 테스트 파일이 있어야 통과하는 최종 검증
+    engine.config.hooks.pre_exit = vec!["node app.test.mjs".into()];
+    let engine = Arc::new(engine);
+    let task = tokio::spawn({ let (engine, run) = (engine.clone(), run.clone()); async move { engine.execute(run, sop(), "goal".into()).await } });
+    wait_approval(&run).await;
+    assert!(run.resolve_approval("approve", true));
+    task.await.unwrap();
+    // 테스트 파일이 없어 최종 검증이 실패한다.
+    let met = run.events().iter().rev().find_map(|e| match &e.body {
+        EventBody::ExitChecked { met, .. } => Some(*met),
+        _ => None,
+    });
+    assert_eq!(met, Some(false));
+    assert_eq!(run.status(), RunStatus::Failed);
+    let from = run.prepare_resume(&sop()).unwrap();
+    assert_eq!(sop().steps[from].id, "build", "완료 게이트만 다시 돌리지 않는다");
+    engine.resume(run.clone(), sop(), "goal".into(), from).await;
+    let prompts = model.prompts.lock().unwrap();
+    assert!(prompts.last().unwrap().contains("Exit criteria NOT met"), "{}", prompts.last().unwrap());
+    assert_eq!(run.status(), RunStatus::Completed);
 }
