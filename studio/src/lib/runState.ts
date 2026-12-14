@@ -1,7 +1,18 @@
-import type { ExitItem, HandoffKind, RepoLink, RunEvent, Sop } from './types';
+import type { ExitItem, Finding, HandoffKind, InstructionFile, RepoLink, RunEvent, Sop } from './types';
 
 export type RoleStatus = 'idle' | 'active' | 'waiting' | 'done' | 'failed';
-export type StepStatus = 'pending' | 'active' | 'done' | 'failed';
+export type StepStatus = 'pending' | 'active' | 'done' | 'failed' | 'skipped';
+
+/** 리뷰 게이트 하나의 마지막 결과 */
+export interface ReviewView {
+  stepId: string;
+  role: string;
+  findings: Finding[];
+  /** P1 지적 수 */
+  blocking: number;
+  round: number;
+  maxRounds: number;
+}
 
 export interface RoleView {
   status: RoleStatus;
@@ -30,6 +41,12 @@ export interface RunView {
   repo: RepoLink | null;
   /** 이 실행에서 결과 브랜치에 올린 커밋(오래된 것부터) */
   commits: { commit: string; files: number; message: string }[];
+  /** 건너뛴 단계와 그 이유 */
+  skipped: Record<string, string>;
+  /** 리뷰 게이트마다 마지막 결과(단계 순서대로) */
+  reviews: ReviewView[];
+  /** 실행을 시작할 때 읽어 둔 저장소 지침 파일 */
+  instructions: InstructionFile[];
 }
 
 const emptyRole = (): RoleView => ({
@@ -57,6 +74,9 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
     loadedSkills: [],
     repo: null,
     commits: [],
+    skipped: {},
+    reviews: [],
+    instructions: [],
   };
   const role = (id: string) => (view.roles[id] ??= emptyRole());
   const harnessId = sop.roles.find((r) => r.kind === 'harness')?.id;
@@ -159,6 +179,8 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
         });
         break;
       case 'step.completed':
+        // 건너뛴 단계도 끝난 것으로 기록되지만, 화면에는 건너뜀으로 남긴다.
+        if (view.steps[e.stepId] === 'skipped') break;
         view.steps[e.stepId] = 'done';
         role(e.role).status = 'done';
         // 대화형에서는 턴이 끝나면 다음 지시를 기다린다.
@@ -211,6 +233,7 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
           const keptRoles = new Set(sop.steps.slice(0, from).map((s) => s.role));
           for (const s of rerun) {
             view.steps[s.id] = 'pending';
+            delete view.skipped[s.id];
             if (!keptRoles.has(s.role)) {
               Object.assign(role(s.role), { status: 'idle', activity: '', tone: 'muted' });
             }
@@ -220,6 +243,47 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
         }
         break;
       }
+      case 'step.skipped':
+        view.steps[e.stepId] = 'skipped';
+        view.skipped[e.stepId] = e.detail;
+        break;
+      case 'review.checked': {
+        const review: ReviewView = {
+          stepId: e.stepId,
+          role: e.role,
+          findings: e.findings,
+          blocking: e.blocking,
+          round: e.round,
+          maxRounds: e.maxRounds,
+        };
+        const at = view.reviews.findIndex((r) => r.stepId === e.stepId);
+        if (at >= 0) view.reviews[at] = review;
+        else view.reviews.push(review);
+        const order = (id: string) => sop.steps.findIndex((s) => s.id === id);
+        view.reviews.sort((a, b) => order(a.stepId) - order(b.stepId));
+        Object.assign(role(e.role), {
+          activity: e.blocking > 0 ? `P1 지적 ${e.blocking}건 · ${e.round}번째 리뷰` : `리뷰 통과 · 지적 ${e.findings.length}건`,
+          tone: e.blocking > 0 ? 'bad' : 'ok',
+        });
+        if (e.blocking > 0) view.steps[e.stepId] = 'failed';
+        break;
+      }
+      case 'rework.started': {
+        // 리뷰의 P1 때문에 이 단계부터 다시 한다. 그 뒤 단계도 다시 대기다.
+        const from = sop.steps.findIndex((s) => s.id === e.stepId);
+        for (const s of sop.steps.slice(Math.max(from, 0))) {
+          view.steps[s.id] = 'pending';
+          delete view.skipped[s.id];
+        }
+        Object.assign(role(e.role), { activity: `리뷰 지적을 고치는 중 (${e.round}번째 재작업)`, tone: 'warn' });
+        break;
+      }
+      case 'instructions.loaded':
+        view.instructions = e.files;
+        break;
+      case 'skill.read':
+        Object.assign(role(e.role), { activity: `스킬 참조 ${e.skill}/${e.file}`, tone: 'neutral' });
+        break;
       case 'repo.attached':
         view.repo = { source: e.source, base: e.base, baseBranch: e.baseBranch, branch: e.branch, dirty: e.dirty };
         break;

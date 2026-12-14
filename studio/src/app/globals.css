@@ -414,6 +414,40 @@ select:focus-visible,
   background: rgba(255, 107, 122, 0.2);
   color: var(--red);
 }
+/* 건너뛴 단계(사람이 뺐거나 조건에 맞지 않음)와 다음 실행에서 뺄 단계 */
+.stepper li.st-skipped,
+.stepper li.st-excluded {
+  color: var(--text-3, var(--text-2));
+  border-style: dashed;
+  opacity: 0.7;
+}
+.stepper li.st-skipped span,
+.stepper li.st-excluded span {
+  text-decoration: line-through;
+}
+/* 병렬 묶음 */
+.stepper li.st-par {
+  border-top-width: 2px;
+}
+.stepper .st-mark {
+  font-style: normal;
+  margin-right: 3px;
+  opacity: 0.8;
+}
+.stepper .st-toggle {
+  margin-left: 6px;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.2));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.stepper .st-toggle.is-off {
+  border-style: dashed;
+}
 .run-status {
   flex: none;
   font-size: 12.5px;
@@ -2559,6 +2593,74 @@ select:focus-visible,
 .commit-form .goal {
   min-width: 0;
 }
+.commit-form .commit-message {
+  flex: 1;
+  resize: vertical;
+  font: inherit;
+}
+
+/* ---------- 리뷰 지적 ---------- */
+.finding-list {
+  margin: 4px 0 0;
+  padding-left: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.finding {
+  overflow-wrap: anywhere;
+}
+.finding code {
+  margin-right: 4px;
+}
+.prio {
+  display: inline-block;
+  min-width: 22px;
+  margin-right: 6px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+  background: rgba(255, 255, 255, 0.08);
+}
+.prio-P1 {
+  background: rgba(255, 107, 122, 0.2);
+  color: var(--red);
+}
+.prio-P2 {
+  background: rgba(255, 138, 76, 0.18);
+  color: var(--ember);
+}
+.review-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(111, 224, 160, 0.3);
+  border-radius: 8px;
+}
+.review-summary.has-p1 {
+  border-color: rgba(255, 107, 122, 0.5);
+}
+.review-summary.has-p1 > b {
+  color: var(--red-soft, var(--red));
+}
+.review-summary p {
+  margin: 0;
+  color: var(--text-2);
+}
+.review-summary label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.review-summary .link {
+  align-self: flex-start;
+}
 
 /* ---------- 참조 문서 폴더 ---------- */
 
@@ -2806,4 +2908,9 @@ select:focus-visible,
 /* 미리보기를 띄워 둬도 알림(오류, 커밋하지 않은 변경)은 위에 보인다. */
 .canvas .banner {
   z-index: 7;
+}
+
+.node-readonly {
+  color: var(--text-2);
+  font-weight: 600;
 }

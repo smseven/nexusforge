@@ -18,6 +18,21 @@ pub struct Position {
     pub y: f64,
 }
 
+/// 역할이 작업 폴더에 할 수 있는 일. 읽기 전용 역할은 쓰기·부분 수정·명령 실행이 가드레일에서 막힌다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    #[default]
+    Write,
+    Read,
+}
+
+impl Access {
+    fn is_write(&self) -> bool {
+        *self == Access::Write
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Role {
     pub id: String,
@@ -28,6 +43,10 @@ pub struct Role {
     pub description: Option<String>,
     #[serde(default)]
     pub position: Option<Position>,
+    /// `read` 이면 이 역할의 단계는 파일을 바꾸거나 명령을 실행할 수 없다. 적지 않으면 `write`.
+    /// 기본값은 싣지 않는다: 이 필드가 생기기 전에 남긴 실행 설정 스냅샷의 해시가 그대로 맞아야 한다.
+    #[serde(default, skip_serializing_if = "Access::is_write")]
+    pub access: Access,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +62,25 @@ pub enum Gate {
     Approval,
     /// 완료 조건(Exit Criteria) 검사
     Exit,
+    /// 읽기 전용 리뷰어가 P1~P5 로 지적한다. P1 이 있으면 재작업 단계로 돌아간다(`max_rounds` 번까지).
+    /// 리뷰는 실행을 막을 수만 있고 통과시키는 근거는 되지 않는다. 완료는 여전히 완료 게이트가 판정한다.
+    Review,
+}
+
+/// 리뷰 게이트가 P1 때문에 재작업으로 돌려보내는 최대 횟수(단계에 `max_rounds` 를 적지 않았을 때)
+pub const DEFAULT_REVIEW_ROUNDS: u32 = 2;
+
+/// 단계를 실행할 조건. 하네스가 결정론적으로 판정한다(모델의 판단을 쓰지 않는다).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct When {
+    /// 이 실행에서 바뀐 파일(저장소를 연결했으면 가져온 커밋과 다른 파일, 빈 폴더면 모든 파일) 가운데 하나라도
+    /// 이 패턴에 맞으면 실행한다. `*` 는 경로 한 마디 안의 아무 글자, `**` 는 여러 마디를 뜻한다.
+    #[serde(default)]
+    pub changed: Vec<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +103,25 @@ pub struct Step {
     pub rework: Option<String>,
     #[serde(default)]
     pub handoff: Vec<Handoff>,
+    // 아래 필드는 기본값이면 싣지 않는다: 이 필드가 생기기 전에 남긴 실행 설정 스냅샷의 해시가 그대로 맞아야 한다.
+    /// 사람이 실행을 시작할 때 뺄 수 있는 단계. 게이트는 뺄 수 없다.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
+    /// 이 조건에 맞을 때만 실행한다. 맞지 않으면 건너뛴다(`step.skipped`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<When>,
+    /// 같은 이름을 적은 이웃 단계들을 함께(동시에) 실행한다. 읽기 전용 단계끼리만 묶을 수 있다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<String>,
+    /// 리뷰 게이트가 P1 때문에 재작업으로 돌려보내는 최대 횟수. 적지 않으면 `DEFAULT_REVIEW_ROUNDS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
+}
+
+impl Step {
+    pub fn review_rounds(&self) -> u32 {
+        self.max_rounds.unwrap_or(DEFAULT_REVIEW_ROUNDS)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,12 +140,57 @@ pub struct Sop {
     pub harness_preset: Option<String>,
     pub roles: Vec<Role>,
     pub steps: Vec<Step>,
+    /// 사람이 실행을 시작할 때 뺀 단계(`optional` 인 단계만). 서버가 실행마다 채워 실행 설정 스냅샷에 고정한다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip: Vec<String>,
 }
 
 impl Sop {
     pub fn role(&self, id: &str) -> Option<&Role> {
         self.roles.iter().find(|r| r.id == id)
     }
+
+    /// 이 단계가 작업 폴더를 바꿀 수 없는지: 역할이 읽기 전용이거나 리뷰 게이트다.
+    pub fn read_only(&self, step: &Step) -> bool {
+        step.gate == Some(Gate::Review) || self.role(&step.role).is_some_and(|r| r.access == Access::Read)
+    }
+}
+
+/// 리뷰 지적의 심각도. P1 만 실행을 막는다(재작업). P2~P5 는 기록해 사람이 커밋 전에 본다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Priority {
+    #[serde(alias = "p1")]
+    P1,
+    #[serde(alias = "p2")]
+    P2,
+    #[serde(alias = "p3")]
+    P3,
+    #[serde(alias = "p4")]
+    P4,
+    #[serde(alias = "p5")]
+    P5,
+}
+
+/// 리뷰어가 남긴 지적 하나. 에이전트의 말이므로 완료 판정의 근거로는 쓰지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub priority: Priority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub message: String,
+    /// 근거가 된 규칙(스킬·저장소 지침의 항목 이름 등)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+}
+
+/// 실행을 시작할 때 읽어 둔 저장소 지침 파일 하나. 내용은 기록에 싣지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstructionFile {
+    pub path: String,
+    pub chars: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,7 +358,28 @@ pub enum EventBody {
     /// 에이전트가 참조 문서 `path` 를 읽었다(문서 폴더 기준 상대 경로). 내용은 싣지 않는다.
     #[serde(rename = "reference.read", rename_all = "camelCase")]
     ReferenceRead { step_id: String, role: String, path: String },
+    /// 단계를 실행하지 않고 건너뛰었다. 바로 뒤에 `step.completed` 가 따른다.
+    /// `reason` 은 `excluded`(사람이 시작할 때 뺐다) 또는 `condition`(`when` 조건에 맞지 않았다).
+    #[serde(rename = "step.skipped", rename_all = "camelCase")]
+    StepSkipped { step_id: String, role: String, reason: String, detail: String },
+    /// 리뷰 게이트의 결과. `blocking` 은 P1 지적 수, `round` 는 이번이 몇 번째 리뷰인지(1부터).
+    #[serde(rename = "review.checked", rename_all = "camelCase")]
+    ReviewChecked { step_id: String, role: String, findings: Vec<Finding>, blocking: usize, round: u32, max_rounds: u32 },
+    /// 게이트 `from` 의 판정 때문에 실행이 `step_id` 단계로 돌아가 다시 한다(사람의 재개 없이).
+    #[serde(rename = "rework.started", rename_all = "camelCase")]
+    ReworkStarted { step_id: String, role: String, from: String, round: u32 },
+    /// 실행을 시작할 때 작업 폴더의 저장소 지침(AGENTS.md, CLAUDE.md)을 읽어 두었다. 이 실행 동안은 이 내용이 쓰인다.
+    /// 내용은 싣지 않는다.
+    #[serde(rename = "instructions.loaded", rename_all = "camelCase")]
+    InstructionsLoaded { step_id: String, role: String, files: Vec<InstructionFile> },
+    /// 에이전트가 스킬의 참조 파일(`skills/<스킬>/references/<file>`)을 읽었다. 내용은 싣지 않는다.
+    #[serde(rename = "skill.read", rename_all = "camelCase")]
+    SkillRead { step_id: String, role: String, skill: String, file: String },
 }
+
+/// `step.skipped` 의 `reason`
+pub const SKIP_EXCLUDED: &str = "excluded";
+pub const SKIP_CONDITION: &str = "condition";
 
 fn is_zero(n: &usize) -> bool {
     *n == 0

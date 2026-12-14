@@ -48,6 +48,11 @@ pub struct RunSettings {
     pub goal: Option<String>,
     /// 대화형 개발의 프로젝트 브리프
     pub brief: Option<String>,
+    /// 실행을 시작할 때의 스킬 전부(본문과 참조 파일). 이어 갈 때 지금의 스킬 파일 대신 이것을 쓴다.
+    /// 이 필드가 생기기 전에 남긴 스냅샷에는 없다(그 실행은 지금의 스킬 파일을 읽는다).
+    /// 없을 때는 싣지 않는다: 예전 스냅샷의 해시가 그대로 맞아야 한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<crate::skills::SkillRegistry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,7 +126,45 @@ mod tests {
             sop,
             goal: Some("슬러그 기능".into()),
             brief: None,
+            skills: None,
         }
+    }
+
+    #[test]
+    fn snapshots_written_before_the_new_fields_still_load() {
+        // 스킬 고정, 역할 권한, 리뷰 게이트 같은 필드가 생기기 전의 스냅샷: 기본값인 필드는 싣지 않으므로 해시가 그대로 맞는다.
+        let dir = temp("legacy");
+        let old = settings();
+        let value = serde_json::to_value(&old).unwrap();
+        assert!(value.get("skills").is_none());
+        let sop = value["sop"].to_string();
+        for absent in ["\"access\"", "\"optional\"", "\"when\"", "\"parallel\"", "\"max_rounds\"", "\"skip\""] {
+            assert!(!sop.contains(absent), "{absent} 가 실리면 예전 스냅샷의 해시가 달라진다");
+        }
+        RunSnapshot::new(old).unwrap().save(&dir).unwrap();
+        assert!(RunSnapshot::load(&dir).is_ok());
+    }
+
+    #[test]
+    fn pinned_skills_change_the_hash_and_survive_a_reload() {
+        let dir = temp("skills");
+        let root = std::env::temp_dir().join(format!("nexus-snap-skills-{}", std::process::id()));
+        let folder = root.join("skills").join("demo");
+        std::fs::create_dir_all(folder.join("references")).unwrap();
+        std::fs::write(folder.join("SKILL.md"), "---\nname: demo\ndescription: d\n---\n처음 본문").unwrap();
+        std::fs::write(folder.join("references").join("rules.md"), "규칙 v1").unwrap();
+        let mut pinned = settings();
+        pinned.skills = Some(crate::skills::SkillRegistry::load(&root).unwrap());
+        let saved = RunSnapshot::new(pinned).unwrap();
+        assert_ne!(saved.hash, RunSnapshot::new(settings()).unwrap().hash);
+        saved.save(&dir).unwrap();
+        // 시작한 뒤 스킬 파일을 고쳐도 스냅샷의 스킬은 그대로다.
+        std::fs::write(folder.join("SKILL.md"), "---\nname: demo\ndescription: d\n---\n바뀐 본문").unwrap();
+        let loaded = RunSnapshot::load(&dir).unwrap();
+        let skills = loaded.settings.skills.unwrap();
+        assert_eq!(skills.get("demo").unwrap().body, "처음 본문");
+        assert_eq!(skills.get("demo").unwrap().reference("rules.md").unwrap().text, "규칙 v1");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn temp(name: &str) -> std::path::PathBuf {

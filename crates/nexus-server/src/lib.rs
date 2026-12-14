@@ -195,6 +195,9 @@ struct StartRun {
     /// 에이전트가 참조할 문서 폴더. AI 엔진으로 실행할 때만 쓴다(시뮬레이션은 문서를 참조하지 않는다).
     #[serde(default)]
     reference_path: Option<String>,
+    /// 이번 실행에서 뺄 단계 id. SOP 에 `optional: true` 로 적힌 단계만 뺄 수 있다.
+    #[serde(default)]
+    skip_steps: Vec<String>,
 }
 
 /// 참조 문서 폴더를 훑어, 실행에 연결할 폴더와 요약을 만든다. 경로가 비어 있으면 None.
@@ -278,7 +281,7 @@ async fn create_run(
 async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Result<Json<Value>, ApiError> {
     let root = state.cfg.root.clone();
     let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
-    let sop = load_sops(&root)
+    let mut sop = load_sops(&root)
         .map_err(bad)?
         .into_iter()
         .find(|s| s.id == req.sop_id)
@@ -286,6 +289,15 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
     if sop.interactive {
         return Err(api_error(StatusCode::BAD_REQUEST, "대화형 SOP 는 대화창에서 시작하세요"));
     }
+    // 사람이 뺀 단계는 SOP 에 적어 실행 설정 스냅샷과 함께 고정한다. optional 이 아닌 단계는 뺄 수 없다.
+    let mut skip: Vec<String> = Vec::new();
+    for id in req.skip_steps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !skip.iter().any(|s| s == id) {
+            skip.push(id.to_string());
+        }
+    }
+    sop.skip = skip;
+    nexus_core::sop::validate(&sop).map_err(bad)?;
     let goal = req.goal.trim().to_string();
     if goal.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "목표를 입력하세요"));
@@ -327,6 +339,7 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         sop: sop.clone(),
         goal: Some(goal.clone()),
         brief: None,
+        skills: Some(skills.clone()),
     });
     if let Some((folder, prepared)) = &reference {
         run.attach_reference(folder, &prepared.summary());
@@ -409,7 +422,11 @@ fn ensure_live(state: &Shared, run: &Arc<Run>) -> anyhow::Result<()> {
     if run.repo().is_some() {
         repo::harden(&mut config);
     }
-    let skills = SkillRegistry::load(root)?;
+    // 시작할 때 고정한 스킬을 쓴다. 고정하기 전에 만든 실행이면 지금의 스킬 파일을 읽는다.
+    let skills = match settings.skills {
+        Some(pinned) => pinned,
+        None => SkillRegistry::load(root)?,
+    };
     match settings.kind {
         RunKind::Sop => {
             let provider: Arc<dyn AgentProvider> = match settings.engine.as_deref() {
@@ -747,6 +764,7 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
         sop: sop.clone(),
         goal: None,
         brief: Some(brief.trim().to_string()).filter(|b| !b.is_empty()),
+        skills: Some(skills.clone()),
     });
     if let Some((folder, prepared)) = &reference {
         run.attach_reference(folder, &prepared.summary());

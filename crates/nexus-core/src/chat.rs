@@ -60,8 +60,17 @@ pub enum Action {
     },
     Write { path: String, content: String },
     Run { command: String },
-    /// 스킬 본문을 불러온다(목록에는 이름과 설명만 실려 있다).
-    Skill { name: String },
+    /// 스킬 본문을 불러온다(목록에는 이름과 설명만 실려 있다). `file` 을 주면 그 스킬의 참조 파일
+    /// (`references/` 의 규칙 전문 등)을 읽는다. 긴 파일은 `from` 으로 나눠 읽는다.
+    Skill {
+        name: String,
+        #[serde(default)]
+        file: Option<String>,
+        #[serde(default)]
+        from: Option<usize>,
+    },
+    /// 리뷰 게이트에서 지적 하나를 남긴다. 리뷰 게이트가 아닌 단계에서는 받지 않는다.
+    Finding(Finding),
     /// 다음 대화에서도 쓸 결정 사항·프로젝트 사실을 장기 메모리에 남긴다.
     Remember { text: String },
     /// 사용자가 붙인 긴 글 파일의 뒷부분을 읽는다(첨부는 작업 폴더 밖에 있어 `read` 로는 읽을 수 없다).
@@ -285,6 +294,37 @@ pub struct ChatSession {
     reference: Mutex<Option<Prepared>>,
     /// 이번 지시(SOP 는 단계)에서 에이전트가 요청한 참조 PDF·이미지. 끝날 때까지 엔진 호출마다 함께 넘긴다.
     requested_media: Mutex<Vec<String>>,
+    /// 이 단계가 읽기 전용인지(SOP 의 `access: read` 역할, 리뷰 게이트). 쓰기·부분 수정·명령 실행을 막는다.
+    read_only: bool,
+    /// 리뷰 게이트 단계인지. 이때만 `finding` 동작을 받는다.
+    review: bool,
+    /// 리뷰 게이트에서 받은 지적
+    findings: Mutex<Vec<Finding>>,
+    /// 실행을 시작할 때 읽어 둔 저장소 지침. 지시(SOP 는 단계)를 시작할 때 채운다.
+    instructions: Mutex<Vec<crate::engine::Instruction>>,
+}
+
+/// 리뷰 지적을 기록에 싣기 좋게 다듬는다: 앞뒤 공백을 지우고 긴 글을 자른다.
+pub fn tidy_finding(mut finding: Finding) -> Finding {
+    let cut = |s: &str, max: usize| -> String {
+        let s = s.trim();
+        if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
+    };
+    finding.message = cut(&finding.message, 500);
+    finding.path = finding.path.as_deref().map(|p| cut(p, 300)).filter(|p| !p.is_empty());
+    finding.rule = finding.rule.as_deref().map(|r| cut(r, 120)).filter(|r| !r.is_empty());
+    finding
+}
+
+/// 지적 하나를 한 줄로: `P1 src/a.ts:12 메시지 [규칙]`
+pub fn describe_finding(f: &Finding) -> String {
+    let at = match (&f.path, f.line) {
+        (Some(p), Some(l)) => format!(" {p}:{l}"),
+        (Some(p), None) => format!(" {p}"),
+        _ => String::new(),
+    };
+    let rule = f.rule.as_deref().map(|r| format!(" [{r}]")).unwrap_or_default();
+    format!("{:?}{at} {}{rule}", f.priority, f.message)
 }
 /// 프롬프트에 싣는 글 첨부의 한도(문자): 파일 하나, 전체
 const ATTACHED_TEXT_EACH: usize = 12_000;
@@ -299,7 +339,7 @@ impl ChatSession {
     pub async fn run_sop_step(
         run: Arc<Run>, sop: &Sop, step: &Step, goal: &str,
         model: Arc<dyn ChatModel>, config: HarnessConfig, skills: SkillRegistry,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Finding>, String> {
         let role = sop.role(&step.role).ok_or("SOP 역할이 없습니다")?;
         let harness = sop.roles.iter().find(|r| r.kind == RoleKind::Harness).ok_or("하네스 역할이 없습니다")?;
         let mut context: Vec<String> = run.events().iter().filter_map(|event| match &event.body {
@@ -318,6 +358,23 @@ impl ChatSession {
             )),
             EventBody::RunStopped { step_id, .. } => Some(format!(
                 "Run stopped (by the user, or because the server shut down) during step '{step_id}' and later resumed. Files from that interrupted attempt may be incomplete: read and check them before relying on them."
+            )),
+            EventBody::ReviewChecked { step_id, role, findings, blocking, round, .. } => Some(if findings.is_empty() {
+                format!("Review '{step_id}' by {role} (round {round}): no findings.")
+            } else {
+                format!(
+                    "Review '{step_id}' by {role} (round {round}): {blocking} blocking (P1) finding(s).\n{}",
+                    findings.iter().map(|f| format!("  - {}", describe_finding(f))).collect::<Vec<_>>().join("\n")
+                )
+            }),
+            EventBody::StepSkipped { step_id, detail, .. } => Some(format!("Step '{step_id}' was skipped: {detail}")),
+            EventBody::ExitChecked { met: true, items, .. } => Some(format!(
+                "Exit criteria met (judged by the harness): {}",
+                items.iter().map(|i| format!("{} ({})", i.label, i.detail)).collect::<Vec<_>>().join("; ")
+            )),
+            EventBody::RequirementsChecked { items, .. } => Some(format!(
+                "Requirements judged by the harness from the test output: {}",
+                items.iter().map(|i| format!("{} {:?}", i.id, i.status)).collect::<Vec<_>>().join(", ")
             )),
             _ => None,
         }).collect();
@@ -341,6 +398,10 @@ impl ChatSession {
             attached: Mutex::new(Vec::new()),
             reference: Mutex::new(None),
             requested_media: Mutex::new(Vec::new()),
+            read_only: sop.read_only(step),
+            review: step.gate == Some(Gate::Review),
+            findings: Mutex::new(Vec::new()),
+            instructions: Mutex::new(Vec::new()),
         };
         session.refresh_reference().await;
         // 목표에 ID 를 붙여 적은 요구사항이 있으면, 하네스가 완료 게이트에서 ID 로 테스트를 찾아 판정한다는 것을 알린다.
@@ -353,12 +414,24 @@ impl ChatSession {
                 ids.join(", ")
             )
         };
+        let duty = if session.review {
+            format!(
+                "This step is a REVIEW GATE and you are READ-ONLY: you cannot write, edit or run commands. Read the changed files and judge them against the project requirements, the repository instructions and the loaded skills. Report every problem with one \"finding\" action and finish with \"done\": true. A P1 finding sends the work back to be fixed (at most {} times), so use P1 only for real blockers. Your review can only stop the run; it never counts as proof that the work is complete.",
+                step.review_rounds()
+            )
+        } else if session.read_only {
+            "You are READ-ONLY in this step: you cannot write, edit or run commands. Read what you need and report your result to the next roles with \"say\".".to_string()
+        } else {
+            "Read earlier artifacts from the workspace before changing them. Write durable artifacts for downstream roles.".to_string()
+        };
         session.remember(format!(
-            "PROJECT REQUIREMENTS AND DESIGN STACK:\n{goal}{tracking}\nSOP: {}\nYour role: {} — {}\nRole responsibilities: {}\nCurrent step: {}\nStep acceptance criteria: {}\nEarlier role handoffs:\n{}\nComplete ONLY this step. Read earlier artifacts from the workspace before changing them. Write durable artifacts for downstream roles. Never claim completion without checking your work.",
+            "PROJECT REQUIREMENTS AND DESIGN STACK:\n{goal}{tracking}\nSOP: {}\nYour role: {} — {}\nRole responsibilities: {}\nCurrent step: {}\nStep acceptance criteria: {}\nEarlier role handoffs:\n{}\nComplete ONLY this step. {duty} Never claim completion without checking your work.",
             sop.name, role.name, role.title, role.description.as_deref().unwrap_or(""),
             step.title, step.goal.as_deref().unwrap_or(&step.title), context.join("\n"),
         ));
-        session.work(&step.id).await
+        session.work(&step.id).await?;
+        let findings = std::mem::take(&mut *session.findings.lock().unwrap());
+        Ok(findings)
     }
 
     /// `sop` 는 사람·에이전트·하네스 역할을 하나씩 가진 대화형 SOP 여야 한다.
@@ -408,6 +481,10 @@ impl ChatSession {
             attached: Mutex::new(Vec::new()),
             reference: Mutex::new(None),
             requested_media: Mutex::new(Vec::new()),
+            read_only: false,
+            review: false,
+            findings: Mutex::new(Vec::new()),
+            instructions: Mutex::new(Vec::new()),
         }))
     }
 
@@ -560,6 +637,40 @@ impl ChatSession {
             rescan.await
         };
         *self.reference.lock().unwrap() = prepared;
+    }
+
+    /// 이 실행의 저장소 지침을 읽어 둔다. 실행에서 처음 읽은 것이면 `instructions.loaded` 를 남긴다(내용은 싣지 않는다).
+    fn load_instructions(&self, sid: &str) {
+        let (found, fresh) = self.run.instructions(&self.config);
+        if fresh && !found.is_empty() {
+            self.run.emit(EventBody::InstructionsLoaded {
+                step_id: sid.to_string(),
+                role: self.harness.clone(),
+                files: found.iter().map(|i| i.file.clone()).collect(),
+            });
+        }
+        *self.instructions.lock().unwrap() = found;
+    }
+
+    /// 프롬프트의 저장소 지침 절
+    fn instructions_section(&self) -> String {
+        let found = self.instructions.lock().unwrap();
+        if found.is_empty() {
+            return String::new();
+        }
+        let mut lines = vec![
+            "\n## Repository instructions".to_string(),
+            "The repository you work in has these instruction files. The harness read them when this run started; changes you make to them during the run do not change the rules in force. Follow them.".to_string(),
+        ];
+        for item in found.iter() {
+            lines.push(format!(
+                "### {}\n{}{}",
+                item.file.path,
+                item.text.trim_end(),
+                if item.file.truncated { "\n(the rest of this file was cut off because it is very long)" } else { "" }
+            ));
+        }
+        lines.join("\n") + "\n"
     }
 
     /// 프롬프트의 참조 문서 절: 항상 참조의 내용과 필요 시 참조의 목록.
@@ -729,9 +840,29 @@ impl ChatSession {
             .unwrap()
             .iter()
             .filter_map(|name| self.skills.get(name))
-            .map(|s| format!("### {}\n{}", s.meta.name, s.body))
+            .map(|s| {
+                if s.meta.files.is_empty() {
+                    format!("### {}\n{}", s.meta.name, s.body)
+                } else {
+                    format!(
+                        "### {}\n{}\nReference files of this skill (the canonical full text; read one with {{\"type\":\"skill\",\"name\":\"{}\",\"file\":\"...\"}} before you work on what it covers): {}",
+                        s.meta.name,
+                        s.body,
+                        s.meta.name,
+                        s.meta.files.join(", ")
+                    )
+                }
+            })
             .collect();
         let memory: Vec<String> = self.memory.for_prompt().iter().map(|m| format!("- {m}")).collect();
+        let instructions = self.instructions_section();
+        let mode = if self.review {
+            "\n## This step: review gate (READ-ONLY)\nYou cannot use write, edit or run here: the harness blocks them. Report each problem with\n{\"type\":\"finding\",\"priority\":\"P1\",\"path\":\"relative/path\",\"line\":12,\"message\":\"what is wrong and why\",\"rule\":\"the rule it breaks\"}\n(path, line and rule are optional). Priorities: P1 = breaks a MUST rule, the architecture, security, data integrity, transactions or will fail at runtime (blocks the run and sends the work back); P2 = maintainability, naming, responsibility, missing tests; P3-P5 = style, small improvements, follow-ups. Cite the rule from the repository instructions or a skill when there is one. Read the files before you judge them. When you have reported everything, finish with \"done\": true.\n"
+        } else if self.read_only {
+            "\n## This step: READ-ONLY\nYou cannot use write, edit or run here: the harness blocks them. Read, search and report with \"say\".\n"
+        } else {
+            ""
+        };
         let coverage = cfg
             .exit_criteria
             .min_test_coverage
@@ -759,6 +890,8 @@ Action types:
 - {{"type":"write","path":"relative/path","content":"full file content"}}  create or overwrite a file.
 - {{"type":"run","command":"..."}}  run one shell command in the workspace.
 - {{"type":"skill","name":"..."}}  load the full text of a skill from the catalog below.
+- {{"type":"skill","name":"...","file":"rules.md","from":<line number>}}  read one reference file of a loaded skill
+  (the files are listed under the skill in "Loaded skills"). Long files come in parts: add "from" to continue.
 - {{"type":"remember","text":"..."}}  save one durable fact to long-term memory (kept for future conversations).
 - {{"type":"attachment","name":"file name","from":<line number>}}  read more of a long text file the user attached
   (only when "Files the user attached" below shows it was cut off).
@@ -784,7 +917,17 @@ Rules:
 - Checks that run automatically after each write: {post_edit}
 - Completion check command: {pre_exit} (coverage: {coverage})
 - Commands run in: {runtime}
-{repo}{brief}{reference_docs}
+{mode}{repo}{instructions}{brief}{reference_docs}
+## Order of precedence when rules conflict
+The harness rules above are enforced and always win. Otherwise follow the earlier source in this list:
+1. The user's explicit instruction for this task (the current message, the run goal, or the reason given with a rejection).
+2. The project brief and the documents in the "always" reference folder (written by the user for this project).
+3. The repository instructions (AGENTS.md, CLAUDE.md).
+4. The loaded skills and their reference files.
+5. On-demand reference documents (source material: when one is ambiguous, read it the way the sources above do).
+6. The style of the existing code.
+When two sources of the same rank conflict, follow the stricter one unless one of them states an exception. Say so when you notice a conflict.
+
 ## Skill catalog (name: description)
 {catalog}
 
@@ -995,6 +1138,13 @@ Now reply with the next JSON object."#,
         let mut failing_files: Vec<String> = Vec::new();
         // SOP 모드에서 형식이 틀린 답을 몇 번 연달아 받았는지. 한도 안에서는 사유를 알려 다시 답하게 한다.
         let mut malformed = 0u32;
+        self.load_instructions(sid);
+        // 읽기 전용 단계에서 쓰기·부분 수정·명령을 막는다. 가드레일 차단과 같게 기록하고 결과로 돌려준다.
+        let deny = |what: &str, target: String, results: &mut Vec<String>| {
+            let v = guardrails::read_only_violation();
+            results.push(format!("{what} -> BLOCKED ({}): {}", v.rule, v.detail));
+            run.emit(EventBody::GuardrailBlocked { step_id: sid.to_string(), role: agent.clone(), rule: v.rule, target, detail: v.detail });
+        };
 
         for _ in 0..MAX_ITERATIONS {
             // 중단 알림은 깃발을 확인하기 전에 걸어 둔다. 확인과 대기 사이에 온 요청을 놓치지 않는다.
@@ -1197,6 +1347,38 @@ If the reply would be long, write fewer files now and set \"done\": false."
                             }
                         }
                     }
+                    Action::Edit { path, .. } if self.read_only => {
+                        action_failed = true;
+                        deny(&format!("edit {path}"), path, &mut results);
+                    }
+                    Action::Write { path, .. } if self.read_only => {
+                        action_failed = true;
+                        deny(&format!("write {path}"), path, &mut results);
+                    }
+                    Action::Run { command } if self.read_only => {
+                        action_failed = true;
+                        deny(&format!("run `{command}`"), command, &mut results);
+                    }
+                    Action::Finding(finding) => {
+                        if !self.review {
+                            action_failed = true;
+                            results.push("finding -> ERROR: findings are only accepted in a review gate step".into());
+                            continue;
+                        }
+                        let mut found = self.findings.lock().unwrap();
+                        if found.len() >= crate::engine::MAX_FINDINGS {
+                            results.push(format!("finding -> REJECTED: at most {} findings per review", crate::engine::MAX_FINDINGS));
+                            continue;
+                        }
+                        let finding = tidy_finding(finding);
+                        if finding.message.is_empty() {
+                            action_failed = true;
+                            results.push("finding -> ERROR: \"message\" is empty".into());
+                            continue;
+                        }
+                        results.push(format!("finding {:?} -> recorded", finding.priority));
+                        found.push(finding);
+                    }
                     Action::Edit { path, find, replace } => {
                         if let Some(v) = guardrails::resolve(cfg, &workspace, &path).err() {
                             results.push(format!("edit {path} -> BLOCKED ({}): {}", v.rule, v.detail));
@@ -1314,7 +1496,31 @@ If the reply would be long, write fewer files now and set \"done\": false."
                             Err(e) => { action_failed = true; results.push(format!("write {path} -> ERROR: {e}")); },
                         }
                     }
-                    Action::Skill { name } => match self.skills.get(&name) {
+                    Action::Skill { name, file: Some(file), from } => {
+                        match self.skills.get(&name).map(|s| (s, s.reference(&file))) {
+                            Some((_, Some(doc))) => {
+                                results.push(format!("skill {name} file {} ->\n{}", doc.name, read_window(&doc.text, from)));
+                                run.emit(EventBody::SkillRead {
+                                    step_id: sid.to_string(),
+                                    role: agent.clone(),
+                                    skill: name.clone(),
+                                    file: doc.name.clone(),
+                                });
+                            }
+                            Some((skill, None)) => {
+                                action_failed = true;
+                                results.push(format!(
+                                    "skill {name} file {file} -> ERROR: no such reference file. This skill has: {}",
+                                    join_or(&skill.meta.files, "(none)")
+                                ));
+                            }
+                            None => {
+                                action_failed = true;
+                                results.push(format!("skill {name} -> ERROR: no such skill in the catalog"));
+                            }
+                        }
+                    }
+                    Action::Skill { name, .. } => match self.skills.get(&name) {
                         Some(skill) => {
                             let mut loaded = self.loaded_skills.lock().unwrap();
                             if loaded.contains(&name) {

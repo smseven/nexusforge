@@ -9,7 +9,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use crate::model::{DiagnosticItem, Role, Sop, Step};
+use crate::model::{DiagnosticItem, Finding, Role, Sop, Step};
 use crate::skills::Skill;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +17,8 @@ pub enum AgentAction {
     Say(String),
     Run(String),
     Write { path: String, content: String },
+    /// 리뷰 게이트에서 남기는 지적. 리뷰 게이트가 아닌 단계에서는 무시된다.
+    Finding(Finding),
 }
 
 pub struct StepContext<'a> {
@@ -30,6 +32,8 @@ pub struct StepContext<'a> {
     pub attempt: u32,
     /// 직전 시도에서 하네스가 돌려준 진단
     pub feedback: &'a [DiagnosticItem],
+    /// 이 실행에서 이 단계를 몇 번째로 하는지(1부터). 게이트의 재작업으로 다시 하면 올라간다.
+    pub visit: u32,
 }
 
 #[async_trait]
@@ -66,11 +70,16 @@ struct RawAction {
     run: Option<String>,
     #[serde(default)]
     write: Option<RawWrite>,
+    #[serde(default)]
+    finding: Option<Finding>,
 }
 
 #[derive(Deserialize)]
 struct RawStep {
     attempts: Vec<Vec<RawAction>>,
+    /// 재작업으로 이 단계를 다시 할 때의 대본. 두 번째 방문은 첫 항목, 그 뒤는 다음 항목(모자라면 마지막 항목)을 쓴다.
+    #[serde(default)]
+    revisits: Vec<Vec<Vec<RawAction>>>,
 }
 
 #[derive(Deserialize)]
@@ -105,10 +114,16 @@ impl AgentProvider for SimulatedProvider {
         let Some(step) = script.steps.get(&ctx.step.id).filter(|s| !s.attempts.is_empty()) else {
             return Ok(vec![AgentAction::Say(format!("'{}' 단계를 수행했습니다. (대본 없음)", ctx.step.title))]);
         };
-        let index = (ctx.attempt as usize - 1).min(step.attempts.len() - 1);
+        let attempts = match ctx.visit {
+            0 | 1 => &step.attempts,
+            n if !step.revisits.is_empty() => &step.revisits[(n as usize - 2).min(step.revisits.len() - 1)],
+            _ => &step.attempts,
+        };
+        let attempts = if attempts.is_empty() { &step.attempts } else { attempts };
+        let index = (ctx.attempt as usize - 1).min(attempts.len() - 1);
         let fill = |s: &str| s.replace("{goal}", ctx.goal);
         let mut actions = Vec::new();
-        for raw in &step.attempts[index] {
+        for raw in &attempts[index] {
             if let Some(text) = &raw.say {
                 actions.push(AgentAction::Say(fill(text)));
             }
@@ -117,6 +132,9 @@ impl AgentProvider for SimulatedProvider {
             }
             if let Some(w) = &raw.write {
                 actions.push(AgentAction::Write { path: w.path.clone(), content: w.content.clone() });
+            }
+            if let Some(f) = &raw.finding {
+                actions.push(AgentAction::Finding(f.clone()));
             }
         }
         Ok(actions)

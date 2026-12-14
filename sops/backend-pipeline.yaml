@@ -1,0 +1,132 @@
+id: backend-pipeline
+name: 백엔드 도메인 SOP
+description: 요구 분석부터 승인, TDD 구현, 읽기 전용 리뷰 게이트(병렬), 완료 조건, 커밋 메시지 초안까지 한 도메인을 한 흐름으로 처리한다. 리뷰의 P1 지적은 구현으로 되돌려 최대 2번 고치게 한다.
+example_goal: |
+  주문 취소 API 추가
+  - AC-1: 결제 완료 상태의 주문만 취소할 수 있다
+  - AC-2: 취소하면 주문 수량만큼 재고를 되돌린다
+  - AC-3: 이미 취소된 주문을 다시 취소하면 409 를 돌려준다
+harness_preset: spring-boot
+roles:
+  - id: analyst
+    name: Requirement Analyst
+    title: 요구 분석 · 작업 스펙 (읽기 전용)
+    kind: agent
+    access: read
+    description: 요구를 정본(저장소 지침, 스킬 규칙)과 대조해 범위·슬라이스·수용 기준·영향 범위로 정리한다. 파일을 바꾸지 않고 스펙을 말로 넘긴다.
+    position: { x: 20, y: 200 }
+  - id: human
+    name: 승인자
+    title: 스펙 승인 (Human-in-the-Loop)
+    kind: human
+    description: 작업 스펙을 보고 구현 착수를 승인하거나 사유를 적어 반려한다.
+    position: { x: 330, y: 20 }
+  - id: builder
+    name: Backend Engineer
+    title: TDD 구현
+    kind: agent
+    description: 승인된 스펙을 테스트부터 써서 구현한다. 리뷰의 P1 지적이 돌아오면 그것부터 고친다.
+    position: { x: 640, y: 200 }
+  - id: harness
+    name: Harness Engine
+    title: 가드레일 · 훅 · 완료 조건
+    kind: harness
+    description: 모든 행동을 결정론적 규칙으로 검증하고, 완료는 테스트와 훅 결과로만 판정한다.
+    position: { x: 330, y: 400 }
+  - id: structure
+    name: Structure Verifier
+    title: 구조 게이트 (읽기 전용)
+    kind: agent
+    access: read
+    description: 패키지 경계, 의존 방향, 트랜잭션 경계가 규칙을 따르는지 본다. 도메인·인프라 계층을 바꿨을 때만 돈다.
+    position: { x: 980, y: 20 }
+  - id: qa
+    name: QA Inspector
+    title: 경계면 · 계약 리뷰 (읽기 전용)
+    kind: agent
+    access: read
+    description: 요청·응답 계약, 오류 형식, 형제 엔드포인트와의 일관성을 교차 비교한다.
+    position: { x: 1000, y: 200 }
+  - id: tester
+    name: Test Reviewer
+    title: 테스트 심층 리뷰 (읽기 전용)
+    kind: agent
+    access: read
+    description: 수용 기준마다 테스트가 있는지, 경계값과 실패 경로를 덮는지, 테스트 냄새가 없는지 본다.
+    position: { x: 980, y: 380 }
+  - id: writer
+    name: Commit Writer
+    title: 커밋 메시지 초안 (읽기 전용)
+    kind: agent
+    access: read
+    description: 변경과 게이트 결과로 커밋 메시지 초안을 쓴다. 커밋은 사람이 변경 탭에서 한다.
+    position: { x: 640, y: 460 }
+steps:
+  - id: analyze
+    role: analyst
+    title: 요구 분석과 작업 스펙
+    skills: [legacy-analysis, spring-boot-ddd]
+    goal: >-
+      목표를 작업 스펙으로 정리해 say 로 넘긴다: 범위(무엇을 바꾸고 무엇을 바꾸지 않는지), 바꿀 슬라이스와 파일,
+      수용 기준 ID 마다 확인 방법, 영향 받는 호출부와 테스트, 막히는 점(blockers). 파일은 바꾸지 않는다.
+    handoff:
+      - { to: human, artifact: 작업 스펙 }
+  - id: approve
+    role: human
+    title: 스펙 승인
+    goal: 작업 스펙을 승인하면 구현을 시작합니다. 반려 사유는 다시 분석할 때 전달됩니다.
+    gate: approval
+    rework: analyze
+    handoff:
+      - { to: builder, artifact: 승인된 스펙 }
+  - id: implement
+    role: builder
+    title: TDD 구현
+    skills: [spring-boot-ddd, test-automation, secure-coding]
+    verify: harness
+    goal: >-
+      수용 기준마다 실패하는 테스트를 먼저 쓰고(테스트 이름에 기준 ID 를 넣는다) 통과하도록 구현한다.
+      요청 범위 밖은 리팩터링하지 않는다. 리뷰에서 P1 지적이 돌아왔으면 그것부터 고친다.
+    handoff:
+      - { to: qa, artifact: 검증된 구현 }
+  - id: structure-review
+    role: structure
+    title: 구조 리뷰
+    gate: review
+    parallel: gates
+    optional: true
+    when: { changed: ["src/main/java/**/domain/**", "src/main/java/**/infra/**"] }
+    rework: implement
+    skills: [spring-boot-ddd, code-review]
+  - id: contract-review
+    role: qa
+    title: 경계면·계약 리뷰
+    gate: review
+    parallel: gates
+    rework: implement
+    skills: [code-review]
+    goal: >-
+      바뀐 API 의 요청·응답 타입, 상태 코드, 오류 형식이 형제 엔드포인트와 같은 규칙을 따르는지,
+      API 계약 파일(OpenAPI 스냅샷 등)이 저장소에 있다면 함께 갱신됐는지 본다.
+  - id: test-review
+    role: tester
+    title: 테스트 리뷰
+    gate: review
+    parallel: gates
+    rework: implement
+    skills: [test-automation, code-review]
+    goal: 수용 기준 ID 마다 그 ID 를 이름에 단 테스트가 있는지, 경계값과 실패 경로를 덮는지 본다.
+  - id: exit
+    role: harness
+    title: 완료 조건 검사
+    gate: exit
+    rework: implement
+    handoff:
+      - { to: writer, artifact: 완료 보고 }
+  - id: commit-note
+    role: writer
+    title: 커밋 메시지 초안
+    skills: [commit-message]
+    goal: 변경 파일과 리뷰 결과(P2~P5)를 읽고 커밋 메시지 초안을 say 로 남긴다. 커밋과 push 는 하지 않는다.
+    handoff:
+      - { to: human, artifact: 커밋 메시지 초안 }

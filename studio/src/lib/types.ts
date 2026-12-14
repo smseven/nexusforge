@@ -9,6 +9,8 @@ export interface Role {
   kind: RoleKind;
   description?: string | null;
   position?: { x: number; y: number } | null;
+  /** read 면 이 역할의 단계는 파일을 바꾸거나 명령을 실행할 수 없다(하네스가 막는다). 없으면 write */
+  access?: 'read' | 'write';
 }
 
 export interface Step {
@@ -18,10 +20,18 @@ export interface Step {
   goal?: string | null;
   skills: string[];
   verify?: string | null;
-  gate?: 'approval' | 'exit' | null;
-  /** 게이트에서 반려·미달이면 되돌아가 다시 할 단계 id. 없으면 바로 앞의 작업 단계 */
+  gate?: 'approval' | 'exit' | 'review' | null;
+  /** 게이트에서 반려·미달(리뷰는 P1)이면 되돌아가 다시 할 단계 id. 없으면 바로 앞의 작업 단계 */
   rework?: string | null;
   handoff: { to: string; artifact: string }[];
+  /** 사람이 실행을 시작할 때 뺄 수 있는 단계 */
+  optional?: boolean;
+  /** 이 조건에 맞을 때만 실행한다: 이 실행에서 바뀐 파일 가운데 패턴에 맞는 것이 있을 때 */
+  when?: { changed: string[] } | null;
+  /** 같은 이름의 이웃 단계와 함께 도는 묶음 */
+  parallel?: string | null;
+  /** 리뷰 게이트가 P1 때문에 재작업으로 돌려보내는 최대 횟수(없으면 2) */
+  max_rounds?: number | null;
 }
 
 export interface Sop {
@@ -35,6 +45,8 @@ export interface Sop {
   harness_preset?: string;
   roles: Role[];
   steps: Step[];
+  /** 이 실행에서 사람이 뺀 단계(실행 설정 스냅샷에만 있다) */
+  skip?: string[];
 }
 
 export interface SkillMeta {
@@ -42,6 +54,27 @@ export interface SkillMeta {
   description: string;
   stack?: string | null;
   tokens: number;
+  /** 스킬의 참조 파일(`references/`) 이름 */
+  files?: string[];
+}
+
+/** 리뷰 지적의 심각도. P1 만 실행을 막는다. */
+export type Priority = 'P1' | 'P2' | 'P3' | 'P4' | 'P5';
+
+/** 리뷰어가 남긴 지적 하나(에이전트의 말이므로 완료의 근거가 아니다) */
+export interface Finding {
+  priority: Priority;
+  path?: string | null;
+  line?: number | null;
+  message: string;
+  rule?: string | null;
+}
+
+/** 실행을 시작할 때 읽어 둔 저장소 지침 파일(내용은 기록에 없다) */
+export interface InstructionFile {
+  path: string;
+  chars: number;
+  truncated: boolean;
 }
 
 export interface HarnessConfig {
@@ -385,6 +418,11 @@ export type RunEventBody =
       skippedMore: number;
     }
   | { type: 'reference.read'; stepId: string; role: string; path: string }
+  | { type: 'step.skipped'; stepId: string; role: string; reason: 'excluded' | 'condition'; detail: string }
+  | { type: 'review.checked'; stepId: string; role: string; findings: Finding[]; blocking: number; round: number; maxRounds: number }
+  | { type: 'rework.started'; stepId: string; role: string; from: string; round: number }
+  | { type: 'instructions.loaded'; stepId: string; role: string; files: InstructionFile[] }
+  | { type: 'skill.read'; stepId: string; role: string; skill: string; file: string }
   | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string; secrets?: number };
 
 export type RunEvent = RunEventBody & { seq: number; ts: number; runId: string };

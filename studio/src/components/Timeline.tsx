@@ -1,6 +1,6 @@
 'use client';
 
-import type { RunEvent, Sop } from '@/lib/types';
+import type { Finding, RunEvent, Sop } from '@/lib/types';
 import { useStickToBottom } from '@/lib/ui';
 
 import { DEMOTE_REASON, SKIP_REASON } from './ReferenceField';
@@ -13,7 +13,31 @@ const RULE_LABEL: Record<string, string> = {
   protected_path: '보호 경로',
   secret_detected: '시크릿 감지',
   empty_command: '빈 명령',
+  read_only_role: '읽기 전용 역할',
 };
+
+const PRIORITY_TONE: Record<string, string> = { P1: 'bad', P2: 'warn', P3: 'dim', P4: 'dim', P5: 'dim' };
+
+/** 리뷰 지적 목록. Changes 탭에서도 쓴다. */
+export function FindingList({ findings }: { findings: Finding[] }) {
+  return (
+    <ul className="finding-list">
+      {findings.map((f, i) => (
+        <li key={i} className={`finding fd-${PRIORITY_TONE[f.priority] ?? 'dim'}`}>
+          <span className={`prio prio-${f.priority}`}>{f.priority}</span>
+          {f.path && (
+            <code>
+              {f.path}
+              {f.line ? `:${f.line}` : ''}
+            </code>
+          )}{' '}
+          {f.message}
+          {f.rule && <small> [{f.rule}]</small>}
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 function Row({ tone, tag, children }: { tone: string; tag: string; children: React.ReactNode }) {
   return (
@@ -270,6 +294,52 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
             {e.branch} · {e.commit.slice(0, 12)} · 파일 {e.files}개
             {e.secrets ? ` · 시크릿 경고 ${e.secrets}곳을 사람이 확인함` : ''}
           </small>
+        </Row>
+      );
+    case 'step.skipped':
+      return (
+        <Row tone="dim" tag="건너뜀">
+          <b>{roleName(e.role)}</b> <small>{e.detail}</small>
+        </Row>
+      );
+    case 'review.checked':
+      return (
+        <Row tone={e.blocking > 0 ? 'bad' : 'ok'} tag="리뷰">
+          <b>
+            {e.blocking > 0
+              ? `P1 지적 ${e.blocking}건 · ${e.round <= e.maxRounds ? '구현으로 되돌려 고칩니다' : '재작업 한도를 넘었습니다'}`
+              : e.findings.length > 0
+                ? `통과 · 지적 ${e.findings.length}건(P2~P5)은 커밋 전에 확인합니다`
+                : '통과 · 지적 없음'}
+          </b>{' '}
+          <small>
+            {e.round}번째 리뷰 · 재작업 최대 {e.maxRounds}번 · 리뷰는 실행을 막을 수만 있고 완료는 완료 조건이 판정합니다
+          </small>
+          {e.findings.length > 0 && <FindingList findings={e.findings} />}
+        </Row>
+      );
+    case 'rework.started':
+      return (
+        <Row tone="warn" tag="재작업">
+          <b>리뷰의 P1 지적을 고치러 되돌아갑니다</b> <small>{e.round}번째 재작업 · {roleName(e.role)}부터 다시</small>
+        </Row>
+      );
+    case 'instructions.loaded':
+      return (
+        <Row tone="info" tag="저장소 지침">
+          <b>{e.files.map((f) => f.path).join(', ')} 을(를) 이 실행의 규칙으로 읽었습니다</b>{' '}
+          <small>
+            {e.files.map((f) => `${f.path} ${f.chars.toLocaleString()}자${f.truncated ? '(앞부분만)' : ''}`).join(' · ')} · 실행 중에 고쳐도
+            이 실행의 규칙은 바뀌지 않습니다
+          </small>
+        </Row>
+      );
+    case 'skill.read':
+      return (
+        <Row tone="skill" tag="스킬 참조">
+          <code>
+            {e.skill}/{e.file}
+          </code>
         </Row>
       );
     case 'run.failed':

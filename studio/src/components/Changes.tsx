@@ -3,7 +3,10 @@
 import { useEffect, useState } from 'react';
 
 import { api } from '@/lib/api';
+import type { ReviewView } from '@/lib/runState';
 import type { RepoChanges } from '@/lib/types';
+
+import { FindingList } from './Timeline';
 
 const STATUS_LABEL: Record<string, string> = { A: '추가', M: '수정', D: '삭제', T: '종류 변경' };
 const SECRET_LABEL: Record<string, string> = {
@@ -31,12 +34,15 @@ export function Changes({
   busy,
   defaultMessage,
   commits,
+  reviews = [],
 }: {
   runId: string;
   version: number;
   busy: boolean;
   defaultMessage: string;
   commits: { commit: string; files: number; message: string }[];
+  /** 이 실행의 리뷰 게이트마다 마지막 결과. P1 이 남았으면 사람의 확인 표시 없이는 커밋 버튼이 잠긴다. */
+  reviews?: ReviewView[];
 }) {
   const [data, setData] = useState<RepoChanges | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -46,6 +52,8 @@ export function Changes({
   const [copied, setCopied] = useState(false);
   // 시크릿 경고를 확인했다는 표시. 확인한 내용(tree)이 바뀌면 다시 확인해야 한다.
   const [reviewedTree, setReviewedTree] = useState<string | null>(null);
+  // 해결되지 않은 P1 지적을 확인했다는 표시. 확인한 내용(tree)이 바뀌면 다시 확인해야 한다.
+  const [p1Tree, setP1Tree] = useState<string | null>(null);
 
   useEffect(() => {
     let stale = false;
@@ -86,6 +94,15 @@ export function Changes({
   const last = commits[commits.length - 1];
   const secretsReviewed = reviewedTree === changes.tree;
   const needsReview = changes.secretsTotal > 0 && !secretsReviewed;
+  const openP1 = reviews.filter((r) => r.blocking > 0);
+  const p1Acknowledged = p1Tree === changes.tree;
+  const needsP1 = openP1.length > 0 && !p1Acknowledged;
+  const followUps = reviews.flatMap((r) => r.findings.filter((f) => f.priority !== 'P1'));
+  const appendFollowUps = () => {
+    const lines = followUps.map((f) => `- [${f.priority}] ${f.path ? `${f.path}${f.line ? `:${f.line}` : ''} ` : ''}${f.message}`);
+    const base = message.trim() || defaultMessage;
+    setMessage(`${base}\n\n리뷰 후속 항목:\n${lines.join('\n')}`);
+  };
 
   return (
     <div className="files changes">
@@ -179,25 +196,60 @@ export function Changes({
               </label>
             </div>
           )}
+          {reviews.length > 0 && (
+            <div className={`review-summary${openP1.length > 0 ? ' has-p1' : ''}`} role={openP1.length > 0 ? 'alert' : undefined}>
+              <b>
+                {openP1.length > 0
+                  ? `리뷰의 P1 지적이 해결되지 않은 채 남았습니다 (${openP1.map((r) => `${r.stepId} ${r.blocking}건`).join(', ')})`
+                  : `리뷰 게이트 ${reviews.length}개를 통과했습니다${followUps.length > 0 ? ` · 확인할 지적 ${followUps.length}건` : ''}`}
+              </b>
+              <p>리뷰는 에이전트의 판단입니다. 실행을 막을 수는 있지만 변경이 맞다는 근거는 아닙니다. 커밋 전에 직접 확인하세요.</p>
+              {reviews.map((r) => r.findings.length > 0 && (
+                <div key={r.stepId}>
+                  <small>{r.stepId} · {r.round}번째 리뷰</small>
+                  <FindingList findings={r.findings} />
+                </div>
+              ))}
+              {followUps.length > 0 && (
+                <button type="button" className="link" onClick={appendFollowUps} disabled={working || committing}>
+                  P2~P5 지적을 커밋 메시지의 후속 항목으로 붙이기
+                </button>
+              )}
+              {openP1.length > 0 && (
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={p1Acknowledged}
+                    onChange={(e) => setP1Tree(e.target.checked ? changes.tree : null)}
+                    disabled={working || committing}
+                  />
+                  P1 지적을 확인했고, 이 상태로 커밋합니다
+                </label>
+              )}
+            </div>
+          )}
           <div className="commit-form">
-            <input
-              className="goal"
+            <textarea
+              className="goal commit-message"
               value={message}
               onChange={(e) => setMessage(e.target.value)}
               placeholder={defaultMessage || '커밋 메시지'}
               aria-label="커밋 메시지"
+              rows={message.includes('\n') ? 5 : 1}
               disabled={working || committing}
             />
             <button
               className="btn btn-primary"
               onClick={commit}
-              disabled={working || committing || needsReview || !(message.trim() || defaultMessage)}
+              disabled={working || committing || needsReview || needsP1 || !(message.trim() || defaultMessage)}
               title={
                 working
                   ? '에이전트가 작업을 끝낸 뒤에 커밋할 수 있습니다.'
                   : needsReview
                     ? '시크릿으로 보이는 값을 확인한 뒤에 커밋할 수 있습니다.'
-                    : `원본 저장소의 ${repo.branch} 브랜치에 커밋합니다.`
+                    : needsP1
+                      ? '해결되지 않은 P1 지적을 확인한 뒤에 커밋할 수 있습니다.'
+                      : `원본 저장소의 ${repo.branch} 브랜치에 커밋합니다.`
               }
             >
               {committing ? '커밋하는 중…' : '브랜치에 커밋'}

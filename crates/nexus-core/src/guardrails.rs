@@ -17,6 +17,17 @@ fn violation(rule: &str, detail: impl Into<String>) -> Option<Violation> {
     Some(Violation { rule: rule.into(), detail: detail.into() })
 }
 
+/// 읽기 전용 단계(`access: read` 역할, 리뷰 게이트)가 쓰기·부분 수정·명령 실행을 하려 할 때의 차단 사유.
+/// 역할 설명(프롬프트)으로 부탁하는 것이 아니라 하네스가 막는다.
+pub const READ_ONLY_RULE: &str = "read_only_role";
+
+pub fn read_only_violation() -> Violation {
+    Violation {
+        rule: READ_ONLY_RULE.into(),
+        detail: "이 단계의 역할은 읽기 전용이라 파일을 바꾸거나 명령을 실행할 수 없습니다".into(),
+    }
+}
+
 fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }

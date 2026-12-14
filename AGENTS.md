@@ -18,6 +18,10 @@
 - 엔진 인증은 CLI 에 로그인된 구독 계정을 그대로 쓴다. 인증 토큰을 꺼내 API 를 직접 호출하는 코드를 넣지 않는다.
 - 기존 저장소를 다루는 git 은 `crates/nexus-core/src/repo.rs` 에서만 실행한다. 하네스 자신의 동작이므로 `sandbox::exec` 를 거치지 않지만, 인자는 고정하고 셸을 거치지 않으며 에이전트가 준 문자열을 명령으로 쓰지 않는다. 저장소의 git 훅은 끈 채로 실행한다.
 - 원본 저장소의 현재 브랜치와 작업 트리는 건드리지 않는다. 결과는 `nexus/<실행 id>` 브랜치로만 돌려보낸다.
+- 역할의 읽기 전용(`access: read`)과 리뷰 게이트는 프롬프트가 아니라 가드레일(`read_only_role`)로 강제한다. 읽기 전용 단계에서 쓰기·부분 수정·명령 실행이 되는 경로를 만들지 않는다.
+- 단계를 건너뛸지(`optional`, `when`)는 사람의 선택과 하네스의 결정론적 판정으로만 정한다. 모델의 판단으로 단계를 건너뛰게 하지 않고, 승인·완료 게이트는 건너뛸 수 없게 둔다.
+- 저장소 지침(AGENTS.md, CLAUDE.md)은 실행을 시작할 때 하네스가 한 번 읽어 실행 기록 폴더(`instructions.json`)에 고정한다. 에이전트가 실행 도중 고친 지침을 규칙으로 쓰지 않으며, 내용을 이벤트나 감사 로그에 싣지 않는다.
+- 스킬은 실행 설정 스냅샷(`run.json`)에 본문과 참조 파일까지 고정한다. SOP·스냅샷에 새 필드를 더할 때는 기본값이면 싣지 않게 해(`skip_serializing_if`), 예전 스냅샷의 해시가 그대로 맞게 한다.
 
 ## 이벤트 계약을 바꿀 때
 
@@ -33,6 +37,7 @@
 - 모바일 SOP(`sops/mobile-app.yaml`), 모바일 스킬, `expo-react-native` 프리셋을 바꿨으면 `node scripts/verify-mobile.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 자료 붙이기(`attachments.rs`, 엔진의 `[engine.attachments]`, 대화 입력 칸)를 바꿨으면 `node scripts/verify-attach.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 참조 문서 폴더(`reference/`, `reference` 동작, 참조 문서 칸)를 바꿨으면 `node scripts/verify-reference.mjs` 로 실제 엔진 검증을 다시 돌린다. 칸만 바꿨으면 `node scripts/verify-brief.mjs` 로 충분하다.
+- 리뷰 게이트·읽기 전용 역할·단계 조건·병렬 묶음(`engine.rs` 의 단계 실행, `sop.rs` 검증)을 바꿨으면 `cargo test -p nexus-core --test harness_layers` 를 돌리고 `node scripts/verify-review.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 요구사항 추적(`requirements.rs`, 완료 게이트의 판정, SOP 프롬프트의 추적 지시)을 바꿨으면 `node scripts/verify-requirements.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 내용 검색(`search.rs`, `search` 동작과 그 프롬프트 설명)을 바꿨으면 `node scripts/verify-search.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 실행 설정 스냅샷이나 서버를 다시 시작한 뒤 이어 가는 경로(`snapshot.rs`, `Run::open`, `ChatSession::restore`, 서버의 `ensure_live`)를 바꿨으면 `node scripts/verify-restart.mjs` 로 실제 엔진 검증을 다시 돌린다. 화면 쪽은 `node scripts/verify-brief.mjs` 가 시뮬레이션 에이전트로 확인한다.
@@ -49,6 +54,7 @@
 
 - 시뮬레이션 결과를 실제 LLM 결과처럼 표시하지 않는다. Studio 의 "시뮬레이션 에이전트" 표시를 지우지 않는다.
 - 요구사항 판정의 근거에 에이전트의 말(메시지, 문서의 완료 표시)을 쓰지 않는다. 근거는 테스트 파일과 하네스가 직접 돌린 검증의 출력뿐이다.
+- 리뷰 게이트의 지적(P1~P5)도 에이전트의 말이다. 실행을 막는 데(P1 재작업)만 쓰고, 완료나 통과의 근거로 쓰지 않는다. 재작업 횟수 한도(`max_rounds`)를 없애거나, P1 이 남은 변경을 사람의 확인 표시 없이 커밋하는 화면 경로를 만들지 않는다.
 - 개선 제안은 사람이 승인해야만 반영된다. 자동 승인, 규칙 삭제·수정 제안, `insights::validate` 를 건너뛰는 경로를 만들지 않는다.
 - 명령 실행은 `sandbox::exec` 하나로만 한다. 예외는 미리보기 서버로, `sandbox::serve` 로만 띄운다. Docker 를 쓸 수 없을 때 호스트 실행으로 조용히 넘어가게 만들지 않는다.
 - 미리보기(`preview.rs`, `sandbox::serve`)는 사람이 Studio 에서 요청할 때만 띄운다. 명령은 하네스의 `[preview] command` 뿐이고, 에이전트가 띄우거나 멈추거나 명령을 정하게 하지 않는다. 포트는 127.0.0.1 에만 열고, 서버 출력은 이벤트나 감사 로그에 싣지 않는다.

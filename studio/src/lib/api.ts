@@ -35,8 +35,16 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
-  startRun: (sopId: string, goal: string, harnessToml?: string, engine?: string, repoPath?: string, referencePath?: string, model?: string) =>
-    request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine, repoPath, referencePath, model }),
+  startRun: (
+    sopId: string,
+    goal: string,
+    harnessToml?: string,
+    engine?: string,
+    repoPath?: string,
+    referencePath?: string,
+    model?: string,
+    skipSteps?: string[],
+  ) => request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine, repoPath, referencePath, model, skipSteps }),
   /** 참조 문서 폴더를 시작하기 전에 확인한다. `engine` 을 주면 그 엔진이 PDF·이미지를 받는지까지 따진다. */
   checkReference: (path: string, engine?: string) => request<ReferenceCheck>('/api/reference/check', { path, engine }),
   /** 지난 실행 목록(최근 것부터) */

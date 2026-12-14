@@ -198,3 +198,33 @@ async fn preview_runs_the_harness_command_and_ends_with_the_run() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "실행을 지운 뒤에는 포트가 닫혀야 한다");
 }
+
+#[tokio::test]
+async fn only_optional_steps_can_be_left_out_and_the_choice_is_pinned_with_the_skills() {
+    let (app, data) = app("skip");
+    let local = [("host", "127.0.0.1:4777")];
+    let start = |skip: &str| {
+        request(
+            "POST",
+            "/api/runs",
+            &local,
+            Some(&format!(r#"{{"sopId":"backend-pipeline","goal":"주문 취소 API","skipSteps":{skip}}}"#)),
+        )
+    };
+    // 승인·완료 게이트와 optional 이 아닌 단계는 뺄 수 없다.
+    for skip in [r#"["implement"]"#, r#"["approve"]"#, r#"["exit"]"#, r#"["nope"]"#] {
+        let (code, body) = json(&app, start(skip)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{skip}: {body}");
+    }
+    let (code, body) = json(&app, start(r#"["structure-review"]"#)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let id = body["runId"].as_str().unwrap();
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(data.join("runs").join(id).join("run.json")).unwrap()).unwrap();
+    assert_eq!(snapshot["sop"]["skip"], serde_json::json!(["structure-review"]));
+    // 시작할 때의 스킬(본문과 참조 파일)을 함께 고정한다.
+    let skills = snapshot["skills"]["skills"].as_array().unwrap();
+    let review = skills.iter().find(|s| s["meta"]["name"] == "code-review").unwrap();
+    assert!(review["references"].as_array().unwrap().iter().any(|f| f["name"] == "severity.md"));
+    let _ = status(&app, request("POST", &format!("/api/runs/{id}/stop"), &local, None)).await;
+}

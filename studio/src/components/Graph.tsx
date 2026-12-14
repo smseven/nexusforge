@@ -103,7 +103,14 @@ const RoleNodeView = memo(function RoleNodeView({ data, selected }: NodeProps<Ro
           <KindIcon kind={role.kind} />
         </span>
         <div className="node-names">
-          <span className="node-kind">{KIND_LABEL[role.kind]}</span>
+          <span className="node-kind">
+            {KIND_LABEL[role.kind]}
+            {role.access === 'read' && (
+              <span className="node-readonly" title="이 역할은 파일을 바꾸거나 명령을 실행할 수 없습니다. 하네스가 막습니다.">
+                {' '}· READ-ONLY
+              </span>
+            )}
+          </span>
           <span className="node-name">{role.name}</span>
         </div>
         <span className="node-steps">

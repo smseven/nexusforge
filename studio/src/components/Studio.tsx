@@ -201,6 +201,8 @@ export function Studio() {
   // SOP 실행
   const [sopId, setSopId] = useState('');
   const [goal, setGoal] = useState('');
+  // 다음 실행에서 뺄 단계(SOP 에 optional 로 적힌 단계만). SOP 를 바꾸면 비운다.
+  const [skipSteps, setSkipSteps] = useState<string[]>([]);
   const [sopEvents, setSopEvents] = useState<RunEvent[]>([]);
   const [runId, setRunId] = useState<string | null>(null);
   const sopStream = useRef<(() => void) | null>(null);
@@ -585,6 +587,7 @@ export function Studio() {
   const changeSop = (id: string) => {
     resetSop();
     setSopId(id);
+    setSkipSteps([]);
     // 브리프를 적용해 둔 동안에는 SOP 를 바꿔도 목표는 브리프다.
     setGoal(brief ? assembleBrief(brief) : exampleGoal(boot?.sops ?? [], id));
     setSelected(null);
@@ -619,7 +622,8 @@ export function Studio() {
     try {
       const repo = repoPath.trim() || undefined;
       const reference = sopEngine ? referencePath.trim() || undefined : undefined;
-      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo, reference, (sopEngine && sopModel) || undefined);
+      const skip = skipSteps.filter((id) => sop.steps.some((s) => s.id === id && s.optional));
+      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo, reference, (sopEngine && sopModel) || undefined, skip);
       setRunId(runId);
       attachSopStream(runId, repo !== undefined);
     } catch (e) {
@@ -792,7 +796,7 @@ export function Studio() {
     ) : null;
   const usedSkills = new Set(sop.steps.flatMap((s) => s.skills));
   const selectedRole = sop.roles.find((r) => r.id === selected) ?? null;
-  const done = sop.steps.filter((s) => run.steps[s.id] === 'done').length;
+  const done = sop.steps.filter((s) => run.steps[s.id] === 'done' || run.steps[s.id] === 'skipped').length;
   const turns = chatEvents.filter((e) => e.type === 'chat.user').length;
   const sandboxDown = sandbox !== null && !sandbox.ready;
   const chatBlocked = chatArchived
@@ -1181,12 +1185,43 @@ export function Studio() {
             {run.repo ? repoBadge : repoCheckBadge}
             {referenceBadge}
             <ol>
-              {sop.steps.map((s, i) => (
-                <li key={s.id} className={`st-${run.steps[s.id]}`} title={sop.roles.find((r) => r.id === s.role)?.name}>
-                  <i>{i + 1}</i>
-                  <span>{s.title}</span>
-                </li>
-              ))}
+              {sop.steps.map((s, i) => {
+                const excluded = skipSteps.includes(s.id);
+                const roleInfo = sop.roles.find((r) => r.id === s.role);
+                const notes = [
+                  roleInfo?.name,
+                  s.gate === 'review' ? `리뷰 게이트 · P1 이면 재작업(최대 ${s.max_rounds ?? 2}번)` : null,
+                  roleInfo?.access === 'read' || s.gate === 'review' ? '읽기 전용' : null,
+                  s.parallel ? `병렬 묶음 '${s.parallel}'` : null,
+                  s.when ? `바뀐 파일이 ${s.when.changed.join(', ')} 에 맞을 때만` : null,
+                  run.skipped[s.id] ? `건너뜀: ${run.skipped[s.id]}` : null,
+                  s.optional && !running ? (excluded ? '눌러서 다시 넣습니다' : '눌러서 다음 실행에서 뺍니다') : null,
+                ].filter(Boolean);
+                const status = excluded && !running && events.length === 0 ? 'excluded' : run.steps[s.id];
+                const mark = s.gate === 'review' ? '◇' : s.parallel ? '∥' : null;
+                const toggle = () =>
+                  setSkipSteps((list) => (list.includes(s.id) ? list.filter((id) => id !== s.id) : [...list, s.id]));
+                return (
+                  <li key={s.id} className={`st-${status}${s.parallel ? ' st-par' : ''}`} title={notes.join('\n')}>
+                    <i>{i + 1}</i>
+                    <span>
+                      {mark && <em className="st-mark">{mark}</em>}
+                      {s.title}
+                    </span>
+                    {s.optional && !running && (
+                      <button
+                        type="button"
+                        className={`st-toggle${excluded ? ' is-off' : ''}`}
+                        onClick={toggle}
+                        aria-pressed={!excluded}
+                        aria-label={`${s.title} 단계 ${excluded ? '다시 넣기' : '빼기'}`}
+                      >
+                        {excluded ? '뺌' : '포함'}
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
             </ol>
             <span className={`run-status rs-${run.status}`}>
               {run.status === 'idle' && '대기'}
@@ -1306,6 +1341,7 @@ export function Studio() {
               busy={isChat ? chatBusy : running}
               defaultMessage={commitDefault}
               commits={run.commits}
+              reviews={isChat ? [] : run.reviews}
             />
           )}
           {tab === 'timeline' && (
