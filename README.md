@@ -60,6 +60,7 @@ Claude Code 안에서 서버를 띄워 `claude` 엔진을 쓸 때는 `CLAUDECODE
 ## 검증
 
 - Rust: `cargo test --workspace`, `cargo clippy --workspace`. Docker 테스트는 Docker 가 꺼져 있으면 `SKIPPED` 를 출력하고 건너뛴다. 서버 경계(누가 API 를 부를 수 있는지, 파일 조회, 이벤트 이어받기)는 `crates/nexus-server/tests/api.rs` 가 확인한다.
+- CI: `.github/workflows/ci.yml` 이 푸시와 풀 리퀘스트마다 코어·서버 테스트, clippy, Studio 타입 검사와 빌드를 돌린다(Ubuntu). 실제 엔진과 브라우저를 쓰는 `scripts/verify-*.mjs` 는 구독 계정이 필요해 CI 에서 돌리지 않는다.
 - Studio: `cd studio && npx tsc --noEmit && npm run build`
 - 실제 엔진 인수 검증(구독 CLI 사용, 시간이 몇 분 걸린다):
   - `node scripts/verify-live.mjs`: 서버를 띄운 뒤 실행한다. `app-delivery` SOP 를 실제 엔진으로 설계 승인과 완료 조건까지 끝까지 돌린다. 대화형 개발 지시 하나와, 승인을 반려하면 구현 전에 멈추는지도 확인한다. 이 검증에서만 쓰는 하네스를 요청에 실어 보내고, 프로젝트의 `harness.toml` 은 바꾸지 않는다. 기본값은 Docker 이고, Docker 를 쓸 수 없는 PC 에서는 `--host` 를 붙여 명시적으로 호스트 실행을 고른다. 결과는 `.nexus/live-verification.json` 에 남는다.
