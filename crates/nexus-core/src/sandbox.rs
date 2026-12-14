@@ -15,6 +15,7 @@ use crate::hooks::{read_capped, run_shell, CommandOutput, OUTPUT_LIMIT};
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
 
 fn docker() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut c = Command::new("docker");
     #[cfg(windows)]
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
