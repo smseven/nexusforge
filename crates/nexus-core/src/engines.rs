@@ -256,8 +256,8 @@ impl CliModel {
                 r
             }
             Err(_) => {
-                guard.finished();
                 kill_tree(pid).await;
+                guard.finished();
                 bail!("엔진이 {}초 안에 답하지 않아 중단했습니다", self.spec.timeout_ms / 1000);
             }
         };

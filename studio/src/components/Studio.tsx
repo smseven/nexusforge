@@ -201,6 +201,7 @@ export function Studio() {
   const [sopEvents, setSopEvents] = useState<RunEvent[]>([]);
   const [runId, setRunId] = useState<string | null>(null);
   const sopStream = useRef<(() => void) | null>(null);
+  const sopStreamOpen = useRef(false);
 
   // 대화형 개발
   const [engineId, setEngineId] = useState('');
@@ -269,15 +270,7 @@ export function Studio() {
       setSopModel(saved.sop.sopModel ?? '');
       setGoal(goal);
       setRunId(runId);
-      sopStream.current = subscribe(
-        runId,
-        (event) => {
-          setSopEvents((list) => [...list, event]);
-          pulse(event);
-        },
-        () => setError('서버와의 연결이 끊겼습니다. 실행 기록은 여기까지입니다.'),
-        true,
-      );
+      attachSopStream(runId, true);
     }
     if (saved.chat && chatRun) {
       const { id: chatId, workspace, harness, engineId } = saved.chat;
@@ -430,8 +423,10 @@ export function Studio() {
   const openRunId = mode === 'chat' ? (chat?.id ?? null) : runId;
   const [runConfig, setRunConfig] = useState<RunConfig | null>(null);
   useEffect(() => {
-    setRunConfig(null);
-    if (!openRunId) return;
+    if (!openRunId) {
+      setRunConfig(null);
+      return;
+    }
     let stale = false;
     // 스냅샷을 남기기 전에 만든 실행에는 없다. 그때는 지금 적용된 하네스를 보여 준다.
     api.runConfig(openRunId).then((config) => {
@@ -447,11 +442,13 @@ export function Studio() {
         setSopEngine(config.engine ?? '');
         setSopModel(config.model ?? '');
       }
-    }, () => {});
+    }, () => {
+      if (!stale) setRunConfig(null);
+    });
     return () => {
       stale = true;
     };
-  }, [openRunId]);
+  }, [openRunId, boot]);
   const run = useMemo(() => {
     if (!sop) return null;
     const view = deriveRun(sop, events);
@@ -524,14 +521,33 @@ export function Studio() {
     setError(null);
   };
 
+  const attachSopStream = (id: string, keepOpen: boolean) => {
+    sopStream.current?.();
+    sopStreamOpen.current = true;
+    sopStream.current = subscribe(
+      id,
+      (event) => {
+        setSopEvents((list) => (list.some((x) => x.seq === event.seq) ? list : [...list, event]));
+        pulse(event);
+      },
+      () => {
+        sopStreamOpen.current = false;
+        setError('서버와의 연결이 끊겼습니다. 실행 기록은 여기까지입니다.');
+      },
+      keepOpen,
+    );
+  };
+
   const resetSop = () => {
     sopStream.current?.();
     sopStream.current = null;
+    sopStreamOpen.current = false;
     setSopEvents([]);
     setPulses([]);
     setRunId(null);
     setError(null);
     setStopRequested(false);
+    setRejectReason('');
     setPendingLeave(null);
     setSopArchived(false);
     setTab((t) => (t === 'changes' ? 'timeline' : t));
@@ -554,6 +570,10 @@ export function Studio() {
     try {
       await api.resumeRun(runId);
       setStopRequested(false);
+      // 서버가 한동안 끊겨 SSE 가 닫힌 뒤 재개한 경우에도 새 이벤트를 놓치지 않게 다시 구독한다.
+      if (!sopStreamOpen.current) {
+        attachSopStream(runId, true);
+      }
     } catch (e) {
       setError((e as Error).message);
     }
@@ -598,15 +618,7 @@ export function Studio() {
       const reference = sopEngine ? referencePath.trim() || undefined : undefined;
       const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo, reference, (sopEngine && sopModel) || undefined);
       setRunId(runId);
-      sopStream.current = subscribe(
-        runId,
-        (event) => {
-          setSopEvents((list) => [...list, event]);
-          pulse(event);
-        },
-        () => setError('서버와의 연결이 끊겼습니다. 실행 기록은 여기까지입니다.'),
-        repo !== undefined,
-      );
+      attachSopStream(runId, repo !== undefined);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -656,8 +668,10 @@ export function Studio() {
       return;
     }
     sopStream.current?.();
+    sopStreamOpen.current = false;
     setSopEvents([]);
     setStopRequested(false);
+    setRejectReason('');
     latestSop.current = sopId;
     setSopId(sopId);
     // 목표 칸에는 그 실행의 목표를 그대로 보여 준다. 적용해 둔 브리프는 이 실행의 것이 아니므로 뗀다.
@@ -670,15 +684,7 @@ export function Studio() {
     setSopEngine(picked.provider === 'simulated' ? '' : (used?.id ?? engines[0]?.id ?? ''));
     setRunId(picked.id);
     setSopArchived(!picked.live);
-    sopStream.current = subscribe(
-      picked.id,
-      (event) => {
-        setSopEvents((list) => [...list, event]);
-        pulse(event);
-      },
-      () => setError('서버와의 연결이 끊겼습니다. 실행 기록은 여기까지입니다.'),
-      true,
-    );
+    attachSopStream(picked.id, true);
     setMode('sop');
     setTab('timeline');
   };
@@ -732,10 +738,11 @@ export function Studio() {
   // 반려 사유. 재개하면 다시 할 단계의 에이전트에게 전달된다.
   const [rejectReason, setRejectReason] = useState('');
   const approve = useCallback(
-    (approved: boolean) => {
+    (approved: boolean, overrideReason?: string) => {
       if (!runId || !run?.approval) return;
+      const reason = (overrideReason ?? rejectReason).trim();
       api
-        .approve(runId, run.approval.stepId, approved, approved ? undefined : rejectReason.trim() || undefined)
+        .approve(runId, run.approval.stepId, approved, approved ? undefined : reason || undefined)
         .then(() => setRejectReason(''))
         .catch((e: Error) => setError(e.message));
     },
@@ -1116,7 +1123,7 @@ export function Studio() {
             {!sopArchived && (run.status === 'stopped' || (run.status === 'failed' && runId)) && (
               <button className="btn btn-primary run-btn" onClick={resumeSop} disabled={sandboxDown}
                 title={run.status === 'failed'
-                  ? '실패한 단계부터 같은 작업 폴더에서 다시 실행합니다. 끝낸 단계는 다시 하지 않습니다.'
+                  ? '실패한 단계부터 같은 작업 폴더에서 다시 실행합니다. 승인 반려·완료 조건 미달이면 앞 작업 단계부터 다시 합니다.'
                   : '같은 작업 폴더에서 끝내지 못한 단계부터 이어서 실행합니다.'}>
                 {run.status === 'failed' ? '실패한 단계부터 다시' : '재개'}
               </button>

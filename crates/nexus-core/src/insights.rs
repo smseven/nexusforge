@@ -170,24 +170,31 @@ fn now() -> u64 {
 static SKILL_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{1,40}$").unwrap());
 
 /// 허용 목록에 넣자고 제안할 수 없는 명령. 임의 코드 실행·다운로드·권한 상승으로 이어진다.
-/// 프로그램 이름으로 맞춘다: `/bin/sh`, `cmd.exe`, `PowerShell.EXE` 도 같은 것으로 본다.
-const NEVER_ALLOW: [&str; 34] = [
+/// 프로그램 이름으로 맞춘다: `/bin/sh`, `cmd.exe`, `PowerShell.EXE`, `python3.13` 도 같은 것으로 본다.
+const NEVER_ALLOW: [&str; 49] = [
     "sh", "bash", "zsh", "dash", "ash", "fish", "ksh", "csh", "busybox", "cmd", "powershell", "pwsh", "wsl",
-    "python", "python3", "perl", "ruby", "php", "lua", "env", "xargs", "find", "nohup", "eval", "exec",
-    "curl", "wget", "docker", "sudo", "su", "ssh", "scp", "nc", "rm",
+    "python", "python3", "py", "perl", "ruby", "php", "lua", "env", "xargs", "find", "nohup", "eval", "exec",
+    "command", "time", "timeout", "nice", "stdbuf", "awk", "gawk", "mawk", "sed", "make", "socat", "ncat",
+    "certutil", "rundll32", "curl", "wget", "docker", "sudo", "su", "ssh", "scp", "nc", "rm",
 ];
 /// 첫 낱말과 둘째 낱말로 맞추는 금지 명령
 const NEVER_ALLOW_PAIRS: [&str; 2] = ["git push", "git config"];
 
-/// 명령의 프로그램 이름: 경로와 실행 파일 확장자를 떼고 소문자로 바꾼다.
+/// 명령의 프로그램 이름: 경로·끝 점·실행 파일 확장자와 인터프리터 버전 숫자(`python3.13` -> `python`)를 떼고 소문자로 바꾼다.
 fn program_name(word: &str) -> String {
-    let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
-    for ext in [".exe", ".cmd", ".bat", ".com", ".ps1", ".sh"] {
-        if let Some(stem) = base.strip_suffix(ext) {
-            return stem.to_string();
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word).trim_end_matches('.').to_lowercase();
+    let stem = [".exe", ".cmd", ".bat", ".com", ".ps1", ".sh"]
+        .iter()
+        .find_map(|ext| base.strip_suffix(ext))
+        .unwrap_or(&base);
+    for interp in ["python", "perl", "ruby", "php"] {
+        if let Some(rest) = stem.strip_prefix(interp) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                return interp.to_string();
+            }
         }
     }
-    base
+    stem.to_string()
 }
 
 /// 제안 하나가 받아들일 수 있는 형태인지 검사한다. 통과하면 효과 분류를 돌려준다.
@@ -223,18 +230,29 @@ pub fn validate(change: &Change, cfg: &HarnessConfig, existing_skills: &[String]
                 return Ok(Effect::Tighten);
             }
             let lower = v.to_lowercase();
-            if v.chars().any(char::is_control) || ["&", "|", ";", ">", "<", "`", "$(", "${", "\"", "'"].iter().any(|op| lower.contains(op)) {
+            if v.chars().any(char::is_control)
+                || ["&", "|", ";", ">", "<", "`", "$(", "${", "\"", "'", "\\", "^", "$", "%", "(", ")"]
+                    .iter()
+                    .any(|op| lower.contains(op))
+            {
                 bail!("허용 명령에 셸 연산자나 따옴표를 넣을 수 없습니다");
             }
             let words: Vec<&str> = lower.split_whitespace().collect();
+            if words.first().is_some_and(|w| w.contains('=')) {
+                bail!("허용 명령에 환경 변수 대입을 넣을 수 없습니다: {v}");
+            }
             let program = words.first().map(|w| program_name(w)).unwrap_or_default();
+            let normalized = std::iter::once(program.as_str()).chain(words.iter().skip(1).copied()).collect::<Vec<_>>().join(" ");
             let pair = format!("{program} {}", words.get(1).copied().unwrap_or(""));
-            if NEVER_ALLOW.contains(&program.as_str()) || NEVER_ALLOW_PAIRS.iter().any(|p| pair.trim() == *p) {
+            if NEVER_ALLOW.contains(&program.as_str())
+                || NEVER_ALLOW_PAIRS.iter().any(|p| pair.trim() == *p)
+                || (program == "git" && words.get(1).is_none_or(|w| w.starts_with('-')))
+            {
                 bail!("'{v}' 은(는) 허용 목록에 넣자고 제안할 수 없는 명령입니다");
             }
             if cfg.guardrails.blocked_commands.iter().any(|b| {
                 let b = b.to_lowercase();
-                lower.contains(&b) || b.starts_with(&lower)
+                lower.contains(&b) || b.starts_with(&lower) || normalized.contains(&b) || b.starts_with(&normalized)
             }) {
                 bail!("차단 목록과 겹치는 명령은 허용할 수 없습니다: {v}");
             }
@@ -405,7 +423,7 @@ fn apply(change: &Change, root: &Path) -> Result<()> {
                 body.trim()
             );
             crate::skills::parse_skill(&text).context("만들어진 스킬 문서를 읽을 수 없습니다")?;
-            std::fs::write(file, text)?;
+            crate::fsutil::write_atomic(&file, text.as_bytes())?;
             Ok(())
         }
         Change::Harness { list, value } => {
@@ -482,6 +500,7 @@ mod tests {
             "bash", "sh -c x", "curl", "git push", "git push --force origin", "rm", "node x && rm y", "node", "docker run",
             "/bin/sh", "/usr/bin/env node", "cmd.exe /c dir", "PowerShell.EXE", "C:\\Windows\\System32\\cmd.exe", "python3 -c x",
             "perl -e x", "xargs rm", "find . -exec rm", "npm test & curl x", "npm test < x", "npm \"test\"", "git config core.hooksPath x",
+            "FOO=1 sh", "command sh", "python3.13 -c x", "py.exe -c x", "s\\h", "c^md", "cmd.exe.", "/usr/bin/git", "git -C . push",
         ] {
             assert!(validate(&harness(HarnessList::AllowedCommands, bad), &cfg(), &[]).is_err(), "{bad}");
         }

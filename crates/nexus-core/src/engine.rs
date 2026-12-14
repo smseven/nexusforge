@@ -261,7 +261,7 @@ impl Run {
             if !matches!(last.map(|e| &e.body), Some(EventBody::RunStarted { .. } | EventBody::RunResumed { .. })) {
                 return false;
             }
-            let step = resume_index(sop, &inner.events).and_then(|i| sop.steps.get(i));
+            let step = resume_point(sop, &inner.events, false).and_then(|i| sop.steps.get(i));
             (inner.events.last().map(|e| e.ts).unwrap_or(0), step.map(|s| (s.id.clone(), s.role.clone())))
         };
         let (step_id, role) = step.unwrap_or_default();
@@ -375,11 +375,29 @@ fn rework_index(sop: &Sop, gate: usize) -> Option<usize> {
 }
 
 /// 재개할 때 다시 시작할 단계의 위치.
-/// - 다시 하던 단계(이미 한 번 끝낸 단계)가 끝나지 않은 채 남았으면 그 단계부터다.
+/// - 재작업(`run.resumed` 로 이미 한 번 끝낸 앞 단계로 돌아감) 도중에 멈췄으면, 그 재개 시점 이후
+///   아직 다시 끝내지 못한 첫 단계부터 이어 간다(다단계 재작업 중 중간 단계를 건너뛰지 않는다).
 /// - 게이트에서 실패했으면(`failed`) 재작업 단계로 돌아간다. 같은 결과물로 게이트만 다시 거치면 또 실패한다.
 /// - 그 밖에는 아직 끝내지 못한 첫 단계다.
 fn resume_point(sop: &Sop, events: &[RunEvent], failed: bool) -> Option<usize> {
     let index = resume_index(sop, events)?;
+    // 최근 재개가 이미 끝냈던 앞 단계(재작업)로 돌아간 것이었다면, 그 재개 이후 아직 끝내지 못한 첫 단계를 찾는다.
+    if let Some(resumed_at) = events.iter().rposition(|e| matches!(e.body, EventBody::RunResumed { .. })) {
+        if let EventBody::RunResumed { step_id, .. } = &events[resumed_at].body {
+            if let Some(rework_start) = sop.steps.iter().position(|s| &s.id == step_id) {
+                if rework_start < index {
+                    for (pos, step) in sop.steps.iter().enumerate().take(index).skip(rework_start) {
+                        let done_after = events[resumed_at..].iter().any(|e| {
+                            matches!(&e.body, EventBody::StepCompleted { step_id: done, .. } if done == &step.id)
+                        });
+                        if !done_after {
+                            return Some(pos);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let last_started = events.iter().rposition(|e| matches!(e.body, EventBody::StepStarted { .. }));
     let Some(at) = last_started else { return Some(index) };
     let EventBody::StepStarted { step_id, .. } = &events[at].body else { return Some(index) };

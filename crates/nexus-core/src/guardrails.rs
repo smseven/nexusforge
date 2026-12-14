@@ -26,11 +26,85 @@ const SHELL_OPERATORS: [&str; 7] = ["&", "||", ";", "|", ">", "<", "`"];
 /// 명령 안에서 다른 명령이나 변수를 펼치는 문법
 const SHELL_EXPANSIONS: [&str; 2] = ["$(", "${"];
 /// 허용된 `git` 명령으로도 쓸 수 없는 옵션: 설정 주입, 저장소 밖 비교, 파일로 내보내기, 외부 프로그램 실행.
-const GIT_OPTIONS: [&str; 7] = ["-c", "--no-index", "--output", "--ext-diff", "--textconv", "--exec-path", "--git-dir"];
+const GIT_OPTIONS: [&str; 12] = [
+    "-c",
+    "--no-index",
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "--exec-path",
+    "--git-dir",
+    "--work-tree",
+    "--config-env",
+    "--no-pager",
+    "--paginate",
+    "--bare",
+];
+
+static ENV_VAR_EXPANSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|![A-Za-z_][A-Za-z0-9_]*!").unwrap());
 
 /// 따옴표를 걷어 낸 낱말 목록. 가드레일 판정에만 쓰고 실행에는 쓰지 않는다.
 fn words(command: &str) -> Vec<String> {
     command.split_whitespace().map(|w| w.chars().filter(|c| !matches!(c, '"' | '\'')).collect::<String>()).collect()
+}
+
+/// 셸 이스케이프(`\`, `^`)까지 걷어 낸 낱말 목록. `r\m`, `r^m`, `--\no-index`, `.e\nv` 같은 우회를 잡는다.
+fn unescaped_words(command: &str) -> Vec<String> {
+    command
+        .split_whitespace()
+        .map(|w| w.chars().filter(|c| !matches!(c, '"' | '\'' | '\\' | '^')).collect::<String>())
+        .collect()
+}
+
+fn command_program(word: &str) -> String {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word).trim_end_matches('.').to_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stem) = base.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    base
+}
+
+/// 단순 글롭(`*`, `?`, `[abc]`)이 소문자 대상 낱말에 맞는지 확인한다. `.en?`, `.en*`, `.en[v]` 가 `.env` 를 여는 우회를 막는다.
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn rec(p: &[char], t: &[char]) -> bool {
+        match (p.first(), t.first()) {
+            (None, None) => true,
+            (Some('*'), _) => rec(&p[1..], t) || (!t.is_empty() && rec(p, &t[1..])),
+            (Some('?'), Some(_)) => rec(&p[1..], &t[1..]),
+            (Some('['), Some(&tc)) => {
+                let Some(end) = p[1..].iter().position(|&c| c == ']') else { return false };
+                let class = &p[1..=end];
+                let (neg, body) = match class.first() {
+                    Some('!' | '^') => (true, &class[1..]),
+                    _ => (false, class),
+                };
+                let mut matched = false;
+                let mut i = 0;
+                while i < body.len() {
+                    if i + 2 < body.len() && body[i + 1] == '-' {
+                        if body[i] <= tc && tc <= body[i + 2] {
+                            matched = true;
+                        }
+                        i += 3;
+                    } else {
+                        if body[i] == tc {
+                            matched = true;
+                        }
+                        i += 1;
+                    }
+                }
+                (matched != neg) && rec(&p[end + 2..], &t[1..])
+            }
+            (Some(&pc), Some(&tc)) if pc == tc => rec(&p[1..], &t[1..]),
+            _ => false,
+        }
+    }
+    rec(&p, &t)
 }
 
 /// 셸 명령 검사: 제어 문자 → 차단 목록 → 셸 연산자 → 보호 경로 → 허용 목록 순.
@@ -43,30 +117,41 @@ pub fn check_command(cfg: &HarnessConfig, command: &str) -> Option<Violation> {
     if norm.is_empty() {
         return violation("empty_command", "빈 명령입니다");
     }
-    // 따옴표로 낱말을 쪼개 차단 목록을 피하지 못하게, 따옴표를 걷어 낸 형태로도 본다.
-    let unquoted = words(command).join(" ").to_lowercase();
+    // 따옴표나 셸 이스케이프(`\`, `^`)로 낱말을 쪼개 차단 목록을 피하지 못하게 함께 본다.
+    let raw_words = words(command);
+    let clean_words = unescaped_words(command);
+    let unquoted = raw_words.join(" ").to_lowercase();
+    let unescaped = clean_words.join(" ").to_lowercase();
     for blocked in &cfg.guardrails.blocked_commands {
         let b = normalize(blocked);
-        if !b.is_empty() && (norm.contains(&b) || unquoted.contains(&b)) {
+        if !b.is_empty() && (norm.contains(&b) || unquoted.contains(&b) || unescaped.contains(&b)) {
             return violation("blocked_command", format!("차단 목록의 '{blocked}' 에 해당합니다"));
         }
     }
     if let Some(op) = SHELL_OPERATORS.iter().chain(&SHELL_EXPANSIONS).find(|op| norm.contains(**op)) {
         return violation("shell_operator", format!("셸 연산자 '{op}' 로 명령을 잇거나 방향을 바꿀 수 없습니다"));
     }
-    // 허용된 명령의 인자로 보호 경로를 넘겨 내용을 보거나 바꾸지 못하게 한다(`git diff --no-index .env x` 등).
-    let args = words(command);
-    for arg in args.iter().skip(1) {
+    if ENV_VAR_EXPANSION.is_match(command) {
+        return violation("shell_operator", "명령에서 환경 변수를 펼칠 수 없습니다");
+    }
+    // 허용된 명령의 인자로 보호 경로를 넘겨 내용을 보거나 바꾸지 못하게 한다(`git diff --no-index .env x`, `.e\nv`, `.en?` 등).
+    for arg in raw_words.iter().skip(1).chain(clean_words.iter().skip(1)) {
         for piece in arg.split(['=', ':']).filter(|p| !p.is_empty()) {
-            if let Some(v) = protected(cfg, piece) {
+            if let Some(v) = protected_or_glob(cfg, piece) {
                 return Some(v);
             }
         }
     }
-    if args.first().is_some_and(|w| w.eq_ignore_ascii_case("git") || w.eq_ignore_ascii_case("git.exe")) {
-        let bad = args.iter().skip(1).find(|a| {
+    if clean_words.first().is_some_and(|w| command_program(w) == "git") {
+        // 하위 명령(`status`, `diff` 등) 앞에 오는 `-` 옵션은 모두 전역 옵션(`-C`, `-c`, `--no-pager` 등)이다.
+        if let Some(first_arg) = clean_words.get(1) {
+            if first_arg.starts_with('-') {
+                return violation("blocked_command", format!("git 전역 옵션 '{first_arg}' 은(는) 쓸 수 없습니다"));
+            }
+        }
+        let bad = clean_words.iter().skip(1).find(|a| {
             let name = a.split('=').next().unwrap_or(a).to_lowercase();
-            GIT_OPTIONS.contains(&name.as_str()) || (name.starts_with("-c") && !name.starts_with("--") && name.len() > 2 && name.contains('.'))
+            GIT_OPTIONS.contains(&name.as_str()) || (name.starts_with("-c") && !name.starts_with("--") && name.len() > 2)
         });
         if let Some(option) = bad {
             return violation("blocked_command", format!("git 옵션 '{option}' 은(는) 쓸 수 없습니다"));
@@ -152,8 +237,38 @@ fn protected(cfg: &HarnessConfig, rel_path: &str) -> Option<Violation> {
     None
 }
 
-/// 경로 검사(읽기·쓰기 공통): 작업공간 이탈 → 보호 경로 순. 글자만 본다. 링크는 `resolve` 가 본다.
-pub fn check_path(cfg: &HarnessConfig, rel_path: &str) -> Option<Violation> {
+/// 보호 경로 검사 + 셸 글롭(`.en?`, `.en*`, `.en[v]`)이 보호 경로와 겹치는지도 함께 확인한다.
+fn protected_or_glob(cfg: &HarnessConfig, arg: &str) -> Option<Violation> {
+    if let Some(v) = protected(cfg, arg) {
+        return Some(v);
+    }
+    if !arg.contains(['*', '?', '[']) {
+        return None;
+    }
+    let parts = path_parts(arg);
+    for pattern in &cfg.guardrails.blocked_paths {
+        let wanted = path_parts(pattern);
+        if wanted.is_empty() || wanted.len() > parts.len() {
+            continue;
+        }
+        let hit = parts.windows(wanted.len()).any(|window| {
+            window.iter().zip(wanted.iter()).all(|(seg, target)| {
+                if seg.contains(['*', '?', '[']) {
+                    glob_matches(seg, target)
+                } else {
+                    seg == target || seg.starts_with(&format!("{target}."))
+                }
+            })
+        });
+        if hit {
+            return violation("protected_path", format!("보호 경로 '{pattern}' 와 겹치는 패턴은 쓸 수 없습니다"));
+        }
+    }
+    None
+}
+
+/// 경로 기본 검사(보호 경로 제외): 작업공간 이탈, Windows 특수 문법, 장치 이름.
+fn check_rel_path(rel_path: &str) -> Option<Violation> {
     let path = Path::new(rel_path);
     let escapes = path.is_absolute()
         || rel_path.starts_with('/')
@@ -173,14 +288,21 @@ pub fn check_path(cfg: &HarnessConfig, rel_path: &str) -> Option<Violation> {
     if raw.iter().any(|part| is_device_name(part)) {
         return violation("path_escape", "장치 이름(CON, NUL, COM1 등)은 경로로 쓸 수 없습니다");
     }
+    None
+}
+
+/// 경로 검사(읽기·쓰기 공통): 작업공간 이탈 → 보호 경로 순. 글자만 본다. 링크는 `resolve` 가 본다.
+pub fn check_path(cfg: &HarnessConfig, rel_path: &str) -> Option<Violation> {
+    if let Some(v) = check_rel_path(rel_path) {
+        return Some(v);
+    }
     protected(cfg, rel_path)
 }
 
-/// 작업 폴더 안의 실제 파일 경로로 바꾼다. 글자 검사(`check_path`)에 더해, 경로 중간이나 끝에 링크(심볼릭 링크, 정션)가
-/// 있으면 거부한다. 링크는 작업 폴더 밖을 가리킬 수 있고, 하네스는 컨테이너 밖에서 파일을 읽고 쓴다.
-/// 아직 없는 파일(새로 쓸 파일)은 있는 데까지만 본다.
-pub fn resolve(cfg: &HarnessConfig, workspace: &Path, rel_path: &str) -> Result<std::path::PathBuf, Violation> {
-    if let Some(v) = check_path(cfg, rel_path) {
+/// 작업 폴더 안의 실제 경로로 바꾼다(보호 경로 규칙은 보지 않는다: 체크포인트·목록 조회용).
+/// 경로 중간이나 끝에 링크(심볼릭 링크, 정션)가 있거나 실제 위치가 작업 폴더 밖이면 거부한다.
+pub fn resolve_within(workspace: &Path, rel_path: &str) -> Result<std::path::PathBuf, Violation> {
+    if let Some(v) = check_rel_path(rel_path) {
         return Err(v);
     }
     let link = || Violation { rule: "path_escape".into(), detail: "링크를 거치는 경로에는 접근할 수 없습니다".into() };
@@ -192,16 +314,36 @@ pub fn resolve(cfg: &HarnessConfig, workspace: &Path, rel_path: &str) -> Result<
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => return Err(link()),
             Ok(_) => deepest = current.clone(),
-            Err(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return Err(link()),
         }
     }
-    // 링크 판정을 피해 가는 재분석 지점이 있어도, 실제 위치가 작업 폴더 밖이면 거부한다.
-    if let (Ok(root), Ok(real)) = (workspace.canonicalize(), deepest.canonicalize()) {
-        if !real.starts_with(&root) {
-            return Err(link());
-        }
+    // 링크 판정을 피해 가는 재분석 지점이 있어도, 실제 위치가 작업 폴더 밖이거나 확인할 수 없으면 거부한다.
+    let root = workspace.canonicalize().map_err(|_| link())?;
+    let real = deepest.canonicalize().map_err(|_| link())?;
+    if !real.starts_with(&root) {
+        return Err(link());
     }
     Ok(workspace.join(rel_path))
+}
+
+/// 작업 폴더 안의 실제 파일 경로로 바꾼다. 글자 검사(`check_path`)에 더해, 경로 중간이나 끝에 링크(심볼릭 링크, 정션)가
+/// 있으면 거부한다. 링크는 작업 폴더 밖을 가리킬 수 있고, 하네스는 컨테이너 밖에서 파일을 읽고 쓴다.
+/// 아직 없는 파일(새로 쓸 파일)은 있는 데까지만 본다.
+pub fn resolve(cfg: &HarnessConfig, workspace: &Path, rel_path: &str) -> Result<std::path::PathBuf, Violation> {
+    if let Some(v) = check_path(cfg, rel_path) {
+        return Err(v);
+    }
+    let target = resolve_within(workspace, rel_path)?;
+    // Windows 8.3 단축 이름(`CREDEN~1.JSO` -> `credentials.json`)처럼 실제 이름이 보호 경로인 경우도 막는다.
+    if let (Ok(root), Ok(real)) = (workspace.canonicalize(), target.canonicalize()) {
+        if let Ok(canon_rel) = real.strip_prefix(&root) {
+            if let Some(v) = protected(cfg, &canon_rel.to_string_lossy()) {
+                return Err(v);
+            }
+        }
+    }
+    Ok(target)
 }
 
 /// 파일 쓰기 검사: 경로 검사 → 시크릿 스캔 순.
@@ -283,7 +425,23 @@ blocked_paths = [".env"]
         assert_eq!(check_command(&cfg, "git diff --no-index a b").unwrap().rule, "blocked_command");
         assert_eq!(check_command(&cfg, "git diff --output=x.txt").unwrap().rule, "blocked_command");
         assert_eq!(check_command(&cfg, "git diff -c core.pager=x").unwrap().rule, "blocked_command");
+        // 이스케이프(`\`, `^`), 글롭, 환경 변수 펼치기, git 전역 옵션 우회
+        assert_eq!(check_command(&cfg, "git diff --\\no-index a b").unwrap().rule, "blocked_command");
+        assert_eq!(check_command(&cfg, "git diff --no-i^ndex a b").unwrap().rule, "blocked_command");
+        assert_eq!(check_command(&cfg, "node --env-file=.e\\nv app.js").unwrap().rule, "protected_path");
+        assert_eq!(check_command(&cfg, "node --env-file=.e^nv app.js").unwrap().rule, "protected_path");
+        assert_eq!(check_command(&cfg, "git diff .en?").unwrap().rule, "protected_path");
+        assert_eq!(check_command(&cfg, "git diff .en[v]").unwrap().rule, "protected_path");
+        assert_eq!(check_command(&cfg, "node $HOME").unwrap().rule, "shell_operator");
+        assert_eq!(check_command(&cfg, "node %PATH%").unwrap().rule, "shell_operator");
+        assert_eq!(check_command(&cfg, "node x r\\m -rf /").unwrap().rule, "blocked_command");
+        assert_eq!(check_command(&cfg, "node x r^m -rf /").unwrap().rule, "blocked_command");
+        let mut open_git = cfg.clone();
+        open_git.sandbox.allowed_commands = vec![];
+        assert_eq!(check_command(&open_git, "git --no-pager commit -m x").unwrap().rule, "blocked_command");
+        assert_eq!(check_command(&open_git, "/usr/bin/git -C . status").unwrap().rule, "blocked_command");
         assert_eq!(check_command(&cfg, "git diff src/a.js"), None);
+        assert_eq!(check_command(&cfg, "node --test src/*.test.js"), None);
         assert_eq!(check_command(&cfg, "git status"), None);
         assert_eq!(check_command(&cfg, "node .gitignore"), None);
     }

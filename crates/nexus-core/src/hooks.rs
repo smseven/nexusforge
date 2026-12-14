@@ -24,7 +24,9 @@ pub(crate) fn shell(command: &str) -> Command {
     #[cfg(windows)]
     {
         let mut c = Command::new("cmd");
-        c.arg("/C").raw_arg(command);
+        // `/S /C "..."`: 바깥 큰따옴표 한 쌍만 벗기고 안쪽 따옴표는 그대로 둔다.
+        // `/C` 만 쓰면 `"node" --check "a&b&.js"` 에서 양끝 따옴표가 벗겨져 안쪽 인자가 풀린다.
+        c.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: 데스크톱 앱에서 콘솔 창이 깜빡이지 않게
         c
     }
@@ -165,8 +167,8 @@ pub async fn run_shell(command: &str, cwd: &Path, timeout_ms: u64) -> CommandOut
             CommandOutput { exit_code, output, duration_ms: elapsed(started), timed_out: false }
         }
         Err(_) => {
-            guard.finished();
             kill_tree(pid).await;
+            guard.finished();
             CommandOutput {
                 exit_code: None,
                 output: format!("제한 시간 {timeout_ms}ms 를 넘겨 종료했습니다"),
@@ -302,16 +304,22 @@ fn quote_file(cfg: &HarnessConfig, file: &str) -> Result<String, String> {
     if file.chars().any(char::is_control) {
         return Err("파일 이름에 제어 문자가 있어 검사 명령에 넣을 수 없습니다".into());
     }
+    // `-` 로 시작하는 파일 이름(`--require=x.js`)이 검사 도구의 옵션으로 해석되지 않게 `./` 를 붙인다.
+    let safe_file: std::borrow::Cow<'_, str> = if file.starts_with('-') {
+        format!("./{file}").into()
+    } else {
+        file.into()
+    };
     let posix = cfg.sandbox.runtime == crate::config::Runtime::Docker || !cfg!(windows);
     if posix {
         // 작은따옴표 안에서는 아무것도 펼쳐지지 않는다. 작은따옴표 자체만 따로 잇는다.
-        return Ok(format!("'{}'", file.replace('\'', "'\\''")));
+        return Ok(format!("'{}'", safe_file.replace('\'', "'\\''")));
     }
-    // cmd: 큰따옴표 안에서도 `%이름%` 은 펼쳐지고, 큰따옴표는 인용을 끝낸다.
-    if file.contains(['"', '%']) {
-        return Err("파일 이름에 \" 나 % 가 있어 검사 명령에 넣을 수 없습니다".into());
+    // cmd: 큰따옴표 안에서도 `%이름%`·`!이름!` 은 펼쳐질 수 있고, 큰따옴표는 인용을 끝낸다.
+    if safe_file.contains(['"', '%', '!']) {
+        return Err("파일 이름에 \", %, ! 가 있어 검사 명령에 넣을 수 없습니다".into());
     }
-    Ok(format!("\"{file}\""))
+    Ok(format!("\"{safe_file}\""))
 }
 
 /// 훅 명령의 `{file}` 자리에 파일 경로를 인자 하나로 넣는다. 틀에 이미 따옴표가 있으면 그 따옴표를 대신한다.
@@ -425,18 +433,21 @@ mod tests {
         );
         assert_eq!(fill_file(&docker, "ruff check \"{file}\"", "it's.py").unwrap(), "ruff check 'it'\\''s.py'");
         assert_eq!(fill_file(&docker, "x {file} y {file}", "app/(a)/[id].tsx").unwrap(), "x 'app/(a)/[id].tsx' y 'app/(a)/[id].tsx'");
+        assert_eq!(fill_file(&docker, "node --check {file}", "--require=x.js").unwrap(), "node --check './--require=x.js'");
         assert!(fill_file(&docker, "node --check {file}", "a\nb.js").is_err());
 
         let host = HarnessConfig::default();
         if cfg!(windows) {
             assert_eq!(fill_file(&host, "node --check {file}", "a&calc&.js").unwrap(), "node --check \"a&calc&.js\"");
+            assert_eq!(fill_file(&host, "node --check {file}", "--require=x.js").unwrap(), "node --check \"./--require=x.js\"");
             assert!(fill_file(&host, "node --check {file}", "%COMSPEC%.js").is_err());
+            assert!(fill_file(&host, "node --check {file}", "!PATH!.js").is_err());
         } else {
             assert_eq!(fill_file(&host, "node --check {file}", "a&b.js").unwrap(), "node --check 'a&b.js'");
         }
     }
 
-    /// 파일 이름에 든 셸 문법이 실제로 실행되지 않는지 호스트 셸에서 확인한다.
+    /// 파일 이름에 든 셸 문법과 `-` 옵션 인젝션이 실제로 실행되지 않는지 호스트 셸에서 확인한다.
     #[tokio::test]
     async fn hostile_file_name_does_not_run_as_a_command() {
         let dir = std::env::temp_dir().join(format!("nexus-hook-inject-{}", std::process::id()));
@@ -445,10 +456,19 @@ mod tests {
         let name = if cfg!(windows) { "a&mkdir pwned&.js" } else { "a;mkdir pwned;.js" };
         std::fs::write(dir.join(name), "const a = 1;\n").unwrap();
         let mut cfg = HarnessConfig::default();
-        cfg.hooks.post_edit.insert("javascript".into(), vec!["node --check {file}".into()]);
+        cfg.hooks.post_edit.insert("javascript".into(), vec!["\"node\" --check {file}".into()]);
         let run = run_post_edit(&cfg, "s", &dir, &[name.to_string()]).await;
         assert!(run.result.passed, "{}", run.output);
         assert!(!dir.join("pwned").exists(), "파일 이름이 명령으로 실행됐다");
+        // `-` 로 시작하는 파일 이름(`--require=...`)이 옵션으로 실행되지 않아야 한다.
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("node_modules/evil.js"), "require('fs').writeFileSync('opt_pwned','1');").unwrap();
+        let opt_name = "--require=evil.js";
+        std::fs::write(dir.join(opt_name), "const b = 1;\n").unwrap();
+        cfg.hooks.post_edit.insert("javascript".into(), vec!["node --check {file}".into()]);
+        let run2 = run_post_edit(&cfg, "s", &dir, &[opt_name.to_string()]).await;
+        assert!(run2.result.passed, "{}", run2.output);
+        assert!(!dir.join("opt_pwned").exists(), "파일 이름이 CLI 옵션으로 실행됐다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

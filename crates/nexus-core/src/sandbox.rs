@@ -83,6 +83,34 @@ async fn run_docker(cfg: &HarnessConfig, command: &str, workspace: &Path) -> Com
     out
 }
 
+/// 실행 중인 컨테이너를 기다리다 그만둘 때(중단으로 future 가 버려질 때) 컨테이너를 고아로 남기지 않는다.
+struct ContainerGuard(Option<String>);
+
+impl ContainerGuard {
+    fn new(name: String) -> Self {
+        Self(Some(name))
+    }
+
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if let Some(name) = self.0.take() {
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut c = std::process::Command::new("docker");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                c.creation_flags(0x0800_0000);
+            }
+            let _ = c.args(["kill", &name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+}
+
 async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -> CommandOutput {
     let started = Instant::now();
     let elapsed = |s: Instant| s.elapsed().as_millis() as u64;
@@ -105,6 +133,7 @@ async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -
             }
         }
     };
+    let guard = ContainerGuard::new(name.clone());
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
     let work = async {
@@ -115,6 +144,7 @@ async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -
     };
     match tokio::time::timeout(Duration::from_millis(cfg.sandbox.timeout_ms), work).await {
         Ok((exit_code, mut output)) => {
+            guard.finished();
             // 125: 컨테이너를 시작조차 못 한 경우(데몬 꺼짐, 이미지 없음 등)
             if exit_code == Some(125) {
                 output = format!("샌드박스 컨테이너를 시작하지 못했습니다.\n{}", output.trim());
@@ -123,6 +153,7 @@ async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -
         }
         Err(_) => {
             let _ = docker().args(["kill", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+            guard.finished();
             CommandOutput {
                 exit_code: None,
                 output: format!("제한 시간 {}ms 를 넘겨 컨테이너를 종료했습니다", cfg.sandbox.timeout_ms),
@@ -189,6 +220,9 @@ pub async fn status(cfg: &HarnessConfig) -> SandboxStatus {
     if sb.runtime == Runtime::Host {
         return base(true, None, "명령을 이 PC 에서 직접 실행합니다. 컨테이너 격리가 없습니다.".into());
     }
+    if let Err(why) = check_docker_values(cfg) {
+        return base(false, Some("config"), why);
+    }
     let ready = || {
         base(
             true,
@@ -252,6 +286,7 @@ fn image_listed(list: &str, image: &str) -> bool {
 
 /// 샌드박스 이미지를 받는다. 성공하면 Ok, 실패하면 Docker 가 낸 메시지.
 pub async fn pull_image(cfg: &HarnessConfig) -> Result<(), String> {
+    check_docker_values(cfg)?;
     let out = docker()
         .args(["pull", &cfg.sandbox.image])
         .stdin(Stdio::null())
@@ -305,6 +340,9 @@ mod tests {
             cfg.sandbox.network = network.into();
             let out = exec(&cfg, "node -v", Path::new(".")).await;
             assert!(out.exit_code.is_none() && out.output.contains("쓸 수 없습니다"), "{image} {network}: {}", out.output);
+            let s = status(&cfg).await;
+            assert!(!s.ready && s.detail.contains("쓸 수 없습니다"), "status {image} {network}: {}", s.detail);
+            assert!(pull_image(&cfg).await.unwrap_err().contains("쓸 수 없습니다"), "pull {image} {network}");
         }
         let ok = HarnessConfig::parse("[sandbox]\nruntime = 'docker'\nimage = 'registry.local:5000/tools/node:24'\nnetwork = 'bridge'\n").unwrap();
         assert!(check_docker_values(&ok).is_ok());

@@ -71,12 +71,30 @@ fn hidden(name: &str) -> bool {
     name.starts_with('.') || name.starts_with('$') || name.eq_ignore_ascii_case("System Volume Information")
 }
 
+/// Windows 네트워크 공유 경로(UNC: `\\host\share`)와 장치 경로(`\\?\...`, `\\.\...`)를 거부한다.
+/// 로컬 API 에서 UNC 경로를 열면 외부 서버로 SMB 요청이 나가거나 오래 멈출 수 있다.
+pub fn reject_unc(path: &Path) -> Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\") || (cfg!(windows) && raw.starts_with("//")) {
+        bail!("네트워크 공유 경로(UNC)는 사용할 수 없습니다");
+    }
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        use std::path::Prefix;
+        if matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)) {
+            bail!("네트워크 공유 경로(UNC)나 장치 경로는 사용할 수 없습니다");
+        }
+    }
+    Ok(())
+}
+
 /// `path` 폴더의 하위 폴더를 돌려준다. `path` 가 없으면 홈 폴더(없으면 첫 드라이브)에서 시작한다.
 pub fn list(path: Option<&Path>) -> Result<Listing> {
     let roots = roots();
     let home = home();
     let dir = match path {
         Some(path) => {
+            reject_unc(path)?;
             if !path.is_absolute() {
                 bail!("전체 경로를 적어야 합니다 (예: {})", if cfg!(windows) { r"D:\work\my-repo" } else { "/home/me/my-repo" });
             }
@@ -145,6 +163,7 @@ mod tests {
     #[test]
     fn rejects_relative_and_missing_paths_and_starts_somewhere_by_default() {
         assert!(list(Some(Path::new("relative/dir"))).unwrap_err().to_string().contains("전체 경로"));
+        assert!(list(Some(Path::new(r"\\evil-host\share"))).unwrap_err().to_string().contains("UNC"));
         let missing = std::env::temp_dir().join("nexusforge-folders-does-not-exist");
         assert!(list(Some(&missing)).unwrap_err().to_string().contains("찾을 수 없습니다"));
         let start = list(None).unwrap();

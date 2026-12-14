@@ -115,7 +115,7 @@ fn balanced(text: &str, start: usize) -> Option<&str> {
 }
 
 /// 엔진 출력에서 행동 객체를 찾아낸다. 코드 블록이나 앞뒤 설명이 붙어 있어도 되고,
-/// 설명에 `{id}` 같은 중괄호가 먼저 나와도 그 뒤의 객체를 찾는다. 못 찾으면 이유를 돌려준다.
+/// 설명에 `{id}` 나 `{"port": 3000}` 같은 무관한 JSON 이 먼저 나와도 뒤의 행동 객체를 찾는다.
 fn find_reply(text: &str) -> std::result::Result<Reply, String> {
     let mut first_error = None;
     let mut from = 0;
@@ -123,14 +123,27 @@ fn find_reply(text: &str) -> std::result::Result<Reply, String> {
         let start = from + offset;
         from = start + 1;
         match balanced(text, start) {
-            Some(json) => match serde_json::from_str::<Reply>(json) {
-                Ok(reply) => return Ok(reply),
-                Err(e) => {
-                    first_error.get_or_insert_with(|| e.to_string());
-                    // 틀린 객체는 통째로 건너뛴다. 그 안쪽의 작은 객체를 답으로 잘못 읽지 않는다.
+            Some(json) => {
+                // `Reply` 의 두 필드 모두 기본값이 있어, 설명 속 `{"port": 3000}` 도 빈 `Reply` 로 읽힐 수 있다.
+                // `actions` 나 `done` 키가 실제로 있는 객체만 행동 답으로 본다.
+                let is_reply_shape = serde_json::from_str::<serde_json::Value>(json)
+                    .ok()
+                    .and_then(|v| v.as_object().map(|o| o.contains_key("actions") || o.contains_key("done")))
+                    .unwrap_or(false);
+                if !is_reply_shape {
+                    first_error.get_or_insert_with(|| "행동 객체(actions/done)가 아닙니다".to_string());
                     from = start + json.len();
+                    continue;
                 }
-            },
+                match serde_json::from_str::<Reply>(json) {
+                    Ok(reply) => return Ok(reply),
+                    Err(e) => {
+                        first_error.get_or_insert_with(|| e.to_string());
+                        // 틀린 객체는 통째로 건너뛴다. 그 안쪽의 작은 객체를 답으로 잘못 읽지 않는다.
+                        from = start + json.len();
+                    }
+                }
+            }
             None => {
                 first_error.get_or_insert_with(|| "JSON 객체가 닫히지 않았습니다".to_string());
             }
@@ -485,7 +498,13 @@ impl ChatSession {
 
     /// 새 지시를 받을 수 있으면 true 를 돌려주고 "작업 중"으로 표시한다.
     pub fn try_begin(&self) -> bool {
-        self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        if self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            // 턴 시작 시점에 취소 깃발을 비운다. `run_turn_with` 안에서 비우면 그사이 들어온 `stop()` 이 지워진다.
+            self.cancel.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -918,7 +937,6 @@ Now reply with the next JSON object."#,
         let run = &self.run;
         let sid = format!("t{}", self.turns.fetch_add(1, Ordering::SeqCst) + 1);
         let (human, agent, harness) = (self.human.clone(), self.agent.clone(), self.harness.clone());
-        self.cancel.store(false, Ordering::SeqCst);
         // 새 지시는 새 작업이다. 앞선 지시에서 한 행동 목록은 비운다.
         self.done_log.lock().unwrap().clear();
         self.refresh_reference().await;
@@ -973,6 +991,8 @@ Now reply with the next JSON object."#,
         let harness = self.harness.clone();
         let max_retries = cfg.exit_criteria.max_self_heal_retries.max(1);
         let mut failures = 0u32;
+        // 앞선 반복에서 post_edit 검사가 실패한 파일 목록. 다른 파일을 쓰더라도 이 파일들이 통과할 때까지 함께 다시 검사한다.
+        let mut failing_files: Vec<String> = Vec::new();
         // SOP 모드에서 형식이 틀린 답을 몇 번 연달아 받았는지. 한도 안에서는 사유를 알려 다시 답하게 한다.
         let mut malformed = 0u32;
 
@@ -1039,7 +1059,9 @@ Now reply with the next JSON object."#,
                         }
                         self.remember(format!("ASSISTANT: {}", clip(&answer, 2_000)));
                         self.remember(format!(
-                            "HARNESS: Your last reply was rejected because it is not a valid action object ({why}).                              Nothing was executed. Reply again with exactly one JSON object using only the documented action types.                              If the reply would be long, write fewer files now and set \"done\": false."
+                            "HARNESS: Your last reply was rejected because it is not a valid action object ({why}). \
+Nothing was executed. Reply again with exactly one JSON object using only the documented action types. \
+If the reply would be long, write fewer files now and set \"done\": false."
                         ));
                         continue;
                     }
@@ -1056,19 +1078,22 @@ Now reply with the next JSON object."#,
                         run.emit(EventBody::AgentMessage { step_id: sid.to_string(), role: agent.clone(), text });
                     }
                     Action::Read { path, from } => {
-                        if let Some(v) = guardrails::resolve(cfg, &workspace, &path).err() {
-                            results.push(format!("read {path} -> BLOCKED ({}): {}", v.rule, v.detail));
-                            action_failed = true;
-                            run.emit(EventBody::GuardrailBlocked {
-                                step_id: sid.to_string(),
-                                role: agent.clone(),
-                                rule: v.rule,
-                                target: path,
-                                detail: v.detail,
-                            });
-                            continue;
-                        }
-                        match std::fs::read_to_string(guardrails::resolve(cfg, &workspace, &path).expect("위에서 확인했다")) {
+                        let target = match guardrails::resolve(cfg, &workspace, &path) {
+                            Ok(p) => p,
+                            Err(v) => {
+                                results.push(format!("read {path} -> BLOCKED ({}): {}", v.rule, v.detail));
+                                action_failed = true;
+                                run.emit(EventBody::GuardrailBlocked {
+                                    step_id: sid.to_string(),
+                                    role: agent.clone(),
+                                    rule: v.rule,
+                                    target: path,
+                                    detail: v.detail,
+                                });
+                                continue;
+                            }
+                        };
+                        match std::fs::read_to_string(&target) {
                             Ok(content) => {
                                 run.emit(EventBody::ToolRead {
                                     step_id: sid.to_string(),
@@ -1376,56 +1401,81 @@ Now reply with the next JSON object."#,
 
             let mut must_continue = action_failed;
             if !written.is_empty() {
-                run.emit(EventBody::Handoff {
-                    step_id: sid.to_string(),
-                    from: agent.clone(),
-                    to: harness.clone(),
-                    artifact: format!("변경 파일 {}개", written.len()),
-                    kind: HandoffKind::Verify,
-                });
-                let mut hook = hooks::run_post_edit(cfg, sid, &workspace, &written).await;
-                hook.result.checkpoint_hash = run.checkpoint_hash().map(|h| h.0).unwrap_or_default();
-                let passed = hook.result.passed;
-                let diagnostics = hook.result.diagnostics.clone();
-                let checked = !hook.result.commands.is_empty();
-                run.emit(EventBody::HookResult {
-                    step_id: sid.to_string(),
-                    role: harness.clone(),
-                    phase: HookPhase::PostEdit,
-                    result: hook.result,
-                });
-                if passed {
-                    failures = 0;
-                    results.push(if checked { "checks -> PASSED".into() } else { "checks -> (no check configured for these file types)".into() });
-                } else {
-                    failures += 1;
-                    let lines: Vec<String> =
-                        diagnostics.iter().map(|d| format!("  {}:{} {}", d.file_path, d.line, d.message)).collect();
-                    results.push(format!("checks -> FAILED\n{}", lines.join("\n")));
-                    if failures >= max_retries {
-                        run.emit(EventBody::CircuitOpen { step_id: sid.to_string(), role: harness.clone(), attempts: failures });
-                        self.remember(format!("RESULTS:\n{}", results.join("\n")));
-                        return Err(format!("검증에 {failures}회 연속 실패해 서킷 브레이커가 열렸습니다. 직접 확인이 필요합니다."));
+                // 이전에 검사가 실패했던 파일도 함께 다시 검사한다. 다른 정상 파일이나 비검사 파일(`README.md`)을
+                // 하나 쓰는 것만으로 실패 상태가 초기화되지 않게 한다.
+                let mut to_check: Vec<String> = failing_files
+                    .iter()
+                    .filter(|f| guardrails::resolve(cfg, &workspace, f).is_ok_and(|p| p.is_file()))
+                    .cloned()
+                    .collect();
+                for f in &written {
+                    if !to_check.contains(f) {
+                        to_check.push(f.clone());
                     }
+                }
+                let has_checks = to_check.iter().any(|f| !hooks::post_edit_for(cfg, f).is_empty());
+                if failures > 0 && !has_checks {
+                    results.push("checks -> (no check configured for these file types)".into());
+                } else {
                     run.emit(EventBody::Handoff {
                         step_id: sid.to_string(),
-                        from: harness.clone(),
-                        to: agent.clone(),
-                        artifact: format!("진단 {}건", diagnostics.len()),
-                        kind: HandoffKind::Feedback,
+                        from: agent.clone(),
+                        to: harness.clone(),
+                        artifact: format!("변경 파일 {}개", to_check.len()),
+                        kind: HandoffKind::Verify,
                     });
-                    run.emit(EventBody::SelfHealRetry {
+                    let mut hook = hooks::run_post_edit(cfg, sid, &workspace, &to_check).await;
+                    hook.result.checkpoint_hash = run.checkpoint_hash().map(|h| h.0).unwrap_or_default();
+                    let passed = hook.result.passed;
+                    let diagnostics = hook.result.diagnostics.clone();
+                    let checked = !hook.result.commands.is_empty();
+                    run.emit(EventBody::HookResult {
                         step_id: sid.to_string(),
-                        role: agent.clone(),
-                        attempt: failures + 1,
-                        max: max_retries,
+                        role: harness.clone(),
+                        phase: HookPhase::PostEdit,
+                        result: hook.result,
                     });
-                    must_continue = true;
+                    if passed {
+                        if checked || failing_files.is_empty() {
+                            failures = 0;
+                            failing_files.clear();
+                        }
+                        results.push(if checked { "checks -> PASSED".into() } else { "checks -> (no check configured for these file types)".into() });
+                    } else {
+                        failures += 1;
+                        for f in &to_check {
+                            if !hooks::post_edit_for(cfg, f).is_empty() && !failing_files.contains(f) {
+                                failing_files.push(f.clone());
+                            }
+                        }
+                        let lines: Vec<String> =
+                            diagnostics.iter().map(|d| format!("  {}:{} {}", d.file_path, d.line, d.message)).collect();
+                        results.push(format!("checks -> FAILED\n{}", lines.join("\n")));
+                        if failures >= max_retries {
+                            run.emit(EventBody::CircuitOpen { step_id: sid.to_string(), role: harness.clone(), attempts: failures });
+                            self.remember(format!("RESULTS:\n{}", results.join("\n")));
+                            return Err(format!("검증에 {failures}회 연속 실패해 서킷 브레이커가 열렸습니다. 직접 확인이 필요합니다."));
+                        }
+                        run.emit(EventBody::Handoff {
+                            step_id: sid.to_string(),
+                            from: harness.clone(),
+                            to: agent.clone(),
+                            artifact: format!("진단 {}건", diagnostics.len()),
+                            kind: HandoffKind::Feedback,
+                        });
+                        run.emit(EventBody::SelfHealRetry {
+                            step_id: sid.to_string(),
+                            role: agent.clone(),
+                            attempt: failures + 1,
+                            max: max_retries,
+                        });
+                        must_continue = true;
+                    }
                 }
             }
 
-            // 검사가 실패한 채로는 끝낼 수 없다. 고치지 않고 끝났다고만 하는 답은 완료로 치지 않는다.
-            if failures > 0 && written.is_empty() && !must_continue {
+            // 검사가 실패한 채로는 끝낼 수 없다. 고치지 않고 끝났다고만 하거나 비검사 파일만 쓴 답은 완료로 치지 않는다.
+            if failures > 0 && !must_continue {
                 results.push(
                     "checks -> STILL FAILING: the last check of your changes failed and you have not fixed it. Fix the reported files before finishing.".into(),
                 );
@@ -1478,6 +1528,9 @@ mod tests {
         let text = "경로의 {id} 자리를 바꾸겠습니다. { 이건 JSON 이 아님 }\n{\"actions\":[{\"type\":\"say\",\"text\":\"완료\"}],\"done\":true}";
         let reply = parse_reply(text);
         assert_eq!(reply.actions, [Action::Say { text: "완료".into() }]);
+        // 설명에 일반 JSON 객체(`{"port": 3000}`)가 먼저 나와도 건너뛰고 뒤의 행동 객체를 찾는다.
+        let with_json = "설정을 {\"port\": 3000} 으로 바꿉니다.\n{\"actions\":[{\"type\":\"say\",\"text\":\"적용\"}],\"done\":true}";
+        assert_eq!(find_reply(with_json).unwrap().actions, [Action::Say { text: "적용".into() }]);
         assert!(find_reply("설명만 {id} 있고 객체는 없음").is_err());
         assert!(find_reply("{\"actions\":[").unwrap_err().contains("닫히지"));
     }

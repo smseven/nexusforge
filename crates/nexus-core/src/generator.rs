@@ -45,6 +45,9 @@ fn has(dir: &Path, name: &str) -> bool {
 
 /// 표식 파일로 프로젝트의 스택을 감지한다. 프리셋의 `stack` 값과 같은 이름을 돌려준다.
 pub fn detect_stacks(dir: &Path) -> Vec<String> {
+    if crate::folders::reject_unc(dir).is_err() {
+        return Vec::new();
+    }
     let mut stacks = Vec::new();
     if has(dir, "package.json") {
         stacks.push(if has(dir, "tsconfig.json") { "typescript" } else { "javascript" });
@@ -171,14 +174,18 @@ pub fn generate(req: &GenerateRequest, presets: &[HarnessTemplate]) -> Result<Ge
 /// 생성한 설정을 `<dir>/harness.toml` 로 저장한다. 이미 있으면 `overwrite` 가 true 일 때만 덮어쓴다.
 pub fn save(dir: &Path, toml_text: &str, overwrite: bool) -> Result<std::path::PathBuf> {
     HarnessConfig::parse(toml_text)?;
+    crate::folders::reject_unc(dir)?;
     if !dir.is_dir() {
         bail!("폴더가 없습니다: {}", dir.display());
     }
     let path = dir.join("harness.toml");
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("심볼릭 링크 harness.toml 에는 저장할 수 없습니다");
+    }
     if path.exists() && !overwrite {
         bail!("이미 harness.toml 이 있습니다. 덮어쓰려면 덮어쓰기를 선택하세요.");
     }
-    std::fs::write(&path, toml_text)?;
+    crate::fsutil::write_atomic(&path, toml_text.as_bytes())?;
     Ok(path)
 }
 

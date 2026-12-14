@@ -105,18 +105,24 @@ pub fn check(name: &str, data: &[u8], media_kinds: &[Kind]) -> Result<Kind> {
 /// 보관할 파일 이름의 최대 길이(글자)
 const NAME_LIMIT: usize = 80;
 
-/// 보관할 파일 이름. 경로 구분자와 제어 문자를 없애고 길이를 제한한다.
+/// 보관할 파일 이름. 경로 구분자와 제어 문자, 연속 점(`..`)을 없애고 길이를 제한한다.
 fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
-    let cleaned: String = base
+    let mut cleaned: String = base
         .chars()
         .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '(' | ')') { c } else { '_' })
         .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
     let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
     let limited: String = cleaned.chars().take(NAME_LIMIT).collect();
     // 자른 자리가 점이나 공백이면 떼어 낸다. 그대로 두면 다시 정리했을 때 이름이 달라져 읽을 수 없게 된다.
     let limited = limited.trim_matches(|c| c == '.' || c == ' ').to_string();
-    if limited.is_empty() {
+    let stem = limited.split('.').next().unwrap_or(&limited).trim_end().to_lowercase();
+    let is_device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+        || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if limited.is_empty() || is_device {
         "attachment".into()
     } else {
         limited
@@ -222,10 +228,14 @@ mod tests {
         for name in &names {
             assert_eq!(store.read_text(name).unwrap(), "# 긴 이름\n");
         }
-        // 잘린 자리가 점이어도 다시 읽을 수 있다.
+        // 잘린 자리가 점이어도, 이름 가운데 연속 점(`..`)이나 장치 이름이 있어도 보관하고 다시 읽을 수 있다.
         let dotted = format!("{}.{}.txt", "a".repeat(79), "b");
         let saved = store.save(&dotted, b"x").unwrap();
         assert_eq!(store.read_text(&saved.name).unwrap(), "x");
+        let double_dot = store.save("report..final.txt", b"ok").unwrap();
+        assert_eq!(store.read_text(&double_dot.name).unwrap(), "ok");
+        let dev = store.save("CON.txt", b"dev").unwrap();
+        assert_eq!(store.read_text(&dev.name).unwrap(), "dev");
 
         assert!(store.save("empty.txt", b"").unwrap_err().to_string().contains("빈 파일"));
         assert!(store.save("app.zip", b"PK\x03\x04\x00\x00binary").unwrap_err().to_string().contains("읽을 수 없는 형식"));

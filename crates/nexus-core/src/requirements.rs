@@ -128,21 +128,39 @@ pub fn read_tests(workspace: &Path, files: &[String], config: &HarnessConfig) ->
 }
 
 /// 테스트 실행기 출력 한 줄이 통과인지 실패인지. 알 수 없으면 None.
-/// node --test(✔/✖, ok/not ok), cargo test(... ok / ... FAILED), pytest(PASSED/FAILED), jest(✓/✕) 의 줄을 읽는다.
+/// node --test(✔/✖, ok/not ok), cargo test(... ok / ... FAILED), pytest(PASSED/FAILED [ 25%]), jest(✓/✕) 의 줄을 읽는다.
 fn line_result(line: &str) -> Option<bool> {
     let lower = line.to_lowercase();
     let word = |w: &str| lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == w);
-    // 줄 맨 앞의 표시가 판정이다. 테스트 이름에 든 낱말("returns 400 on auth failure")은 판정이 아니다.
     let head = line.trim_start();
     let head_lower = head.to_lowercase();
-    if head.starts_with(['✖', '✕', '✗']) || head_lower.starts_with("not ok") || head_lower.starts_with("fail") {
+    let head_word = head_lower.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+    // 줄 맨 앞의 표시가 판정이다. 테스트 이름에 든 낱말("returns 400 on auth failure")이나 일반 문장("Failure handling ...")은 판정이 아니다.
+    if head.starts_with(['✖', '✕', '✗']) || head_lower.starts_with("not ok") || matches!(head_word, "fail" | "failed") {
         return Some(false);
     }
-    if head.starts_with(['✔', '✓']) || head_lower.starts_with("ok ") || head_lower.starts_with("pass") {
+    if head.starts_with(['✔', '✓']) || head_lower.starts_with("ok ") || matches!(head_word, "pass" | "passed") {
         return Some(true);
     }
-    // 줄 끝의 판정: cargo test("test x ... ok" / "... FAILED"), pytest("x PASSED" / "x FAILED")
-    let tail = lower.trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric()).find(|t| !t.is_empty()).unwrap_or("");
+    // 줄 끝의 진행률(`[ 25%]`)·소요 시간(`(1.2ms)`)을 떼고 판정 낱말을 본다.
+    let mut trimmed = lower.trim_end();
+    loop {
+        let before = trimmed;
+        if let Some(open) = trimmed.rfind('[') {
+            if trimmed.ends_with(']') {
+                trimmed = trimmed[..open].trim_end();
+            }
+        }
+        if let Some(open) = trimmed.rfind('(') {
+            if trimmed.ends_with(')') {
+                trimmed = trimmed[..open].trim_end();
+            }
+        }
+        if trimmed == before {
+            break;
+        }
+    }
+    let tail = trimmed.rsplit(|c: char| !c.is_ascii_alphanumeric()).find(|t| !t.is_empty()).unwrap_or("");
     match tail {
         "failed" | "fail" | "error" => return Some(false),
         "ok" | "passed" | "pass" => return Some(true),
@@ -231,6 +249,7 @@ mod tests {
             "ok 3 - AC-2 rejects a failed login",
             "test ac_3_reports_failure_reason ... ok",
             "tests/test_auth.py::test_ac_4_fail_closed PASSED",
+            "tests/test_auth.py::test_ac_4_fail_closed PASSED [ 25%]",
             "  ✓ AC-5 shows an error when the request fails (12 ms)",
             "PASS src/ac6.failure.test.js",
         ] {
@@ -241,12 +260,15 @@ mod tests {
             "not ok 3 - AC-2 passes the ok check",
             "test ac_3_is_ok ... FAILED",
             "tests/test_auth.py::test_ac_4_ok FAILED",
+            "tests/test_auth.py::test_ac_4_ok FAILED [ 50%]",
             "  ✕ AC-5 passed through (12 ms)",
             "FAIL src/ac6.ok.test.js",
         ] {
             assert_eq!(line_result(line), Some(false), "{line}");
         }
         assert_eq!(line_result("AC-1 is covered in the plan"), None);
+        assert_eq!(line_result("Failure handling for AC-1"), None);
+        assert_eq!(line_result("Password check for AC-1"), None);
     }
 
     #[test]

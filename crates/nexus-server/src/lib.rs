@@ -75,14 +75,32 @@ fn api_error(status: StatusCode, message: impl ToString) -> ApiError {
     (status, Json(json!({ "error": message.to_string() })))
 }
 
-/// 개발용 Studio(next dev)의 출처. 이 출처에서 오는 요청만 다른 출처여도 받는다.
+/// 개발용 Studio(next dev)의 출처. 디버그 빌드(또는 `NEXUS_DEV_ORIGIN=1`)에서만 허용한다.
 const DEV_ORIGINS: [&str; 2] = ["http://localhost:3000", "http://127.0.0.1:3000"];
+
+fn allow_dev_origins() -> bool {
+    cfg!(debug_assertions) || std::env::var("NEXUS_DEV_ORIGIN").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+}
 
 /// `Host` 가 이 PC 를 가리키는 이름인가(포트는 무엇이든). 다른 이름이면 이 서버를 다른 사이트 주소로 부른 것이다.
 fn is_local_host(host: &str) -> bool {
     let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or(""),
-        None => host.rsplit_once(':').map_or(host, |(name, port)| if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }),
+        Some(rest) => {
+            let Some((addr, after)) = rest.split_once(']') else { return false };
+            if !after.is_empty() && !after.strip_prefix(':').is_some_and(valid_port) {
+                return false;
+            }
+            addr
+        }
+        None => match host.rsplit_once(':') {
+            Some((name, port)) if valid_port(port) => name,
+            Some(_) => return false,
+            None => host,
+        },
     };
     matches!(name.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
 }
@@ -100,7 +118,8 @@ fn request_allowed(headers: &axum::http::HeaderMap) -> Result<(), &'static str> 
     // 브라우저는 다른 출처에서 보내는 요청에 Origin 을 붙인다. 붙어 있으면 이 서버 자신이거나 개발용 Studio 여야 한다.
     if let Some(origin) = text(header::ORIGIN) {
         let same = origin.strip_prefix("http://").is_some_and(|rest| rest.eq_ignore_ascii_case(host));
-        if !same && !DEV_ORIGINS.contains(&origin) {
+        let dev = allow_dev_origins() && DEV_ORIGINS.contains(&origin);
+        if !same && !dev {
             return Err("다른 웹사이트에서 온 요청은 받지 않습니다");
         }
     } else if headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()).is_some_and(|site| site == "cross-site") {
@@ -862,9 +881,10 @@ async fn run_files(State(state): State<Shared>, Path(id): Path<String>) -> Resul
     let files: Vec<Value> = listed
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
         .into_iter()
-        .map(|path| {
-            let bytes = std::fs::metadata(workspace.join(&path)).map(|m| m.len()).unwrap_or(0);
-            json!({ "path": path, "bytes": bytes })
+        .filter_map(|path| {
+            let full = guardrails::resolve_within(&workspace, &path).ok()?;
+            let meta = std::fs::symlink_metadata(full).ok()?;
+            meta.is_file().then(|| json!({ "path": path, "bytes": meta.len() }))
         })
         .collect();
     Ok(Json(json!({ "workspace": workspace.to_string_lossy(), "files": files })))
@@ -1109,10 +1129,17 @@ async fn insights_resolve(
     Path(id): Path<String>,
     Json(req): Json<ResolveRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let store = ProposalStore::new(&state.cfg.data);
-    let proposal = insights::resolve(&store, &id, req.approve, &state.cfg.root)
-        .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?;
-    Ok(Json(json!({ "proposal": proposal, "proposals": store.list() })))
+    let data = state.cfg.data.clone();
+    let root = state.cfg.root.clone();
+    let (proposal, proposals) = tokio::task::spawn_blocking(move || {
+        let store = ProposalStore::new(&data);
+        let proposal = insights::resolve(&store, &id, req.approve, &root)?;
+        Ok::<_, anyhow::Error>((proposal, store.list()))
+    })
+    .await
+    .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "proposal": proposal, "proposals": proposals })))
 }
 
 #[derive(Deserialize, Default)]
@@ -1181,15 +1208,19 @@ pub fn router(cfg: AppConfig) -> Router {
         // 다른 사이트 주소로 부른 요청과 다른 웹사이트가 보낸 요청은 어떤 경로든 받지 않는다.
         .layer(axum::middleware::from_fn(guard_local))
         // 다른 웹사이트가 이 로컬 API 를 부르지 못하게, 개발용 Studio(next dev) 출처만 허용한다.
-        .layer(
-            CorsLayer::new()
-                .allow_origin([
+        .layer({
+            let cors = CorsLayer::new()
+                .allow_methods([Method::GET, Method::POST])
+                .allow_headers([header::CONTENT_TYPE, header::HeaderName::from_static("last-event-id")]);
+            if allow_dev_origins() {
+                cors.allow_origin([
                     HeaderValue::from_static("http://localhost:3000"),
                     HeaderValue::from_static("http://127.0.0.1:3000"),
                 ])
-                .allow_methods([Method::GET, Method::POST])
-                .allow_headers([header::CONTENT_TYPE]),
-        )
+            } else {
+                cors
+            }
+        })
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, cfg: AppConfig) -> anyhow::Result<()> {

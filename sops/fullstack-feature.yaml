@@ -88,5 +88,6 @@ steps:
     role: harness
     title: 완료 조건 검사
     gate: exit
+    rework: test
     handoff:
       - { to: orchestrator, artifact: 완료 보고 }

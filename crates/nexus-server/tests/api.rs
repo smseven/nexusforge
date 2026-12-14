@@ -49,8 +49,8 @@ async fn only_this_pc_and_this_page_may_call_the_api() {
     assert_eq!(status(&app, request("GET", "/api/bootstrap", &[("host", "localhost:4777")], None)).await, StatusCode::OK);
     assert_eq!(status(&app, request("GET", "/api/bootstrap", &[("host", "[::1]:4777")], None)).await, StatusCode::OK);
 
-    // 다른 사이트의 도메인이 127.0.0.1 을 가리키게 해 부르는 요청(DNS rebinding)
-    for host in ["evil.example:4777", "evil.example", "127.0.0.1.evil.example:4777", "localhost.evil.example"] {
+    // 다른 사이트의 도메인이 127.0.0.1 을 가리키게 해 부르는 요청(DNS rebinding)과 잘못된 Host 문법
+    for host in ["evil.example:4777", "evil.example", "127.0.0.1.evil.example:4777", "localhost.evil.example", "[::1]evil.example", "127.0.0.1:"] {
         assert_eq!(status(&app, request("GET", "/api/bootstrap", &[("host", host)], None)).await, StatusCode::FORBIDDEN, "{host}");
     }
     assert_eq!(status(&app, request("GET", "/api/bootstrap", &[], None)).await, StatusCode::FORBIDDEN);

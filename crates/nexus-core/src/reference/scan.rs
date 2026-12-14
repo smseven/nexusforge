@@ -103,6 +103,7 @@ fn walk(dir: &Path, prefix: &str, depth: usize, files: &mut Vec<(String, PathBuf
 
 /// 문서 폴더를 훑는다. 폴더가 없거나 폴더가 아니면 오류다.
 pub fn scan(folder: &Path, cfg: &HarnessConfig) -> Result<Index> {
+    crate::folders::reject_unc(folder)?;
     let folder = folder.canonicalize().with_context(|| format!("참조 문서 폴더를 찾을 수 없습니다: {}", folder.display()))?;
     if !folder.is_dir() {
         bail!("참조 문서 폴더가 폴더가 아닙니다: {}", folder.display());

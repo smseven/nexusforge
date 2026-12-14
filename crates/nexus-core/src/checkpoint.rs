@@ -72,8 +72,8 @@ pub fn snapshot(workspace: &Path, dest: &Path) -> Result<()> {
 pub fn snapshot_files(workspace: &Path, files: &[String], dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest)?;
     for rel in files {
-        let source = workspace.join(rel);
-        // 링크는 복사하지 않는다. 가리키는 곳이 작업 폴더 밖일 수 있다.
+        // 경로 중간이나 끝의 링크(심볼릭 링크, 정션)와 작업공간 이탈 경로는 복사하지 않는다.
+        let Ok(source) = crate::guardrails::resolve_within(workspace, rel) else { continue };
         if !std::fs::symlink_metadata(&source).is_ok_and(|m| m.is_file()) {
             continue;
         }

@@ -304,3 +304,28 @@ async fn unmet_exit_criteria_resume_from_the_step_before_the_gate() {
     assert!(prompts.last().unwrap().contains("Exit criteria NOT met"), "{}", prompts.last().unwrap());
     assert_eq!(run.status(), RunStatus::Completed);
 }
+
+/// 깨진 .mjs 를 쓴 뒤 비검사 파일(README.md)이나 다른 정상 .mjs 를 써도, 깨진 파일을 고칠 때까지 완료되지 않는다.
+#[tokio::test]
+async fn writing_unrelated_files_cannot_clear_failing_post_edit_hook() {
+    let (mut engine, _model, run) = setup(&[
+        r#"{"actions":[{"type":"say","text":"planned"}],"done":true}"#,
+        // 1) 문법이 틀린 파일 -> post_edit 실패 (failures = 1)
+        r#"{"actions":[{"type":"write","path":"broken.mjs","content":"export const x = (;" }],"done":false}"#,
+        // 2) 검사 훅이 없는 README.md 만 쓰고 done: true -> broken.mjs 함께 재검사돼 여전히 실패 (failures = 2)
+        r##"{"actions":[{"type":"write","path":"README.md","content":"# hi"}],"done":true}"##,
+        // 3) 다른 정상 .mjs 를 쓰고 done: true -> broken.mjs 도 함께 재검사돼 실패 (failures = 3)
+        r#"{"actions":[{"type":"write","path":"dummy.mjs","content":"export const y = 1;"}],"done":true}"#,
+        // 4) broken.mjs 를 실제로 고치고 done: true -> 통과
+        r#"{"actions":[{"type":"write","path":"broken.mjs","content":"export const x = 1;"}],"done":true}"#,
+    ]);
+    engine.config.exit_criteria.max_self_heal_retries = 5;
+    let engine = Arc::new(engine);
+    let task = tokio::spawn({ let (engine, run) = (engine.clone(), run.clone()); async move { engine.execute(run, sop(), "goal".into()).await } });
+    wait_approval(&run).await;
+    assert!(run.resolve_approval("approve", true));
+    task.await.unwrap();
+    assert_eq!(run.status(), RunStatus::Completed);
+    let fixed = std::fs::read_to_string(run.workspace().join("broken.mjs")).unwrap();
+    assert_eq!(fixed, "export const x = 1;", "깨진 파일이 실제로 고쳐져야 끝난다");
+}

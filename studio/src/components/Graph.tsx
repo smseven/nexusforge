@@ -16,7 +16,7 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { memo, useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 
 import { sopEdges, type RoleView, type RunView } from '@/lib/runState';
 import type { HandoffKind, Role, RoleKind, Sop } from '@/lib/types';
@@ -32,7 +32,7 @@ type RoleNodeData = {
   role: Role;
   view: RoleView;
   stepIndex: number[];
-  onApprove?: (approved: boolean) => void;
+  onApprove?: (approved: boolean, reason?: string) => void;
 };
 type RoleNode = Node<RoleNodeData, 'role'>;
 type HandoffEdgeData = { kind: HandoffKind; labels: string[]; pulses: Pulse[]; paired: boolean; live: boolean };
@@ -86,6 +86,14 @@ function KindIcon({ kind }: { kind: RoleKind }) {
 
 const RoleNodeView = memo(function RoleNodeView({ data, selected }: NodeProps<RoleNode>) {
   const { role, view, stepIndex, onApprove } = data;
+  const [rejecting, setRejecting] = useState(false);
+  const [reason, setReason] = useState('');
+  useEffect(() => {
+    if (view.status !== 'waiting') {
+      setRejecting(false);
+      setReason('');
+    }
+  }, [view.status]);
   return (
     <div className={`node kind-${role.kind} is-${view.status}${selected ? ' is-selected' : ''}`}>
       <Handle type="target" position={Position.Top} className="node-handle" isConnectable={false} />
@@ -109,26 +117,57 @@ const RoleNodeView = memo(function RoleNodeView({ data, selected }: NodeProps<Ro
         {view.activity || '대기'}
       </div>
       {view.status === 'waiting' && onApprove ? (
-        <div className="node-approve nodrag">
-          <button
-            className="btn btn-primary"
-            onClick={(e) => {
-              e.stopPropagation(); // 노드 선택(타임라인 필터)까지 걸리지 않게
-              onApprove(true);
-            }}
-          >
-            승인
-          </button>
-          <button
-            className="btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              onApprove(false);
-            }}
-          >
-            반려
-          </button>
-        </div>
+        rejecting ? (
+          <div className="node-reject nodrag" onClick={(e) => e.stopPropagation()}>
+            <input
+              className="node-reject-input"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  onApprove(false, reason);
+                } else if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setRejecting(false);
+                }
+              }}
+              placeholder="반려 사유 (선택)"
+              aria-label="반려 사유"
+              maxLength={2000}
+              autoFocus
+            />
+            <div className="node-approve">
+              <button className="btn" onClick={() => onApprove(false, reason)}>
+                반려 확정
+              </button>
+              <button className="btn btn-ghost" onClick={() => setRejecting(false)}>
+                취소
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="node-approve nodrag">
+            <button
+              className="btn btn-primary"
+              onClick={(e) => {
+                e.stopPropagation(); // 노드 선택(타임라인 필터)까지 걸리지 않게
+                onApprove(true);
+              }}
+            >
+              승인
+            </button>
+            <button
+              className="btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                setRejecting(true);
+              }}
+            >
+              반려
+            </button>
+          </div>
+        )
       ) : (
         (view.skills.length > 0 || view.blocked > 0 || view.retries > 0 || view.checks > 0) && (
           <div className="node-chips">
@@ -272,7 +311,7 @@ export function Graph({
   usedEdges: Set<string>;
   selected: string | null;
   onSelect: (roleId: string | null) => void;
-  onApprove: (approved: boolean) => void;
+  onApprove: (approved: boolean, reason?: string) => void;
 }) {
   const [nodes, setNodes, onNodesChange] = useNodesState<RoleNode>([]);
 

@@ -148,6 +148,9 @@ fn scan_added_lines(diff: &str) -> Vec<SecretFinding> {
     found
 }
 
+/// worktree 스테이징·커밋·변경 조회가 동시에 돌아 `.git/index.lock` 이 부딪히지 않게 직렬화한다.
+static GIT_WORKTREE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn git(dir: &Path, hooks_off: Option<&Path>) -> Command {
     let mut c = Command::new("git");
     c.arg("-C").arg(dir);
@@ -156,7 +159,18 @@ fn git(dir: &Path, hooks_off: Option<&Path>) -> Command {
     }
     // core.symlinks=false: 저장소에 추적된 심볼릭 링크를 링크가 아닌 일반 파일로 꺼낸다.
     // 링크로 꺼내면 작업 폴더 밖을 가리킬 수 있다(하네스는 컨테이너 밖에서 파일을 읽고 쓴다).
-    c.args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "core.symlinks=false"]);
+    c.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.pager=cat",
+    ]);
     c.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -200,6 +214,7 @@ pub struct RepoInfo {
 
 /// `source` 가 연결할 수 있는 저장소인지 확인하고 현재 상태를 돌려준다.
 pub fn inspect(source: &Path) -> Result<RepoInfo> {
+    crate::folders::reject_unc(source)?;
     if !source.is_dir() {
         bail!("저장소 폴더를 찾을 수 없습니다: {}", source.display());
     }
@@ -223,6 +238,14 @@ pub fn inspect(source: &Path) -> Result<RepoInfo> {
     let mut cmd = git(&top_dir, None);
     cmd.args(["symbolic-ref", "--short", "-q", "HEAD"]);
     let base_branch = line(cmd).ok().filter(|b| !b.is_empty());
+
+    let mut cmd = git(&top_dir, None);
+    cmd.args(["config", "--local", "--name-only", "--get-regexp", r"^filter\..*\.(smudge|clean|process)$"]);
+    if let Ok(filters) = output(cmd) {
+        if let Some(first) = filters.lines().find(|l| !l.trim().is_empty()) {
+            bail!("저장소에 사용자 정의 git 필터('{first}')가 설정되어 있어 안전을 위해 연결할 수 없습니다");
+        }
+    }
 
     let mut cmd = git(&top_dir, None);
     cmd.args(["status", "--porcelain"]);
@@ -271,13 +294,17 @@ impl RepoLink {
         git(workspace, Some(&self.hooks_off))
     }
 
-    /// 작업 폴더의 파일 목록. `.gitignore` 로 무시되는 파일(의존성, 빌드 산출물)은 빠진다.
+    /// 작업 폴더의 파일 목록. `.gitignore` 로 무시되는 파일(의존성, 빌드 산출물)과 링크는 빠진다.
     pub fn files(&self, workspace: &Path) -> Result<Vec<String>> {
         let mut cmd = self.git(workspace);
         cmd.args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
         let mut files: Vec<String> = output(cmd)?
             .split('\0')
-            .filter(|p| !p.is_empty() && workspace.join(p).is_file())
+            .filter(|p| {
+                !p.is_empty()
+                    && crate::guardrails::resolve_within(workspace, p)
+                        .is_ok_and(|full| std::fs::symlink_metadata(full).is_ok_and(|m| m.is_file()))
+            })
             .map(String::from)
             .collect();
         files.sort();
@@ -316,6 +343,7 @@ impl RepoLink {
 
     /// 체크포인트용: (작업 폴더 내용의 해시 앞 12자리, 가져온 뒤 바뀐 파일 수)
     pub fn checkpoint(&self, workspace: &Path) -> Result<(String, usize)> {
+        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tree = self.stage(workspace)?;
         let changed = self.changed_since(workspace, &self.base)?.len();
         Ok((tree.chars().take(12).collect(), changed))
@@ -323,6 +351,7 @@ impl RepoLink {
 
     /// 가져온 뒤 바뀐 파일 중 지금 있는 것(삭제된 것 제외)
     pub fn changed_paths(&self, workspace: &Path) -> Result<Vec<String>> {
+        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.stage(workspace)?;
         Ok(self
             .changed_since(workspace, &self.base)?
@@ -382,6 +411,7 @@ impl RepoLink {
 
     /// 아직 커밋하지 않은 변경과 그 diff
     pub fn changes(&self, workspace: &Path) -> Result<Changes> {
+        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tree = self.stage(workspace)?;
         let head = self.head(workspace)?;
         let files = self.changed_since(workspace, "HEAD")?;
@@ -406,6 +436,7 @@ impl RepoLink {
     /// 사람의 요청으로만 호출한다.
     /// 커밋할 변경에 시크릿으로 보이는 값이 있으면, 사람이 확인했다고 표시했을 때(`secrets_reviewed`)만 커밋한다.
     pub fn commit(&self, workspace: &Path, message: &str, expected_tree: &str, secrets_reviewed: bool) -> Result<Committed> {
+        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let message = message.trim();
         if message.is_empty() {
             bail!("커밋 메시지를 입력하세요");
@@ -414,9 +445,9 @@ impl RepoLink {
         if tree != expected_tree {
             bail!("확인한 뒤에 작업 폴더가 바뀌었습니다. 변경 내용을 다시 확인하세요");
         }
-        // 이 뒤로는 인덱스가 아니라 확인한 트리(`tree`)만 쓴다. 그사이 다른 요청이 인덱스를 바꿔도
-        // 확인하지 않은 내용이 커밋되지 않는다.
-        let secrets = self.secrets_between(workspace, "HEAD", &tree)?;
+        // HEAD 를 한 번만 고정해 읽고, 시크릿 검사·트리 비교·커밋 생성에 같은 커밋(`before`)을 쓴다.
+        let before = self.head(workspace)?;
+        let secrets = self.secrets_between(workspace, &before, &tree)?;
         if let (Some(first), false) = (secrets.first(), secrets_reviewed) {
             bail!(
                 "커밋할 변경에 시크릿으로 보이는 값이 {}곳 있습니다({}:{} 등). 변경 탭에서 확인하고, 시크릿이 아니면 확인했다고 표시한 뒤 커밋하세요",
@@ -425,16 +456,15 @@ impl RepoLink {
                 first.line
             );
         }
-        let before = self.head(workspace)?;
         let mut cmd = self.git(workspace);
-        cmd.args(["rev-parse", "HEAD^{tree}"]);
+        cmd.args(["rev-parse", &format!("{before}^{{tree}}")]);
         let head_tree = line(cmd)?;
         let branch_ref = format!("refs/heads/{}", self.branch);
         let mut cmd = self.git(workspace);
         cmd.args(["rev-parse", "--verify", "-q", &branch_ref]);
         let tip = line(cmd).ok().filter(|t| !t.is_empty());
 
-        let files = self.changed_between(workspace, "HEAD", &tree)?;
+        let files = self.changed_between(workspace, &before, &tree)?;
         let commit = if tree == head_tree {
             // 새로 커밋할 내용은 없다. 앞선 커밋을 브랜치에 반영하지 못한 경우만 이어서 처리한다.
             if before == self.base || tip.as_deref() == Some(before.as_str()) {
@@ -464,15 +494,17 @@ impl RepoLink {
                         &commit[..commit.len().min(12)]
                     );
                 }
+                // 확인한 tip 그대로일 때만 원자적으로 브랜치를 옮긴다(그사이 밖에서 바뀌면 덮어쓰지 않는다).
                 let mut cmd = self.git(workspace);
-                cmd.args(["branch", "-f", &self.branch, &commit]);
+                cmd.args(["update-ref", "-m", "nexusforge: commit", &branch_ref, &commit, &tip]);
                 output(cmd).with_context(|| {
-                    format!("브랜치 '{}' 를 갱신하지 못했습니다. 다른 곳에서 체크아웃 중이면 갱신할 수 없습니다", self.branch)
+                    format!("브랜치 '{}' 를 갱신하지 못했습니다. 다른 곳에서 바뀌었거나 체크아웃 중일 수 있습니다", self.branch)
                 })?;
             }
             None => {
+                let zero = "0000000000000000000000000000000000000000";
                 let mut cmd = self.git(workspace);
-                cmd.args(["branch", &self.branch, &commit]);
+                cmd.args(["update-ref", "-m", "nexusforge: commit", &branch_ref, &commit, zero]);
                 output(cmd).with_context(|| format!("브랜치 '{}' 를 만들지 못했습니다", self.branch))?;
             }
         }

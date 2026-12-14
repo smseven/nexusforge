@@ -93,4 +93,5 @@ steps:
     role: harness
     title: 완료 조건 검증
     gate: exit
+    rework: qa
     handoff: [{ to: coordinator, artifact: 완료 조건 검증 결과 }]

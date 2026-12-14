@@ -203,10 +203,21 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
         view.status = 'running';
         view.stoppedAt = null;
         view.failReason = null;
+        view.exit = null;
         // 재개는 이 단계부터 다시 한다. 게이트에서 반려·미달이면 이미 끝낸 앞 단계로 돌아가므로, 그 뒤 단계도 다시 대기다.
         const from = sop.steps.findIndex((s) => s.id === e.stepId);
-        if (from >= 0) for (const s of sop.steps.slice(from)) view.steps[s.id] = 'pending';
-        else if (view.steps[e.stepId] === 'failed') view.steps[e.stepId] = 'pending';
+        if (from >= 0) {
+          const rerun = sop.steps.slice(from);
+          const keptRoles = new Set(sop.steps.slice(0, from).map((s) => s.role));
+          for (const s of rerun) {
+            view.steps[s.id] = 'pending';
+            if (!keptRoles.has(s.role)) {
+              Object.assign(role(s.role), { status: 'idle', activity: '', tone: 'muted' });
+            }
+          }
+        } else if (view.steps[e.stepId] === 'failed') {
+          view.steps[e.stepId] = 'pending';
+        }
         break;
       }
       case 'repo.attached':
