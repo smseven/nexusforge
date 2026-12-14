@@ -17,6 +17,7 @@ import { HarnessGenerator, type AppliedHarness } from './HarnessGenerator';
 import { History } from './History';
 import { Insights } from './Insights';
 import { Memory } from './Memory';
+import { Preview } from './Preview';
 import { ProjectBrief, assembleBrief, loadDraft, saveDraft, type ProjectBriefValue } from './ProjectBrief';
 import { ThemeToggle } from './ThemeToggle';
 import { FolderIcon, ReferenceBadge, ReferenceField, loadReferencePath, saveReferencePath, useReferenceCheck } from './ReferenceField';
@@ -163,6 +164,8 @@ export function Studio() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode>('chat');
   const [tab, setTab] = useState<Tab>('chat');
+  // 왼쪽 영역: 역할 그래프 또는 개발 중인 앱의 미리보기
+  const [canvasTab, setCanvasTab] = useState<'graph' | 'preview'>('graph');
   const [selected, setSelected] = useState<string | null>(null);
   const [applied, setApplied] = useState<AppliedHarness | null>(null);
   const [generatorOpen, setGeneratorOpen] = useState(false);
@@ -1198,6 +1201,15 @@ export function Studio() {
 
       <main className={`main${isChat ? ' main-chat' : ''}`}>
         <section className="canvas">
+          <nav className="canvas-tabs" role="tablist" aria-label="왼쪽 영역">
+            <button role="tab" aria-selected={canvasTab === 'graph'} className={canvasTab === 'graph' ? 'is-on' : ''} onClick={() => setCanvasTab('graph')}>
+              역할 그래프
+            </button>
+            <button role="tab" aria-selected={canvasTab === 'preview'} className={canvasTab === 'preview' ? 'is-on' : ''} onClick={() => setCanvasTab('preview')}>
+              미리보기
+            </button>
+          </nav>
+          {canvasTab === 'preview' && <Preview runId={activeRunId} version={fileVersion} />}
           <Graph
             key={sop.id}
             sop={sop}

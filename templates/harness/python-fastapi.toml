@@ -28,3 +28,8 @@ require_hooks_pass = true
 min_test_coverage = 80.0
 coverage_regex = 'TOTAL\s+\d+\s+\d+\s+(\d+)%'
 max_self_heal_retries = 3
+
+# Studio 의 미리보기 탭에서 사람이 "미리보기 시작"을 누르면 띄우는 개발 서버. 앱 모듈 경로(main:app)는 프로젝트에 맞게 바꾼다.
+[preview]
+command = "python -m uvicorn main:app --reload --host {host} --port {port}"
+path = "/docs"

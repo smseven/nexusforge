@@ -145,3 +145,56 @@ async fn events_carry_ids_and_a_reconnect_gets_only_what_it_missed() {
     let rest_ids: Vec<u64> = rest.lines().filter_map(|l| l.strip_prefix("id:")).map(|v| v.trim().parse().unwrap()).collect();
     assert_eq!(rest_ids, ids[1..], "이미 받은 이벤트는 다시 보내지 않는다");
 }
+
+/// 미리보기는 사람이 API 로 띄울 때만 돈다: 하네스의 명령으로 띄우고, 다른 웹사이트는 띄울 수 없으며, 실행을 지우면 함께 끝난다.
+#[tokio::test]
+async fn preview_runs_the_harness_command_and_ends_with_the_run() {
+    let (app, _) = app("preview");
+    let local = [("host", "127.0.0.1:4777")];
+    let harness = "[sandbox]\nruntime = 'host'\n[preview]\ncommand = 'node server.js'\nready_timeout_ms = 20000\n";
+    let body = serde_json::json!({ "sopId": "fullstack-feature", "goal": "미리보기 확인", "harnessToml": harness }).to_string();
+    let (code, started) = json(&app, request("POST", "/api/runs", &local, Some(&body))).await;
+    assert_eq!(code, StatusCode::OK, "{started}");
+    let id = started["runId"].as_str().unwrap().to_string();
+    let _ = status(&app, request("POST", &format!("/api/runs/{id}/stop"), &local, None)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let (_, files) = json(&app, request("GET", &format!("/api/runs/{id}/files"), &local, None)).await;
+    let workspace = PathBuf::from(files["workspace"].as_str().unwrap());
+    std::fs::create_dir_all(&workspace).unwrap();
+    let server_js = "require('http').createServer((q, s) => s.end('preview ok')).listen(Number(process.env.PORT), process.env.HOST);\n";
+    std::fs::write(workspace.join("server.js"), server_js).unwrap();
+
+    let (code, info) = json(&app, request("GET", &format!("/api/runs/{id}/preview"), &local, None)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(info["configured"], true);
+    assert_eq!(info["command"], "node server.js");
+    assert!(info["status"].is_null(), "사람이 시작하기 전에는 돌지 않는다: {info}");
+
+    // 다른 웹사이트는 미리보기를 띄우거나 멈출 수 없다.
+    let cross = [("host", "127.0.0.1:4777"), ("origin", "https://evil.example")];
+    assert_eq!(status(&app, request("POST", &format!("/api/runs/{id}/preview/start"), &cross, None)).await, StatusCode::FORBIDDEN);
+
+    let (code, info) = json(&app, request("POST", &format!("/api/runs/{id}/preview/start"), &local, None)).await;
+    assert_eq!(code, StatusCode::OK, "{info}");
+    let mut state = info["status"]["state"].as_str().unwrap().to_string();
+    for _ in 0..100 {
+        if state != "starting" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (_, info) = json(&app, request("GET", &format!("/api/runs/{id}/preview"), &local, None)).await;
+        state = info["status"]["state"].as_str().unwrap().to_string();
+    }
+    assert_eq!(state, "ready");
+    let (_, info) = json(&app, request("GET", &format!("/api/runs/{id}/preview"), &local, None)).await;
+    let port = info["status"]["port"].as_u64().unwrap() as u16;
+    assert!(info["status"]["url"].as_str().unwrap().starts_with(&format!("http://127.0.0.1:{port}/")));
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+
+    // 실행을 지우면 미리보기 서버도 끝난다.
+    let (code, deleted) = json(&app, request("POST", &format!("/api/runs/{id}/delete"), &local, Some("{}"))).await;
+    assert_eq!(code, StatusCode::OK, "{deleted}");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "실행을 지운 뒤에는 포트가 닫혀야 한다");
+}

@@ -64,6 +64,27 @@ export interface HarnessConfig {
     /** 목표의 요구사항(ID)마다 그 ID 를 단 테스트가 통과해야 완료로 본다. 꺼져 있으면 서버가 이 값을 보내지 않는다. */
     require_requirements?: boolean;
   };
+  /** 미리보기 서버. 없으면 미리보기를 쓸 수 없다. */
+  preview?: { command: string; path: string; network: string; ready_timeout_ms: number } | null;
+}
+
+/** 미리보기 서버 상태. 사람이 시작하기 전이면 null. */
+export interface PreviewStatus {
+  state: 'starting' | 'ready' | 'exited' | 'failed' | 'stopped';
+  url: string;
+  port: number;
+  exitCode: number | null;
+  message: string | null;
+  /** 서버 출력의 끝부분 */
+  log: string;
+}
+
+export interface PreviewInfo {
+  /** 실행의 하네스에 미리보기 명령이 있는지 */
+  configured: boolean;
+  command: string | null;
+  runtime: 'host' | 'docker' | null;
+  status: PreviewStatus | null;
 }
 
 export interface HarnessPreset {

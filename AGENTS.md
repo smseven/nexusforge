@@ -36,6 +36,7 @@
 - 요구사항 추적(`requirements.rs`, 완료 게이트의 판정, SOP 프롬프트의 추적 지시)을 바꿨으면 `node scripts/verify-requirements.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 내용 검색(`search.rs`, `search` 동작과 그 프롬프트 설명)을 바꿨으면 `node scripts/verify-search.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 실행 설정 스냅샷이나 서버를 다시 시작한 뒤 이어 가는 경로(`snapshot.rs`, `Run::open`, `ChatSession::restore`, 서버의 `ensure_live`)를 바꿨으면 `node scripts/verify-restart.mjs` 로 실제 엔진 검증을 다시 돌린다. 화면 쪽은 `node scripts/verify-brief.mjs` 가 시뮬레이션 에이전트로 확인한다.
+- 미리보기(`preview.rs`, `sandbox::serve`, 미리보기 탭)를 바꿨으면 `crates/nexus-server/tests/api.rs` 의 미리보기 테스트를 돌리고, 서버를 띄워 미리보기 탭에서 시작·화면 표시·멈춤까지 확인한다. Docker 미리보기를 고쳤으면 Docker 를 켜고 확인한다.
 - 프로젝트 설정 화면이나 브리프 템플릿(`templates/brief`)을 바꿨으면 `node scripts/verify-brief.mjs` 를 돌린다. 엔진을 호출하지 않아 금방 끝난다.
 - Claude Code 안에서 서버를 띄워 `claude` 엔진을 시험할 때는 `CLAUDECODE` 환경 변수를 지우고 띄운다(`env -u CLAUDECODE ...`).
 
@@ -49,7 +50,8 @@
 - 시뮬레이션 결과를 실제 LLM 결과처럼 표시하지 않는다. Studio 의 "시뮬레이션 에이전트" 표시를 지우지 않는다.
 - 요구사항 판정의 근거에 에이전트의 말(메시지, 문서의 완료 표시)을 쓰지 않는다. 근거는 테스트 파일과 하네스가 직접 돌린 검증의 출력뿐이다.
 - 개선 제안은 사람이 승인해야만 반영된다. 자동 승인, 규칙 삭제·수정 제안, `insights::validate` 를 건너뛰는 경로를 만들지 않는다.
-- 명령 실행은 `sandbox::exec` 하나로만 한다. Docker 를 쓸 수 없을 때 호스트 실행으로 조용히 넘어가게 만들지 않는다.
+- 명령 실행은 `sandbox::exec` 하나로만 한다. 예외는 미리보기 서버로, `sandbox::serve` 로만 띄운다. Docker 를 쓸 수 없을 때 호스트 실행으로 조용히 넘어가게 만들지 않는다.
+- 미리보기(`preview.rs`, `sandbox::serve`)는 사람이 Studio 에서 요청할 때만 띄운다. 명령은 하네스의 `[preview] command` 뿐이고, 에이전트가 띄우거나 멈추거나 명령을 정하게 하지 않는다. 포트는 127.0.0.1 에만 열고, 서버 출력은 이벤트나 감사 로그에 싣지 않는다.
 - 서버의 CORS 를 모든 출처로 열지 않는다. 로컬 API 는 파일을 쓰고 명령을 실행하며, 이 PC 의 폴더 이름을 알려 준다.
 - 폴더 둘러보기(`folders.rs`, `POST /api/folders`)는 폴더 이름과 git 저장소 여부만 돌려준다. 파일 이름이나 내용을 돌려주게 넓히지 않는다.
 - 시크릿 경고가 있는 변경을 사람의 확인 표시 없이 커밋하는 경로를 만들지 않는다. 커밋 전 시크릿 스캔(`RepoLink::commit`)을 건너뛰는 옵션을 넣지 않는다.

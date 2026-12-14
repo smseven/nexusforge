@@ -65,6 +65,11 @@ pub(crate) fn own_group(command: &mut Command) -> &mut Command {
     command
 }
 
+/// `kill_tree` 를 기다려 끝낸다. 비동기 문맥이 없는 곳(drop)에서 쓴다.
+pub(crate) fn kill_tree_blocking(pid: u32) {
+    let _ = tree_killer(pid).status();
+}
+
 pub(crate) async fn kill_tree(pid: Option<u32>) {
     if let Some(pid) = pid {
         let _ = Command::from(tree_killer(pid)).status().await;

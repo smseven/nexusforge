@@ -13,6 +13,31 @@ pub struct HarnessConfig {
     pub guardrails: Guardrails,
     pub hooks: Hooks,
     pub exit_criteria: ExitCriteria,
+    /// 개발 중인 앱을 Studio 에서 미리 보는 서버. 없으면 미리보기를 쓸 수 없다.
+    /// 없는 값은 설정을 내보낼 때 적지 않는다(이 항목이 생기기 전에 남긴 실행 설정 스냅샷의 해시가 달라지지 않게).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
+}
+
+/// 미리보기 서버 설정. 사람이 Studio 에서 "미리보기 시작"을 눌렀을 때만 `sandbox::serve` 로 띄운다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preview {
+    /// 개발 서버를 띄우는 셸 명령. `{port}` 는 하네스가 고른 포트, `{host}` 는 들을 주소로 바뀐다
+    /// (이 PC 에서 실행하면 127.0.0.1, 컨테이너에서는 0.0.0.0). 같은 값이 `PORT`·`HOST` 환경 변수로도 들어간다.
+    pub command: String,
+    /// 처음 보여 줄 경로
+    pub path: String,
+    /// runtime = "docker" 일 때 미리보기 컨테이너의 네트워크. 포트를 열어야 하므로 "none" 은 쓸 수 없다.
+    pub network: String,
+    /// 서버가 응답하기를 기다리는 시간. 넘으면 미리보기를 멈춘다.
+    pub ready_timeout_ms: u64,
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self { command: String::new(), path: "/".into(), network: "bridge".into(), ready_timeout_ms: 180_000 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

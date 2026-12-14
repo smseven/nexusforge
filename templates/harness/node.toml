@@ -28,3 +28,8 @@ require_hooks_pass = true
 min_test_coverage = 80.0
 coverage_regex = 'all files\s*\|\s*([\d.]+)'
 max_self_heal_retries = 3
+
+# Studio 의 미리보기 탭에서 사람이 "미리보기 시작"을 누르면 띄우는 서버. 작업 폴더를 정적 파일로 보여 준다.
+# 서버 코드가 있는 앱이면 그 앱을 띄우는 명령으로 바꾼다(예: "node server.js", PORT·HOST 환경 변수를 읽게).
+[preview]
+command = "npx --yes serve@14 --no-clipboard --listen tcp://{host}:{port} ."

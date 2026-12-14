@@ -97,6 +97,10 @@ pub fn generate(req: &GenerateRequest, presets: &[HarnessTemplate]) -> Result<Ge
             merge_unique(cfg.hooks.post_edit.entry(lang.clone()).or_default(), commands);
         }
         merge_unique(&mut cfg.hooks.pre_exit, &other.hooks.pre_exit);
+        // 미리보기 서버는 하나만 띄운다: 먼저 고른 프리셋에 없을 때만 뒤 프리셋의 것을 쓴다.
+        if cfg.preview.is_none() {
+            cfg.preview = other.preview.clone();
+        }
         cfg.exit_criteria.max_self_heal_retries =
             cfg.exit_criteria.max_self_heal_retries.min(other.exit_criteria.max_self_heal_retries);
         if cfg.exit_criteria.min_test_coverage.is_none() && other.exit_criteria.min_test_coverage.is_some() {

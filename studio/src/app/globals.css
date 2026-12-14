@@ -2657,3 +2657,153 @@ select:focus-visible,
 .approval-reason::placeholder {
   color: var(--text-3);
 }
+
+/* ---------- 왼쪽 영역 탭: 역할 그래프 · 미리보기 ---------- */
+
+.canvas-tabs {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  z-index: 6;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--glass);
+  border: 1px solid var(--line);
+}
+.canvas-tabs button {
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.canvas-tabs button.is-on {
+  background: var(--panel-2);
+  color: var(--text);
+  font-weight: 600;
+}
+.canvas-tabs button:focus-visible {
+  outline: 2px solid var(--ember);
+  outline-offset: 1px;
+}
+
+.preview {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding-top: 52px;
+  background: var(--bg);
+}
+.preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  min-width: 0;
+}
+.preview-state {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+}
+.preview-state i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.ps-starting i {
+  background: var(--amber);
+  animation: preview-pulse 1s ease-in-out infinite;
+}
+.ps-ready i {
+  background: var(--green);
+}
+.ps-exited i,
+.ps-failed i {
+  background: var(--red-soft);
+}
+@keyframes preview-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+.preview-url,
+.preview-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.preview-url:hover {
+  color: var(--text);
+}
+.preview-actions {
+  flex: none;
+  display: flex;
+  gap: 6px;
+}
+.preview-actions .btn-ghost.is-on {
+  color: var(--text);
+  background: var(--panel-2);
+}
+.preview-msg {
+  margin: 8px 14px 0;
+  font-size: 12.5px;
+}
+.preview-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.preview-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  /* 앱이 배경색을 정하지 않으면 브라우저 기본(흰색)으로 보이게 한다. */
+  background: #fff;
+}
+.preview-log {
+  flex: none;
+  height: 34%;
+  margin: 0;
+  padding: 10px 14px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.preview-example {
+  margin: 8px auto 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: left;
+}
+/* 미리보기를 띄워 둬도 알림(오류, 커밋하지 않은 변경)은 위에 보인다. */
+.canvas .banner {
+  z-index: 7;
+}

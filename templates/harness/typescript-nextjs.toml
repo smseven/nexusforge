@@ -29,3 +29,8 @@ require_hooks_pass = true
 min_test_coverage = 80.0
 coverage_regex = 'All files\s*\|\s*([\d.]+)'
 max_self_heal_retries = 3
+
+# Studio 의 미리보기 탭에서 사람이 "미리보기 시작"을 누르면 띄우는 개발 서버.
+# {port}·{host} 는 하네스가 채운다. Docker 에서는 preview.network(기본 bridge)로 패키지를 받는다.
+[preview]
+command = "npm install --no-audit --no-fund && npx next dev -p {port} -H {host}"

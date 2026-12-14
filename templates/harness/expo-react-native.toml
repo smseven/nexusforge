@@ -35,3 +35,9 @@ require_hooks_pass = true
 min_test_coverage = 80.0
 coverage_regex = 'all files\s*\|\s*([\d.]+)'
 max_self_heal_retries = 3
+
+# Studio 의 미리보기 탭에서 사람이 "미리보기 시작"을 누르면 띄우는 웹 미리보기(Expo for Web).
+# 웹으로 그리려면 react-dom, react-native-web, @expo/metro-runtime 이 의존성에 있어야 한다. 기기에서 보는 것과 다를 수 있다.
+[preview]
+command = "npm install --no-audit --no-fund && npx expo start --web --port {port}"
+ready_timeout_ms = 300000
