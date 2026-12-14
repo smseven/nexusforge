@@ -35,6 +35,9 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
+  /** 한 줄 요약을 읽고 엔진이 PRD·스택·아키텍처·코딩 규칙 초안을 쓴다. keep 은 사용자가 고친 항목(엔진이 바꾸지 않는다). */
+  draftBrief: (body: { engine: string; model?: string; summary: string; prd: string; stack: string; architecture: string; convention: string; keep: string[] }) =>
+    request<{ sections: { prd: string; stack: string; architecture: string; convention: string }; harness: string | null }>('/api/brief/draft', body),
   startRun: (
     sopId: string,
     goal: string,

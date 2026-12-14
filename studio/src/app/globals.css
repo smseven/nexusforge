@@ -2914,3 +2914,14 @@ select:focus-visible,
   color: var(--text-2);
   font-weight: 600;
 }
+
+.brief-ai {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: -4px 0 12px;
+}
+.brief-ai small {
+  flex-basis: 100%;
+}

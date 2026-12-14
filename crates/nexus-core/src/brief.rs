@@ -142,9 +142,194 @@ pub fn load_briefs(root: &Path) -> Result<Vec<BriefTemplate>> {
     Ok(templates)
 }
 
+/// AI 초안 작성의 입력: 한 줄 요약과, 지금 칸에 있는 내용.
+/// `keep` 은 사용자가 직접 고친 항목으로, 엔진은 그 내용을 따르고 다시 쓰지 않는다.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DraftInput {
+    pub summary: String,
+    #[serde(default)]
+    pub prd: String,
+    #[serde(default)]
+    pub stack: String,
+    #[serde(default)]
+    pub architecture: String,
+    #[serde(default)]
+    pub convention: String,
+    #[serde(default)]
+    pub keep: Vec<String>,
+}
+
+/// 고를 수 있는 하네스 프리셋 하나(id 와 설명)
+pub struct PresetChoice {
+    pub id: String,
+    pub description: String,
+}
+
+/// AI 초안: 네 항목과, 엔진이 고른 하네스 프리셋(목록에 있는 id 만)
+#[derive(Debug, Clone, Serialize)]
+pub struct Draft {
+    pub sections: BriefSections,
+    pub harness: Option<String>,
+}
+
+const FIELD_NAMES: [&str; 4] = ["prd", "stack", "architecture", "convention"];
+
+impl DraftInput {
+    fn field(&self, name: &str) -> &str {
+        match name {
+            "prd" => &self.prd,
+            "stack" => &self.stack,
+            "architecture" => &self.architecture,
+            _ => &self.convention,
+        }
+    }
+}
+
+fn draft_prompt(input: &DraftInput, presets: &[PresetChoice]) -> String {
+    let mut current = String::new();
+    for name in FIELD_NAMES {
+        let text = input.field(name).trim();
+        if text.is_empty() {
+            continue;
+        }
+        let role = if input.keep.iter().any(|k| k == name) {
+            "WRITTEN BY THE USER: keep it as it is (return it unchanged) and make the other sections agree with it"
+        } else {
+            "a template draft: use what fits, rewrite or drop the rest"
+        };
+        current.push_str(&format!("### {name} ({role})\n{text}\n\n"));
+    }
+    let presets: Vec<String> = presets.iter().map(|p| format!("- {}: {}", p.id, p.description)).collect();
+    format!(
+        r##"You help a user plan a software project. Read the one-line summary below, work out what they are trying to build, for whom and why, and write the project brief that a team of coding agents will follow.
+
+## One-line summary
+{summary}
+
+## What is already in the form
+{current}
+## Write these four sections
+- prd: who uses it and why, the core features (only what the summary implies; keep the MVP small), rules that must hold, what is out of scope, and acceptance criteria. Number every acceptance criterion with an ID at the start of the line: "- AC-1: ...", "- AC-2: ...". Each one must be checkable by an automated test.
+- stack: language, framework, storage, test tools, and what must NOT be used. Prefer the simplest stack that fits.
+- architecture: layers and dependency direction, data model, API or module contracts, file layout.
+- convention: naming, error handling, how tests are written (test names include the acceptance criterion ID), forbidden practices.
+
+Rules:
+- Write in the same language as the summary. Use Markdown bullets; use ### for sub-headings, never # or ## headings.
+- Be concrete and short: the four sections together must stay under 12000 characters.
+- Do not invent business facts the summary does not imply; state assumptions as assumptions.
+- Pick the harness preset that matches the stack from this list, or null if none fits:
+{presets}
+
+Reply with exactly one JSON object and nothing else:
+{{"prd":"...","stack":"...","architecture":"...","convention":"...","harness":"preset id or null"}}"##,
+        summary = input.summary.trim(),
+        current = if current.is_empty() { "(empty)\n".to_string() } else { current },
+        presets = if presets.is_empty() { "(none)".to_string() } else { presets.join("\n") },
+    )
+}
+
+/// 항목 안의 `#`·`##` 제목을 `###` 로 내린다. 브리프를 조립할 때 항목 제목(`## PRD`)과 섞이지 않게 한다.
+fn demote_headings(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|line| {
+            let hashes = line.chars().take_while(|c| *c == '#').count();
+            if (1..=2).contains(&hashes) && line[hashes..].starts_with(' ') {
+                format!("###{}", &line[hashes..])
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Deserialize)]
+struct DraftReply {
+    #[serde(default)]
+    prd: String,
+    #[serde(default)]
+    stack: String,
+    #[serde(default)]
+    architecture: String,
+    #[serde(default)]
+    convention: String,
+    #[serde(default)]
+    harness: Option<String>,
+}
+
+/// 엔진 답에서 초안을 읽는다. 사용자가 고친 항목은 엔진의 답과 상관없이 사용자의 글을 그대로 쓴다.
+pub fn parse_draft(answer: &str, input: &DraftInput, presets: &[PresetChoice]) -> Result<Draft> {
+    let start = answer.find('{').ok_or_else(|| anyhow!("엔진 답에서 JSON 을 찾지 못했습니다"))?;
+    let end = answer.rfind('}').filter(|e| *e > start).ok_or_else(|| anyhow!("엔진 답에서 JSON 을 찾지 못했습니다"))?;
+    let reply: DraftReply = serde_json::from_str(&answer[start..=end]).context("엔진 답의 형식이 맞지 않습니다")?;
+    let pick = |name: &str, drafted: String| -> String {
+        if input.keep.iter().any(|k| k == name) {
+            input.field(name).to_string()
+        } else {
+            demote_headings(&drafted)
+        }
+    };
+    let sections = BriefSections {
+        prd: pick("prd", reply.prd),
+        stack: pick("stack", reply.stack),
+        architecture: pick("architecture", reply.architecture),
+        convention: pick("convention", reply.convention),
+    };
+    if [&sections.prd, &sections.stack, &sections.architecture, &sections.convention].iter().any(|s| s.trim().is_empty()) {
+        bail!("엔진이 네 항목을 모두 채우지 않았습니다. 다시 시도하세요");
+    }
+    let total = input.summary.chars().count()
+        + [&sections.prd, &sections.stack, &sections.architecture, &sections.convention].iter().map(|s| s.chars().count()).sum::<usize>();
+    if total > BRIEF_LIMIT {
+        bail!("엔진이 쓴 초안이 너무 깁니다({total}자 / {BRIEF_LIMIT}자). 다시 시도하세요");
+    }
+    let harness = reply.harness.map(|h| h.trim().to_string()).filter(|h| presets.iter().any(|p| &p.id == h));
+    Ok(Draft { sections, harness })
+}
+
+/// 한 줄 요약을 읽고 PRD·스택·아키텍처·코딩 규칙 초안을 엔진에게 받는다. 엔진에는 도구가 없고, 파일을 쓰지 않는다.
+pub async fn draft(model: &dyn crate::engines::ChatModel, input: &DraftInput, presets: &[PresetChoice]) -> Result<Draft> {
+    if input.summary.trim().is_empty() {
+        bail!("한 줄 요약을 먼저 적으세요");
+    }
+    let answer = model.complete(&draft_prompt(input, presets)).await?;
+    parse_draft(&answer, input, presets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn presets() -> Vec<PresetChoice> {
+        vec![PresetChoice { id: "node".into(), description: "Node".into() }]
+    }
+
+    #[test]
+    fn draft_keeps_user_sections_demotes_headings_and_checks_the_preset() {
+        let input = DraftInput { summary: "할 일 앱".into(), convention: "- 내가 쓴 규칙".into(), keep: vec!["convention".into()], ..Default::default() };
+        let prompt = draft_prompt(&input, &presets());
+        assert!(prompt.contains("할 일 앱") && prompt.contains("WRITTEN BY THE USER") && prompt.contains("AC-1") && prompt.contains("- node: Node"));
+        let answer = "초안입니다\n{\"prd\":\"## 기능\\n- AC-1: 추가\",\"stack\":\"- Node\",\"architecture\":\"# 구조\\n- 단일 모듈\",\"convention\":\"- 엔진이 바꾼 규칙\",\"harness\":\"node\"}";
+        let draft = parse_draft(answer, &input, &presets()).unwrap();
+        assert_eq!(draft.sections.prd, "### 기능\n- AC-1: 추가");
+        assert_eq!(draft.sections.architecture, "### 구조\n- 단일 모듈");
+        assert_eq!(draft.sections.convention, "- 내가 쓴 규칙", "사용자가 고친 항목은 엔진이 바꾸지 못한다");
+        assert_eq!(draft.harness.as_deref(), Some("node"));
+        let unknown = answer.replace("\"node\"", "\"bash\"");
+        assert_eq!(parse_draft(&unknown, &input, &presets()).unwrap().harness, None, "목록에 없는 프리셋은 버린다");
+    }
+
+    #[test]
+    fn draft_rejects_missing_or_oversized_sections() {
+        let input = DraftInput { summary: "앱".into(), ..Default::default() };
+        assert!(parse_draft("{\"prd\":\"x\",\"stack\":\"\",\"architecture\":\"x\",\"convention\":\"x\"}", &input, &[]).is_err());
+        let long = "x".repeat(BRIEF_LIMIT);
+        let answer = format!("{{\"prd\":\"{long}\",\"stack\":\"x\",\"architecture\":\"x\",\"convention\":\"x\"}}");
+        assert!(parse_draft(&answer, &input, &[]).unwrap_err().to_string().contains("너무 깁니다"));
+        assert!(parse_draft("답 없음", &input, &[]).is_err());
+    }
 
     const SAMPLE: &str = "---\nname: 예시\ndescription: 설명\nharness: node\n---\n\n## PRD\n- 사용자\n\n### 범위 밖\n- 결제\n\n## Coding convention\n- camelCase\n";
 

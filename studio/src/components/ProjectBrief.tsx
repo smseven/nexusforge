@@ -2,7 +2,8 @@
 
 import { useState } from 'react';
 
-import type { BriefField, BriefTemplate, HarnessPreset } from '@/lib/types';
+import { api } from '@/lib/api';
+import type { BriefField, BriefTemplate, EngineInfo, HarnessPreset } from '@/lib/types';
 import { useDialog } from '@/lib/ui';
 
 type Kind = BriefTemplate['kind'];
@@ -72,6 +73,8 @@ export function loadDraft(): ProjectBriefValue | null {
 export function ProjectBrief({
   templates,
   presets,
+  engines = [],
+  defaultEngine = '',
   initial,
   restored,
   onApply,
@@ -80,6 +83,10 @@ export function ProjectBrief({
 }: {
   templates: BriefTemplate[];
   presets: HarnessPreset[];
+  /** AI 초안 작성에 쓸 수 있는 엔진 */
+  engines?: EngineInfo[];
+  /** 처음 골라 둘 엔진(지금 쓰는 엔진) */
+  defaultEngine?: string;
   /** 지금 적용돼 있는 브리프, 또는 지난번에 쓴 것 */
   initial: ProjectBriefValue | null;
   /** `initial` 이 지난번에 쓴 것을 불러온 것인지 */
@@ -91,6 +98,35 @@ export function ProjectBrief({
 }) {
   const [value, setValue] = useState<ProjectBriefValue>(() => initial ?? emptyBrief());
   const [withHarness, setWithHarness] = useState(true);
+  const usable = engines.filter((e) => e.available);
+  const [draftEngine, setDraftEngine] = useState(() => usable.find((e) => e.id === defaultEngine)?.id ?? usable[0]?.id ?? '');
+  const [drafting, setDrafting] = useState(false);
+  const [draftNote, setDraftNote] = useState<{ ok: boolean; text: string } | null>(null);
+  // 엔진이 고른 하네스 프리셋. 언어 템플릿을 고르지 않았을 때 쓴다.
+  const [aiHarness, setAiHarness] = useState<string | null>(null);
+
+  /** 한 줄 요약을 엔진에게 보내 나머지 칸의 초안을 받는다. 사용자가 고친 칸은 그대로 두고 근거로만 넘긴다. */
+  const draftWithAi = async () => {
+    if (!draftEngine || !value.summary.trim()) return;
+    setDrafting(true);
+    setDraftNote(null);
+    const keep = value.edited.filter((e): e is BriefField => e !== 'summary');
+    try {
+      const out = await api.draftBrief({ engine: draftEngine, summary: value.summary, ...value.fields, keep });
+      setValue((v) => {
+        const fields = { ...v.fields };
+        for (const f of FIELDS) if (!v.edited.includes(f.id)) fields[f.id] = out.sections[f.id];
+        return { ...v, fields };
+      });
+      setAiHarness(out.harness);
+      const kept = keep.length > 0 ? ` 직접 고친 ${keep.length}개 칸은 그대로 두었습니다.` : '';
+      setDraftNote({ ok: true, text: `AI 가 초안을 썼습니다. 읽고 고친 뒤 적용하세요.${kept}` });
+    } catch (e) {
+      setDraftNote({ ok: false, text: `초안을 받지 못했습니다: ${(e as Error).message}` });
+    } finally {
+      setDrafting(false);
+    }
+  };
   const dialog = useDialog<HTMLDivElement>(onClose);
 
   const pick = (kind: Kind, id: string) => templates.find((t) => t.kind === kind && t.id === id) ?? null;
@@ -124,7 +160,7 @@ export function ProjectBrief({
       edited: v.edited.filter((e) => e !== field),
     }));
 
-  const harnessId = pick('language', value.picks.language)?.harness ?? null;
+  const harnessId = pick('language', value.picks.language)?.harness ?? aiHarness;
   const harness = presets.find((p) => p.id === harnessId) ?? null;
   const length = assembleBrief(value).length;
   const tooLong = length > LIMIT;
@@ -137,7 +173,7 @@ export function ProjectBrief({
           <div>
             <h2>프로젝트 설정</h2>
             <p>
-              업종·아키텍처·언어를 고르면 PRD, design stack, 아키텍처, 코딩 규칙의 초안이 채워집니다. 고쳐 쓴 뒤 적용하면 SOP 의 목표와 대화의 프로젝트 브리프로 전달됩니다.
+              업종·아키텍처·언어를 고르면 PRD, design stack, 아키텍처, 코딩 규칙의 초안이 채워집니다. 한 줄 요약만 적고 "AI 로 나머지 채우기"를 누르면 AI 가 요약의 의도를 읽어 초안을 씁니다. 고쳐 쓴 뒤 적용하면 SOP 의 목표와 대화의 프로젝트 브리프로 전달됩니다.
             </p>
           </div>
           <button className="btn btn-ghost" onClick={onClose} aria-label="닫기">
@@ -184,8 +220,39 @@ export function ProjectBrief({
                 onChange={(e) => edit('summary', e.target.value)}
                 placeholder="무엇을 만드는지 한 문장으로. 예: 사내 신청·승인 업무 도구 MVP"
                 aria-label="한 줄 요약"
+                disabled={drafting}
               />
             </label>
+            <div className="brief-ai">
+              <select
+                className="select"
+                value={draftEngine}
+                onChange={(e) => setDraftEngine(e.target.value)}
+                disabled={drafting || usable.length === 0}
+                aria-label="초안을 쓸 AI 엔진"
+              >
+                {usable.length === 0 && <option value="">설치된 AI 엔진 없음</option>}
+                {usable.map((e) => (
+                  <option key={e.id} value={e.id}>
+                    {e.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void draftWithAi()}
+                disabled={drafting || !draftEngine || !value.summary.trim()}
+                title={
+                  !value.summary.trim()
+                    ? '한 줄 요약을 먼저 적으세요.'
+                    : '한 줄 요약의 의도를 읽어 PRD, 스택, 구조, 코딩 규칙 초안을 AI 가 씁니다. 직접 고친 칸은 그대로 두고 근거로만 씁니다.'
+                }
+              >
+                {drafting ? 'AI 가 쓰는 중…' : 'AI 로 나머지 채우기'}
+              </button>
+              {draftNote && <small className={draftNote.ok ? 'msg-dim' : 'msg-bad'}>{draftNote.text}</small>}
+            </div>
             {FIELDS.map((f) => (
               <div key={f.id} className="field">
                 <span className="brief-label">
@@ -201,6 +268,7 @@ export function ProjectBrief({
                   value={value.fields[f.id]}
                   onChange={(e) => edit(f.id, e.target.value)}
                   placeholder={f.hint}
+                  readOnly={drafting}
                   aria-label={f.label}
                   rows={f.id === 'prd' ? 12 : 8}
                   spellCheck={false}

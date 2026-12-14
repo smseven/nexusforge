@@ -1157,6 +1157,50 @@ async fn insights_get(State(state): State<Shared>) -> Json<Value> {
 }
 
 #[derive(Deserialize)]
+struct BriefDraftRequest {
+    engine: String,
+    /// 엔진에서 쓸 모델. 없으면 CLI 의 기본 모델.
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(flatten)]
+    input: nexus_core::brief::DraftInput,
+}
+
+/// 한 줄 요약을 읽고 PRD·스택·아키텍처·코딩 규칙 초안을 엔진에게 받는다. 아무것도 저장하지 않는다.
+/// 엔진은 도구 없이 빈 폴더에서 실행되고, 사람이 화면에서 고친 뒤 적용해야 실행에 쓰인다.
+async fn brief_draft(State(state): State<Shared>, Json(req): Json<BriefDraftRequest>) -> Result<Json<Value>, ApiError> {
+    let root = state.cfg.root.clone();
+    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    if req.input.summary.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "한 줄 요약을 먼저 적으세요"));
+    }
+    let given = [&req.input.summary, &req.input.prd, &req.input.stack, &req.input.architecture, &req.input.convention];
+    too_long(&given.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"))?;
+    let spec = load_engines(&root)
+        .map_err(bad)?
+        .into_iter()
+        .find(|e| e.id == req.engine)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("엔진 '{}' 을(를) 찾을 수 없습니다", req.engine)))?
+        .with_model(req.model.as_deref())
+        .map_err(bad)?;
+    if !is_available(&spec) {
+        return Err(api_error(StatusCode::BAD_REQUEST, format!("'{}' CLI 가 설치돼 있지 않습니다", spec.id)));
+    }
+    let presets: Vec<nexus_core::brief::PresetChoice> = load_templates(&root)
+        .map_err(bad)?
+        .into_iter()
+        .map(|t| nexus_core::brief::PresetChoice { id: t.id, description: format!("{} — {}", t.name, t.description) })
+        .collect();
+    let engine_cwd = state.cfg.data.join("engine-cwd");
+    std::fs::create_dir_all(&engine_cwd).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let model = CliModel { spec, cwd: engine_cwd };
+    let draft = nexus_core::brief::draft(&model, &req.input, &presets)
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    Ok(Json(json!(draft)))
+}
+
+#[derive(Deserialize)]
 struct ProposeRequest {
     engine: String,
 }
@@ -1249,6 +1293,7 @@ pub fn router(cfg: AppConfig) -> Router {
     let state: Shared = Arc::new(AppState { cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()), sop_runs: Mutex::new(HashMap::new()), previews: tokio::sync::Mutex::new(HashMap::new()) });
     Router::new()
         .route("/api/bootstrap", get(bootstrap))
+        .route("/api/brief/draft", post(brief_draft))
         .route("/api/harness/detect", post(harness_detect))
         .route("/api/repo/inspect", post(repo_inspect))
         .route("/api/folders", post(list_folders))

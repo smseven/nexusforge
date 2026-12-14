@@ -1439,6 +1439,8 @@ export function Studio() {
         <ProjectBrief
           templates={boot.briefTemplates}
           presets={boot.harnessPresets}
+          engines={boot.engines}
+          defaultEngine={sopEngine || engineId}
           initial={brief ?? loadDraft()}
           restored={brief === null && loadDraft() !== null}
           onApply={applyBrief}

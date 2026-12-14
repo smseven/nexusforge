@@ -42,7 +42,8 @@
 - 내용 검색(`search.rs`, `search` 동작과 그 프롬프트 설명)을 바꿨으면 `node scripts/verify-search.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - 실행 설정 스냅샷이나 서버를 다시 시작한 뒤 이어 가는 경로(`snapshot.rs`, `Run::open`, `ChatSession::restore`, 서버의 `ensure_live`)를 바꿨으면 `node scripts/verify-restart.mjs` 로 실제 엔진 검증을 다시 돌린다. 화면 쪽은 `node scripts/verify-brief.mjs` 가 시뮬레이션 에이전트로 확인한다.
 - 미리보기(`preview.rs`, `sandbox::serve`, 미리보기 탭)를 바꿨으면 `crates/nexus-server/tests/api.rs` 의 미리보기 테스트를 돌리고, 서버를 띄워 미리보기 탭에서 시작·화면 표시·멈춤까지 확인한다. Docker 미리보기를 고쳤으면 Docker 를 켜고 확인한다.
-- 프로젝트 설정 화면이나 브리프 템플릿(`templates/brief`)을 바꿨으면 `node scripts/verify-brief.mjs` 를 돌린다. 엔진을 호출하지 않아 금방 끝난다.
+- 프로젝트 설정 화면이나 브리프 템플릿(`templates/brief`)을 바꿨으면 `node scripts/verify-brief.mjs` 를 돌린다. 엔진을 호출하지 않아 금방 끝난다. AI 초안(`brief::draft`, `POST /api/brief/draft`, "AI 로 나머지 채우기")을 바꿨으면 `node scripts/verify-brief-ai.mjs` 로 실제 엔진 검증을 다시 돌린다.
+- AI 초안은 화면의 칸만 채운다. 사람이 읽고 적용하기 전에는 실행에 쓰이지 않게 두고, 사용자가 고친 칸(`keep`)을 엔진의 답으로 덮어쓰는 경로를 만들지 않는다.
 - Claude Code 안에서 서버를 띄워 `claude` 엔진을 시험할 때는 `CLAUDECODE` 환경 변수를 지우고 띄운다(`env -u CLAUDECODE ...`).
 
 ## 이 PC 의 빌드 환경
