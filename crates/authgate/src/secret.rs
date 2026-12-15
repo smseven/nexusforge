@@ -22,6 +22,28 @@ impl Clock for SystemClock {
     }
 }
 
+/// 시험용 시계. 값을 직접 옮긴다.
+#[cfg(test)]
+pub(crate) struct TestClock(std::sync::atomic::AtomicU64);
+
+#[cfg(test)]
+impl TestClock {
+    pub(crate) fn new(at: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(at))
+    }
+
+    pub(crate) fn advance(&self, secs: u64) {
+        self.0.fetch_add(secs, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl Clock for TestClock {
+    fn now(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// 256비트 난수를 패딩 없는 base64url 로 적는다(43자).
 pub fn random_token() -> String {
     let bytes: [u8; 32] = rand::random();

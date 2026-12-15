@@ -1,0 +1,712 @@
+//! 계정: 비밀번호, TOTP, 잠금, 관리 함수.
+//!
+//! 비밀번호는 argon2id PHC 문자열로만 저장한다. TOTP 는 RFC 6238(SHA-1, 30초, 6자리)이고
+//! 앞뒤 한 칸을 받으며, 받은 시간 단계를 저장해 같은 코드를 두 번 받지 않는다.
+//! 로그인 실패 횟수와 잠금은 계정 id 기준으로 메모리에만 둔다.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::{anyhow, bail, Context, Result};
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+use argon2::Argon2;
+use hmac::{Hmac, KeyInit, Mac};
+use serde::Serialize;
+use sha1::Sha1;
+
+use crate::secret::{random_token, same, Clock};
+use crate::store::{Account, Ledger, Store};
+
+/// 비밀번호의 최소 글자 수.
+const MIN_PASSWORD_CHARS: usize = 12;
+/// 잠금까지의 연속 실패 횟수.
+const MAX_FAILURES: u32 = 5;
+/// 잠금 시간(초).
+const LOCK_SECS: u64 = 900;
+/// TOTP 한 칸의 길이(초).
+const TOTP_STEP_SECS: u64 = 30;
+/// 임시 비밀번호의 글자 수.
+const TEMPORARY_PASSWORD_CHARS: usize = 16;
+/// 실패 기록이 이만큼 쌓이면 잠기지 않은 기록을 버린다.
+const MAX_TRACKED_IDS: usize = 4096;
+
+/// 비밀번호를 맞힌 뒤 남은 단계.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginStep {
+    /// TOTP 코드를 받아야 한다.
+    NeedTotp,
+    /// 비밀번호 변경이나 TOTP 등록이 남았다.
+    NeedSetup,
+    /// 남은 단계가 없다. [`Accounts::check_password`] 는 돌려주지 않고, 로그인 절차를
+    /// 마친 쪽이 쓴다.
+    Done,
+}
+
+/// 로그인 실패. 아이디가 없을 때와 비밀번호가 틀릴 때는 같은 [`LoginError::Invalid`] 다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginError {
+    Invalid,
+    /// 이 시각(unix 초)까지 잠겼다.
+    Locked { until: u64 },
+    /// 비밀번호는 맞지만 비활성 계정이다.
+    Disabled,
+}
+
+/// 화면과 관리 목록에 보일 계정. 비밀값은 담지 않는다.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountView {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub role: String,
+    pub disabled: bool,
+    pub has_totp: bool,
+    pub last_login_at: Option<u64>,
+}
+
+impl From<&Account> for AccountView {
+    fn from(a: &Account) -> Self {
+        Self {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            email: a.email.clone(),
+            role: a.role.clone(),
+            disabled: a.disabled,
+            has_totp: a.totp_secret.is_some(),
+            last_login_at: a.last_login_at,
+        }
+    }
+}
+
+/// TOTP 등록을 시작할 때 보여 줄 값.
+#[derive(Debug, Clone)]
+pub struct TotpSetup {
+    /// base32 비밀키.
+    pub secret: String,
+    /// `otpauth://totp/...` 주소.
+    pub uri: String,
+}
+
+/// 계정 id 의 연속 실패와 잠금.
+#[derive(Default)]
+struct Failures {
+    count: u32,
+    until: u64,
+}
+
+/// 로그인 확인과 본인의 비밀번호·TOTP 변경.
+pub struct Accounts {
+    ledger: Arc<Ledger>,
+    clock: Arc<dyn Clock>,
+    failures: Mutex<HashMap<String, Failures>>,
+}
+
+impl Accounts {
+    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            ledger: Arc::new(Ledger::new(store)),
+            clock,
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 계정과 토큰 묶음을 고칠 때 함께 쥐는 저장소와 잠금.
+    pub fn ledger(&self) -> Arc<Ledger> {
+        self.ledger.clone()
+    }
+
+    /// 아이디와 비밀번호를 확인한다. 없는 아이디에도 argon2 검증을 한 번 한다.
+    pub fn check_password(&self, id: &str, password: &str) -> Result<LoginStep, LoginError> {
+        let now = self.clock.now();
+        self.ensure_unlocked(id, now)?;
+        let account = self.find(id);
+        let matched = match &account {
+            Some(a) => verify_password(&a.password_hash, password),
+            None => verify_password(dummy_hash(), password),
+        };
+        let Some(account) = account.filter(|_| matched) else {
+            return Err(self.fail(id, now));
+        };
+        if account.disabled {
+            return Err(LoginError::Disabled);
+        }
+        if account.must_change_password || account.totp_secret.is_none() {
+            Ok(LoginStep::NeedSetup)
+        } else {
+            Ok(LoginStep::NeedTotp)
+        }
+    }
+
+    /// TOTP 코드를 확인한다. 받으면 그 시간 단계와 로그인 시각을 저장한다.
+    pub fn check_totp(&self, id: &str, code: &str) -> Result<(), LoginError> {
+        let now = self.clock.now();
+        self.ensure_unlocked(id, now)?;
+        let _held = self.ledger.hold_accounts();
+        let mut all = self.ledger.store.accounts().map_err(|_| LoginError::Invalid)?;
+        let Some(account) = all.iter_mut().find(|a| a.id == id) else {
+            return Err(self.fail(id, now));
+        };
+        if account.disabled {
+            return Err(LoginError::Disabled);
+        }
+        let step = account
+            .totp_secret
+            .as_deref()
+            .and_then(|secret| matching_step(secret, code, now, account.totp_last_step));
+        let Some(step) = step else {
+            return Err(self.fail(id, now));
+        };
+        account.totp_last_step = step;
+        account.last_login_at = Some(now);
+        self.ledger.store.save_accounts(&all).map_err(|_| LoginError::Invalid)?;
+        self.succeed(id);
+        Ok(())
+    }
+
+    /// 비밀번호를 바꾸고 첫 로그인 표시를 지운다. 12자 미만이면 오류다.
+    pub fn change_password(&self, id: &str, new_password: &str) -> Result<()> {
+        if new_password.chars().count() < MIN_PASSWORD_CHARS {
+            bail!("비밀번호는 {MIN_PASSWORD_CHARS}자 이상이어야 한다");
+        }
+        let hash = hash_password(new_password)?;
+        self.edit(id, |account| {
+            if account.disabled {
+                bail!("비활성 계정이다: {id}");
+            }
+            account.password_hash = hash;
+            account.must_change_password = false;
+            Ok(())
+        })
+    }
+
+    /// 새 비밀키를 만든다. [`Accounts::confirm_totp`] 로 코드를 확인하기 전에는 저장하지 않는다.
+    pub fn begin_totp(&self, id: &str) -> Result<TotpSetup> {
+        if self.get(id).is_none() {
+            bail!("계정이 없거나 비활성이다: {id}");
+        }
+        let bytes: [u8; 20] = rand::random();
+        let secret = base32_encode(&bytes);
+        let uri = format!(
+            "otpauth://totp/{id}?secret={secret}&algorithm=SHA1&digits=6&period={TOTP_STEP_SECS}"
+        );
+        Ok(TotpSetup { secret, uri })
+    }
+
+    /// 비밀키로 만든 코드를 확인한 뒤 저장한다. 이때를 로그인한 때로 본다.
+    pub fn confirm_totp(&self, id: &str, secret: &str, code: &str) -> Result<()> {
+        if base32_decode(secret)?.len() < 16 {
+            bail!("TOTP 비밀키가 너무 짧다");
+        }
+        let now = self.clock.now();
+        self.edit(id, |account| {
+            if account.disabled {
+                bail!("비활성 계정이다: {id}");
+            }
+            let Some(step) = matching_step(secret, code, now, 0) else {
+                bail!("OTP 코드가 맞지 않는다");
+            };
+            account.totp_secret = Some(secret.to_string());
+            account.totp_last_step = step;
+            account.last_login_at = Some(now);
+            Ok(())
+        })?;
+        self.succeed(id);
+        Ok(())
+    }
+
+    /// 계정을 본다. 없거나 비활성이면 `None`.
+    pub fn get(&self, id: &str) -> Option<AccountView> {
+        self.find(id).filter(|a| !a.disabled).map(|a| AccountView::from(&a))
+    }
+
+    fn find(&self, id: &str) -> Option<Account> {
+        let all = self.ledger.store.accounts().ok()?;
+        all.into_iter().find(|a| a.id == id)
+    }
+
+    /// 계정 잠금을 쥔 채 계정 하나를 고쳐 저장한다. `change` 가 오류면 저장하지 않는다.
+    fn edit(&self, id: &str, change: impl FnOnce(&mut Account) -> Result<()>) -> Result<()> {
+        let _held = self.ledger.hold_accounts();
+        let mut all = self.ledger.store.accounts()?;
+        let account = all
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or_else(|| anyhow!("계정이 없다: {id}"))?;
+        change(account)?;
+        self.ledger.store.save_accounts(&all)
+    }
+
+    fn ensure_unlocked(&self, id: &str, now: u64) -> Result<(), LoginError> {
+        let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        match failures.get(id) {
+            Some(f) if f.until > now => Err(LoginError::Locked { until: f.until }),
+            _ => Ok(()),
+        }
+    }
+
+    /// 실패를 하나 센다. 5번째면 15분 잠그고 [`LoginError::Locked`] 를 돌려준다.
+    fn fail(&self, id: &str, now: u64) -> LoginError {
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if failures.len() >= MAX_TRACKED_IDS {
+            failures.retain(|_, f| f.until > now);
+        }
+        let entry = failures.entry(id.to_string()).or_default();
+        entry.count += 1;
+        if entry.count < MAX_FAILURES {
+            return LoginError::Invalid;
+        }
+        entry.count = 0;
+        entry.until = now + LOCK_SECS;
+        LoginError::Locked { until: entry.until }
+    }
+
+    fn succeed(&self, id: &str) {
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        failures.remove(id);
+    }
+}
+
+/// 관리자의 계정 관리. 임시 비밀번호는 돌려줄 뿐 어디에도 남기지 않는다.
+pub struct Admin {
+    accounts: Arc<Accounts>,
+    roles: Vec<String>,
+}
+
+impl Admin {
+    /// `roles` 는 계정에 줄 수 있는 역할 이름이다.
+    pub fn new(accounts: Arc<Accounts>, roles: Vec<String>) -> Self {
+        Self { accounts, roles }
+    }
+
+    /// 계정을 더하고 임시 비밀번호를 돌려준다. 첫 로그인에서 바꿔야 한다.
+    pub fn add_account(&self, id: &str, name: &str, email: &str, role: &str) -> Result<String> {
+        if !valid_id(id) {
+            bail!("계정 id 는 영문 소문자·숫자·`.`·`_`·`-` 2~32자여야 한다: {id:?}");
+        }
+        self.check_role(role)?;
+        let temporary = temporary_password();
+        let password_hash = hash_password(&temporary)?;
+        let ledger = &self.accounts.ledger;
+        let _held = ledger.hold_accounts();
+        let mut all = ledger.store.accounts()?;
+        if all.iter().any(|a| a.id == id) {
+            bail!("이미 있는 계정 id 다: {id}");
+        }
+        all.push(Account {
+            id: id.to_string(),
+            name: name.to_string(),
+            email: email.to_string(),
+            password_hash,
+            totp_secret: None,
+            totp_last_step: 0,
+            role: role.to_string(),
+            disabled: false,
+            must_change_password: true,
+            created_at: self.accounts.clock.now(),
+            last_login_at: None,
+        });
+        ledger.store.save_accounts(&all)?;
+        Ok(temporary)
+    }
+
+    /// 임시 비밀번호로 바꾸고 그 계정의 토큰 묶음을 모두 지운다.
+    pub fn reset_password(&self, id: &str) -> Result<String> {
+        let temporary = temporary_password();
+        let password_hash = hash_password(&temporary)?;
+        self.edit_dropping_grants(id, true, |account| {
+            account.password_hash = password_hash;
+            account.must_change_password = true;
+        })?;
+        Ok(temporary)
+    }
+
+    /// TOTP 를 지운다. 다음 로그인에서 다시 등록한다.
+    pub fn reset_totp(&self, id: &str) -> Result<()> {
+        self.accounts.edit(id, |account| {
+            account.totp_secret = None;
+            account.totp_last_step = 0;
+            Ok(())
+        })
+    }
+
+    /// 비활성으로 바꾸면 그 계정의 토큰 묶음을 모두 지운다.
+    pub fn set_disabled(&self, id: &str, disabled: bool) -> Result<()> {
+        self.edit_dropping_grants(id, disabled, |account| account.disabled = disabled)
+    }
+
+    pub fn set_role(&self, id: &str, role: &str) -> Result<()> {
+        self.check_role(role)?;
+        self.accounts.edit(id, |account| {
+            account.role = role.to_string();
+            Ok(())
+        })
+    }
+
+    /// 비활성 계정을 포함한 모든 계정.
+    pub fn accounts(&self) -> Result<Vec<AccountView>> {
+        let all = self.accounts.ledger.store.accounts()?;
+        Ok(all.iter().map(AccountView::from).collect())
+    }
+
+    fn check_role(&self, role: &str) -> Result<()> {
+        if !self.roles.iter().any(|r| r == role) {
+            bail!("없는 역할이다: {role:?}");
+        }
+        Ok(())
+    }
+
+    /// 계정을 고친 뒤 `drop_grants` 면 그 계정의 토큰 묶음을 지운다. 두 잠금을 계정 → 토큰
+    /// 묶음 순서로 끝까지 쥔다.
+    fn edit_dropping_grants(
+        &self,
+        id: &str,
+        drop_grants: bool,
+        change: impl FnOnce(&mut Account),
+    ) -> Result<()> {
+        let ledger = &self.accounts.ledger;
+        let _accounts = ledger.hold_accounts();
+        let mut all = ledger.store.accounts()?;
+        let account = all
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or_else(|| anyhow!("계정이 없다: {id}"))?;
+        change(account);
+        let _grants = ledger.hold_grants();
+        ledger.store.save_accounts(&all)?;
+        if drop_grants {
+            let mut grants = ledger.store.grants()?;
+            grants.retain(|g| g.account_id != id);
+            ledger.store.save_grants(&grants)?;
+        }
+        Ok(())
+    }
+}
+
+/// RFC 6238 TOTP 코드(SHA-1, 6자리). `step` 은 unix 초를 30으로 나눈 값이다.
+pub fn totp_code(secret_base32: &str, step: u64) -> Result<String> {
+    let key = base32_decode(secret_base32)?;
+    let mut mac =
+        Hmac::<Sha1>::new_from_slice(&key).map_err(|e| anyhow!("TOTP 키를 쓰지 못했다: {e}"))?;
+    mac.update(&step.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = usize::from(digest[digest.len() - 1] & 0x0f);
+    let value = u32::from_be_bytes([
+        digest[offset] & 0x7f,
+        digest[offset + 1],
+        digest[offset + 2],
+        digest[offset + 3],
+    ]);
+    Ok(format!("{:06}", value % 1_000_000))
+}
+
+/// `code`(공백은 무시)가 지금의 앞·지금·뒤 칸 중 `after` 보다 뒤인 칸의 코드면 그 칸을 돌려준다.
+fn matching_step(secret: &str, code: &str, now: u64, after: u64) -> Option<u64> {
+    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let current = now / TOTP_STEP_SECS;
+    [current.saturating_sub(1), current, current + 1]
+        .into_iter()
+        .filter(|step| *step > after)
+        .find(|step| totp_code(secret, *step).is_ok_and(|expected| same(&expected, &code)))
+}
+
+/// `[a-z0-9._-]{2,32}`.
+fn valid_id(id: &str) -> bool {
+    (2..=32).contains(&id.len())
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+fn temporary_password() -> String {
+    random_token()[..TEMPORARY_PASSWORD_CHARS].to_string()
+}
+
+/// argon2id 기본 매개변수. 이 크레이트의 단위 테스트에서만 가볍게 줄인다.
+fn hasher() -> Argon2<'static> {
+    #[cfg(not(test))]
+    {
+        Argon2::default()
+    }
+    #[cfg(test)]
+    {
+        Argon2::from(argon2::Params::new(1024, 1, 1, None).expect("시험용 argon2 매개변수"))
+    }
+}
+
+fn hash_password(password: &str) -> Result<String> {
+    hasher()
+        .hash_password(password.as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|e| anyhow!("비밀번호를 해시하지 못했다: {e}"))
+}
+
+fn verify_password(hash: &str, password: &str) -> bool {
+    PasswordVerifier::<str>::verify_password(&hasher(), password.as_bytes(), hash).is_ok()
+}
+
+/// 없는 아이디에도 같은 시간을 쓰려고 검증하는 고정 해시. 처음 쓸 때 한 번 만든다.
+fn dummy_hash() -> &'static str {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY.get_or_init(|| hash_password(&random_token()).unwrap_or_default())
+}
+
+const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// RFC 4648 base32, 패딩 없이.
+fn base32_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for &byte in bytes {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(char::from(BASE32[((buffer >> bits) & 31) as usize]));
+        }
+    }
+    if bits > 0 {
+        out.push(char::from(BASE32[((buffer << (5 - bits)) & 31) as usize]));
+    }
+    out
+}
+
+/// RFC 4648 base32. 소문자와 끝의 `=` 도 받는다.
+fn base32_decode(text: &str) -> Result<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    if text.is_empty() {
+        bail!("TOTP 비밀키가 비었다");
+    }
+    let mut out = Vec::new();
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let value = BASE32
+            .iter()
+            .position(|&b| b == c.to_ascii_uppercase())
+            .context("TOTP 비밀키가 base32 가 아니다")?;
+        buffer = (buffer << 5) | value as u32;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::TestClock;
+    use crate::store::{FileStore, Grant, Store};
+
+    const RFC_SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    const START: u64 = 1_000_000_020;
+    const NEW_PASSWORD: &str = "correct horse battery";
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        store: Arc<FileStore>,
+        clock: Arc<TestClock>,
+        accounts: Arc<Accounts>,
+        admin: Admin,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileStore::new(dir.path()).unwrap());
+        let clock = Arc::new(TestClock::new(START));
+        let accounts = Arc::new(Accounts::new(store.clone(), clock.clone()));
+        let admin = Admin::new(accounts.clone(), vec!["member".into(), "viewer".into()]);
+        Fixture { _dir: dir, store, clock, accounts, admin }
+    }
+
+    impl Fixture {
+        fn step(&self) -> u64 {
+            self.clock.now() / 30
+        }
+
+        /// 비밀번호를 바꾸고 TOTP 를 등록한 계정을 만들고 비밀키를 돌려준다.
+        fn ready(&self, id: &str) -> String {
+            self.admin.add_account(id, "이름", "a@h.example", "member").unwrap();
+            self.accounts.change_password(id, NEW_PASSWORD).unwrap();
+            let setup = self.accounts.begin_totp(id).unwrap();
+            let code = totp_code(&setup.secret, self.step()).unwrap();
+            self.accounts.confirm_totp(id, &setup.secret, &code).unwrap();
+            setup.secret
+        }
+    }
+
+    fn grant(id: &str, account_id: &str) -> Grant {
+        Grant {
+            grant_id: id.into(),
+            family_id: id.into(),
+            account_id: account_id.into(),
+            client_id: "c1".into(),
+            scopes: vec!["demo:read".into()],
+            access_hash: "aa".into(),
+            access_expires: 100,
+            refresh_hash: "bb".into(),
+            refresh_expires: 200,
+            created_at: 1,
+            last_used_at: 1,
+        }
+    }
+
+    #[test]
+    fn totp_matches_rfc6238_vectors() {
+        assert_eq!(totp_code(RFC_SECRET, 59 / 30).unwrap(), "287082");
+        assert_eq!(totp_code(RFC_SECRET, 1_111_111_109 / 30).unwrap(), "081804");
+    }
+
+    #[test]
+    fn totp_accepts_neighbor_steps_and_spaces_and_rejects_replay() {
+        let f = fixture();
+        let secret = f.ready("kim");
+        f.clock.advance(300);
+        let s = f.step();
+        let code = |step: u64| totp_code(&secret, step).unwrap();
+
+        assert_eq!(f.accounts.check_totp("kim", &code(s - 1)), Ok(()));
+        assert_eq!(f.accounts.check_totp("kim", &code(s)), Ok(()));
+        assert_eq!(f.accounts.check_totp("kim", &code(s + 1)), Ok(()));
+        assert_eq!(f.accounts.check_totp("kim", &code(s + 1)), Err(LoginError::Invalid));
+
+        f.clock.advance(90);
+        let s = f.step();
+        assert_eq!(f.accounts.check_totp("kim", &code(s - 2)), Err(LoginError::Invalid));
+        assert_eq!(f.accounts.check_totp("kim", &code(s + 2)), Err(LoginError::Invalid));
+        let current = code(s);
+        let spaced = format!(" {} {} ", &current[..3], &current[3..]);
+        assert_eq!(f.accounts.check_totp("kim", &spaced), Ok(()));
+        assert_eq!(f.accounts.check_totp("kim", &current), Err(LoginError::Invalid));
+    }
+
+    #[test]
+    fn first_login_requires_setup() {
+        let f = fixture();
+        let temporary = f.admin.add_account("kim", "김", "kim@h.example", "member").unwrap();
+        assert_eq!(temporary.len(), 16);
+        assert_eq!(f.accounts.check_password("kim", &temporary), Ok(LoginStep::NeedSetup));
+
+        f.accounts.change_password("kim", NEW_PASSWORD).unwrap();
+        assert_eq!(f.accounts.check_password("kim", &temporary), Err(LoginError::Invalid));
+        assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), Ok(LoginStep::NeedSetup));
+
+        let setup = f.accounts.begin_totp("kim").unwrap();
+        assert_eq!(setup.secret.len(), 32);
+        assert!(setup.uri.starts_with("otpauth://totp/"));
+        assert!(setup.uri.contains(&format!("secret={}", setup.secret)));
+        assert!(!f.accounts.get("kim").unwrap().has_totp);
+
+        let wrong = totp_code(&setup.secret, f.step() + 5).unwrap();
+        assert!(f.accounts.confirm_totp("kim", &setup.secret, &wrong).is_err());
+        let code = totp_code(&setup.secret, f.step()).unwrap();
+        f.accounts.confirm_totp("kim", &setup.secret, &code).unwrap();
+        assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), Ok(LoginStep::NeedTotp));
+
+        let view = f.accounts.get("kim").unwrap();
+        assert!(view.has_totp);
+        assert_eq!(view.last_login_at, Some(START));
+        assert_eq!(f.accounts.check_totp("kim", &code), Err(LoginError::Invalid));
+    }
+
+    #[test]
+    fn five_failures_lock_for_fifteen_minutes() {
+        let f = fixture();
+        f.admin.add_account("kim", "김", "kim@h.example", "member").unwrap();
+        f.accounts.change_password("kim", NEW_PASSWORD).unwrap();
+
+        for _ in 0..4 {
+            let wrong = f.accounts.check_password("kim", "wrong password!");
+            assert_eq!(wrong, Err(LoginError::Invalid));
+        }
+        let locked = Err(LoginError::Locked { until: START + 900 });
+        assert_eq!(f.accounts.check_password("kim", "wrong password!"), locked);
+        assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), locked);
+        f.clock.advance(899);
+        assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), locked);
+        f.clock.advance(1);
+        assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), Ok(LoginStep::NeedSetup));
+    }
+
+    #[test]
+    fn unknown_and_wrong_look_the_same() {
+        let f = fixture();
+        f.ready("kim");
+        let unknown = f.accounts.check_password("ghost", NEW_PASSWORD);
+        let wrong = f.accounts.check_password("kim", "wrong password!");
+        assert_eq!(unknown, Err(LoginError::Invalid));
+        assert_eq!(unknown, wrong);
+        assert_eq!(f.accounts.check_totp("ghost", "123456"), Err(LoginError::Invalid));
+        assert!(f.accounts.get("ghost").is_none());
+    }
+
+    #[test]
+    fn short_passwords_are_refused() {
+        let f = fixture();
+        f.admin.add_account("kim", "김", "kim@h.example", "member").unwrap();
+        assert!(f.accounts.change_password("kim", &"a".repeat(11)).is_err());
+        assert!(f.accounts.change_password("kim", "가나다라마바사아자차카").is_err());
+        f.accounts.change_password("kim", &"a".repeat(12)).unwrap();
+        assert_eq!(f.accounts.check_password("kim", &"a".repeat(12)), Ok(LoginStep::NeedSetup));
+    }
+
+    #[test]
+    fn bad_ids_and_unknown_roles_are_refused() {
+        let f = fixture();
+        let long = "a".repeat(33);
+        for bad in ["a", "Kim", "a b", "김철수", "../x", "a/b", "", long.as_str()] {
+            assert!(f.admin.add_account(bad, "이름", "x@h.example", "member").is_err(), "{bad:?}");
+        }
+        assert!(f.admin.add_account("kim", "김", "kim@h.example", "admin").is_err());
+        f.admin.add_account("k.i-m_9", "김", "kim@h.example", "viewer").unwrap();
+        f.admin.add_account(&"b".repeat(32), "이름", "b@h.example", "member").unwrap();
+        assert!(f.admin.set_role("k.i-m_9", "owner").is_err());
+        f.admin.set_role("k.i-m_9", "member").unwrap();
+        assert_eq!(f.accounts.get("k.i-m_9").unwrap().role, "member");
+        assert_eq!(f.admin.accounts().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn duplicate_id_is_refused() {
+        let f = fixture();
+        f.admin.add_account("kim", "김", "kim@h.example", "member").unwrap();
+        assert!(f.admin.add_account("kim", "김2", "kim2@h.example", "viewer").is_err());
+        let all = f.admin.accounts().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "김");
+    }
+
+    #[test]
+    fn disabling_drops_grants_and_hides_the_account() {
+        let f = fixture();
+        f.ready("kim");
+        f.ready("lee");
+        f.store
+            .save_grants(&[grant("g1", "kim"), grant("g2", "lee"), grant("g3", "kim")])
+            .unwrap();
+
+        f.admin.set_disabled("kim", true).unwrap();
+        let left: Vec<String> = f.store.grants().unwrap().into_iter().map(|g| g.grant_id).collect();
+        assert_eq!(left, ["g2"]);
+        assert!(f.accounts.get("kim").is_none());
+        assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), Err(LoginError::Disabled));
+        let listed = f.admin.accounts().unwrap();
+        assert!(listed.iter().any(|a| a.id == "kim" && a.disabled));
+
+        f.admin.set_disabled("kim", false).unwrap();
+        assert!(f.accounts.get("kim").is_some());
+
+        let temporary = f.admin.reset_password("lee").unwrap();
+        assert!(f.store.grants().unwrap().is_empty());
+        assert_eq!(f.accounts.check_password("lee", &temporary), Ok(LoginStep::NeedSetup));
+        assert_eq!(f.accounts.check_password("lee", NEW_PASSWORD), Err(LoginError::Invalid));
+
+        f.admin.reset_totp("kim").unwrap();
+        assert!(!f.accounts.get("kim").unwrap().has_totp);
+        assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), Ok(LoginStep::NeedSetup));
+    }
+}

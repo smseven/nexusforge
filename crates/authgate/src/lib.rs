@@ -1,5 +1,6 @@
 //! 어느 axum 앱에나 붙일 수 있는 계정·OAuth 2.1 인증 서버.
 
+pub mod accounts;
 pub mod secret;
 pub mod store;
 

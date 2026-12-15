@@ -6,7 +6,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -78,6 +78,43 @@ pub trait Store: Send + Sync {
     fn save_grants(&self, all: &[Grant]) -> Result<()>;
     /// 감사 기록을 한 줄 덧붙인다.
     fn audit(&self, entry: &AuditEntry) -> Result<()>;
+}
+
+/// 저장소와, 목록을 읽어 고친 뒤 다시 쓰는 동안 쥐는 목록별 잠금.
+///
+/// [`Store`] 는 목록을 통째로 읽고 쓰므로, 읽고-고치고-쓰는 동안 그 목록의 잠금을 쥐어야
+/// 동시에 고친 내용을 잃지 않는다. 둘 이상을 쥘 때는 계정 → 클라이언트 → 토큰 묶음 순서로 쥔다.
+pub struct Ledger {
+    pub store: Arc<dyn Store>,
+    accounts: Mutex<()>,
+    clients: Mutex<()>,
+    grants: Mutex<()>,
+}
+
+impl Ledger {
+    pub fn new(store: Arc<dyn Store>) -> Self {
+        Self {
+            store,
+            accounts: Mutex::new(()),
+            clients: Mutex::new(()),
+            grants: Mutex::new(()),
+        }
+    }
+
+    /// 계정 목록을 고치는 동안 쥔다.
+    pub fn hold_accounts(&self) -> MutexGuard<'_, ()> {
+        self.accounts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 클라이언트 목록을 고치는 동안 쥔다.
+    pub fn hold_clients(&self) -> MutexGuard<'_, ()> {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 토큰 묶음 목록을 고치는 동안 쥔다.
+    pub fn hold_grants(&self) -> MutexGuard<'_, ()> {
+        self.grants.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// 폴더 하나에 `accounts.json`, `clients.json`, `grants.json`, `audit.jsonl` 을 두는 저장소.
