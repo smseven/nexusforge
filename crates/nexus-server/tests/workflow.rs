@@ -193,6 +193,36 @@ async fn shutdown_leaves_running_work_resumable() {
 }
 
 #[tokio::test]
+async fn shutdown_stops_preview_servers() {
+    let app = app("preview-shutdown");
+    let harness = "[sandbox]\nruntime = 'host'\n[preview]\ncommand = 'node server.js'\nready_timeout_ms = 20000\n";
+    let (code, started) = app.post("/api/runs", json!({ "sopId": "fullstack-feature", "goal": "미리보기", "harnessToml": harness })).await;
+    assert_eq!(code, StatusCode::OK, "{started}");
+    let id = started["runId"].as_str().unwrap().to_string();
+    app.until(&id, "approval.requested", 1).await;
+    let (_, files) = app.get(&format!("/api/runs/{id}/files")).await;
+    let workspace = PathBuf::from(files["workspace"].as_str().unwrap());
+    let server_js = "require('http').createServer((q, s) => s.end('ok')).listen(Number(process.env.PORT), process.env.HOST);\n";
+    std::fs::write(workspace.join("server.js"), server_js).unwrap();
+    let (code, info) = app.post(&format!("/api/runs/{id}/preview/start"), json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{info}");
+    let port = info["status"]["port"].as_u64().unwrap() as u16;
+    let mut up = false;
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(up, "미리보기 서버가 떠야 한다");
+    app.control.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "끄면 미리보기 서버도 끝난다");
+    assert!(app.get(&format!("/api/runs/{id}/preview")).await.1["status"].is_null(), "끈 미리보기는 목록에서 빠진다");
+}
+
+#[tokio::test]
 async fn attachments_are_refused_for_simulated_runs_before_a_run_is_created() {
     let app = app("attach");
     let body = json!({ "sopId": "fullstack-feature", "goal": "g", "attachments": [{ "name": "a.md", "data": "IyBh" }] });

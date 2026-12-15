@@ -33,8 +33,13 @@ impl Control {
         runs.values().filter(|run| run_busy(&self.0, run)).count()
     }
 
-    /// 진행 중인 일을 멈추고 띄워 둔 컨테이너를 정리한다. SOP 실행은 "멈춤"으로 남아 다음에 재개할 수 있다.
+    /// 진행 중인 일을 멈추고 미리보기 서버와 띄워 둔 컨테이너를 정리한다. SOP 실행은 "멈춤"으로 남아 다음에 재개할 수 있다.
     pub async fn shutdown(&self) {
+        // 미리보기 서버(그 아래 프로세스나 컨테이너 포함)는 서버가 끝나도 남을 수 있다. 먼저 모두 끝낸다.
+        let previews: Vec<_> = self.0.previews.lock().await.drain().map(|(_, server)| server).collect();
+        for server in previews {
+            server.stop().await;
+        }
         let runs = self.0.runs.lock().unwrap().clone();
         let chats = self.0.chats.lock().unwrap().clone();
         for (id, run) in &runs {
