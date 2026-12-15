@@ -104,6 +104,7 @@ Claude Code 안에서 서버를 띄워 `claude` 엔진을 쓸 때는 `CLAUDECODE
 | `GET /api/runs/{id}/changes` | 저장소를 연결한 실행에서 아직 커밋하지 않은 변경 파일과 diff, 그리고 새로 들어온 줄 가운데 시크릿으로 보이는 곳(`secrets`: 경로, 줄 번호, 종류. 값은 싣지 않는다). 저장소를 연결하지 않은 실행이면 400 |
 | `POST /api/runs/{id}/commit` | 확인한 변경을 결과 브랜치에 커밋. `{ message, tree, secretsReviewed? }`. `tree` 는 `changes` 가 돌려준 값이고, 그 뒤에 작업 폴더가 바뀌었거나 에이전트가 작업 중이면 409. 변경에 시크릿으로 보이는 값이 있는데 `secretsReviewed` 가 없어도 409 |
 | `POST /api/runs/{id}/delete` | 실행의 기록과 작업 폴더를 지운다. `{ discardChanges? }`. 진행 중이면 409. 저장소를 연결한 실행에 커밋하지 않은 변경이 있으면 `discardChanges` 없이는 409 와 함께 그 개수(`uncommitted`)를 돌려준다. 결과 브랜치는 지우지 않는다 |
+| `GET /api/runs/{id}/preview`, `POST /api/runs/{id}/preview/start`, `POST /api/runs/{id}/preview/stop` | 미리보기: 하네스의 `[preview]` 설정(`configured`, `command`, `runtime`)과 서버 상태(`status`: `state`, `url`, `port`, `exitCode`, `message`, `log`), 개발 서버 띄우기·멈추기. 실행 설정 스냅샷의 하네스를 쓴다. 스냅샷이 없거나 `[preview] command` 가 없으면 띄우기는 400 이다. 실행을 지우면 함께 멈춘다 |
 | `POST /api/chat`, `POST /api/chat/{id}/messages`, `POST /api/chat/{id}/stop` | 대화형 개발 세션 시작(`{ engine, harnessToml?, repoPath?, brief?, referencePath? }`. `referencePath` 는 참조 문서 폴더), 지시(`{ text, attachments?: [{ name, data }] }`, `data` 는 base64. 받을 수 없는 자료가 하나라도 있으면 400 이고 턴을 시작하지 않는다), 턴 중단. `brief` 는 대화 내내 프롬프트에 실리는 프로젝트 브리프 |
 | `POST /api/sandbox/status`, `POST /api/sandbox/pull` | 샌드박스 준비 상태 확인, 이미지 받기. 이미지가 `templates/images` 의 정의로 만드는 것이면 그 정의(`definition`), 만든 이미지가 지금 정의와 다른지(`outdated`), 진행 중인 이미지 만들기(`build`: 상태와 로그 마지막 줄들)도 알려 준다 |
 | `POST /api/sandbox/build` | 하네스의 이미지를 `templates/images` 의 정의로 만들기 시작한다. `{ harnessToml? }`. 바로 돌아오고 진행은 `status` 의 `build` 로 본다. 정의가 없는 이미지면 400, 이미 만드는 중이면 409 |
@@ -421,6 +422,25 @@ SOP 실행에서 **모바일 앱 원스톱 SOP** 를 고르면 PRD 부터 스토
   - 하네스가 바뀌거나, 제한 시간을 넘겼거나, 밖에서 사라진 컨테이너는 새로 띄운다. `sandbox.reuse_container = false` 로 명령마다 새로 띄우게 할 수 있다.
 - `runtime = "host"` 로 바꾸면 격리 없이 이 PC 에서 직접 실행된다.
 
+## 미리보기
+
+Studio 왼쪽 영역의 **미리보기** 탭에서 작업 폴더의 앱을 띄워 본다. 역할 그래프와 탭으로 오간다.
+
+- "미리보기 시작"을 누르면 하네스의 `[preview] command` 로 개발 서버를 띄우고, 응답하면 화면 안에 보여 준다. 사람이 누를 때만 뜨고, 에이전트는 띄우거나 멈출 수 없다.
+- `{port}` 는 하네스가 고른 빈 포트, `{host}` 는 들을 주소(이 PC: `127.0.0.1`, 컨테이너: `0.0.0.0`)로 바뀐다. 같은 값이 `PORT`·`HOST` 환경 변수로도 들어간다. 포트는 이 PC 의 127.0.0.1 에만 열린다.
+- 실행을 시작할 때 고정한 하네스(실행 설정 스냅샷)의 `[preview]` 를 쓴다. 고치면 새 대화나 실행부터 적용된다.
+- 에이전트가 파일을 고치면 화면을 다시 읽는다. 탭을 옮겨도 서버는 계속 돌고, "멈춤"이나 실행 삭제로 끝난다. Windows 에서는 NexusForge 가 갑자기 끝나도 미리보기 서버가 함께 끝난다(작업 객체).
+- 서버 출력은 화면의 "서버 출력"에서만 보이고, 실행 이벤트나 감사 로그에 남지 않는다.
+- `runtime = "docker"` 면 미리보기도 작업 폴더만 마운트한 컨테이너에서 돈다. 포트를 열어야 하므로 이 컨테이너만 `[preview] network`(기본 `bridge`)를 쓰고, 그래서 패키지를 받을 수 있다. `none`·`host`·`container:…` 는 쓸 수 없다.
+
+```toml
+[preview]
+command = "npm install --no-audit --no-fund && npx next dev -p {port} -H {host}"
+path = "/"                 # 처음 보여 줄 경로
+ready_timeout_ms = 180000  # 이 시간 안에 응답하지 않으면 멈춘다
+```
+
+프로젝트 `harness.toml` 과 Node 프리셋은 작업 폴더를 정적 파일로 보여 주는 `npx serve` 를, Next.js·FastAPI·Expo 프리셋은 각 스택의 개발 서버를 미리보기 명령으로 둔다. Rust·Spring Boot 프리셋에는 없다.
 ## 확장하는 법 (코드 수정 없음)
 
 - **새 AI 엔진**: `engines.toml` 에 `[[engine]]` 항목 추가. 프롬프트를 표준 입력으로 받아 답을 표준 출력으로 내는 CLI 면 된다.

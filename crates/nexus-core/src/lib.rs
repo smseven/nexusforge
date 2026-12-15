@@ -21,6 +21,7 @@ pub mod hooks;
 pub mod insights;
 pub mod memory;
 pub mod model;
+pub mod preview;
 pub mod provider;
 pub mod reference;
 pub mod repo;

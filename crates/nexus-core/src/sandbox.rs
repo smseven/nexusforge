@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::process::Command;
 
-use crate::config::{HarnessConfig, Runtime};
+use crate::config::{HarnessConfig, Preview, Runtime};
 use crate::hooks::{read_capped, run_shell, CommandOutput, OUTPUT_LIMIT};
 
 /// 컨테이너 안에서 작업공간이 보이는 경로
@@ -359,6 +359,235 @@ pub async fn exec(cfg: &HarnessConfig, command: &str, workspace: &Path) -> Comma
     }
 }
 
+/// 미리보기 명령의 `{port}`·`{host}` 를 채운다. 둘 다 하네스가 정한 값이라 셸 인자로 감싸지 않는다.
+pub fn fill_preview(command: &str, port: u16, host: &str) -> String {
+    command.replace("{port}", &port.to_string()).replace("{host}", host)
+}
+
+/// 미리보기 서버가 들을 주소. 컨테이너 안에서는 포트를 밖으로 내보내야 하므로 모든 주소에서 듣는다.
+pub fn preview_host(cfg: &HarnessConfig) -> &'static str {
+    match cfg.sandbox.runtime {
+        Runtime::Docker => "0.0.0.0",
+        Runtime::Host => "127.0.0.1",
+    }
+}
+
+/// 미리보기 컨테이너 실행 인자. 작업공간만 마운트하고, 포트는 이 PC 의 127.0.0.1 에만 연다.
+/// 제한 시간은 없다(사람이 멈추거나 실행을 지울 때까지 돈다).
+fn docker_serve_args(cfg: &HarnessConfig, preview: &Preview, name: &str, workspace: &Path, port: u16) -> Vec<String> {
+    let sb = &cfg.sandbox;
+    let command = fill_preview(&preview.command, port, CONTAINER_HOST);
+    vec![
+        "run".into(),
+        "--rm".into(),
+        "--pull".into(),
+        "never".into(),
+        "--name".into(),
+        name.into(),
+        "--label".into(),
+        PREVIEW_LABEL.into(),
+        "--network".into(),
+        preview.network.clone(),
+        "-p".into(),
+        format!("127.0.0.1:{port}:{port}"),
+        "--memory".into(),
+        format!("{}m", sb.memory_mb),
+        "--cpus".into(),
+        sb.cpus.to_string(),
+        "--pids-limit".into(),
+        "256".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--security-opt".into(),
+        "no-new-privileges".into(),
+        "--read-only".into(),
+        // 패키지 설치 캐시가 들어갈 만큼 둔다.
+        "--tmpfs".into(),
+        "/tmp:rw,size=1g".into(),
+        "-e".into(),
+        "HOME=/tmp".into(),
+        "-e".into(),
+        format!("PORT={port}"),
+        "-e".into(),
+        format!("HOST={CONTAINER_HOST}"),
+        "-e".into(),
+        "BROWSER=none".into(),
+        "-w".into(),
+        CONTAINER_WORKSPACE.into(),
+        "-v".into(),
+        format!("{}:{}", workspace.to_string_lossy(), CONTAINER_WORKSPACE),
+        sb.image.clone(),
+        "sh".into(),
+        "-c".into(),
+        command,
+    ]
+}
+
+const CONTAINER_HOST: &str = "0.0.0.0";
+/// 미리보기 컨테이너에 붙이는 표시. 남은 컨테이너를 사람이 docker ps --filter label=nexusforge.preview 로 찾을 수 있다.
+const PREVIEW_LABEL: &str = "nexusforge.preview=1";
+
+/// 사람이 띄운 미리보기 서버 프로세스. 버리면(drop) 그 아래 프로세스와 컨테이너까지 끝낸다.
+pub struct Service {
+    child: tokio::process::Child,
+    pid: Option<u32>,
+    container: Option<String>,
+    #[cfg(windows)]
+    _job: Option<job::Job>,
+}
+
+impl Service {
+    /// 표준 출력과 오류. 한 번만 꺼낼 수 있다.
+    pub fn take_output(&mut self) -> (Option<tokio::process::ChildStdout>, Option<tokio::process::ChildStderr>) {
+        (self.child.stdout.take(), self.child.stderr.take())
+    }
+
+    /// 끝났으면 종료 코드(신호로 끝났으면 None)를 돌려준다. 아직 돌고 있으면 None.
+    pub fn exited(&mut self) -> Option<Option<i32>> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(status.code()),
+            Ok(None) => None,
+            Err(_) => Some(None),
+        }
+    }
+
+    /// 프로세스와 그 아래 프로세스, 컨테이너까지 끝낸다.
+    pub async fn stop(mut self) {
+        if let Some(name) = self.container.take() {
+            let _ = docker().args(["rm", "-f", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+        }
+        crate::hooks::kill_tree(self.pid.take()).await;
+        let _ = self.child.kill().await;
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if let Some(name) = self.container.take() {
+            let mut c = std::process::Command::new("docker");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                c.creation_flags(0x0800_0000);
+            }
+            let _ = c.args(["rm", "-f", &name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+        if let Some(pid) = self.pid.take() {
+            crate::hooks::kill_tree_blocking(pid);
+        }
+    }
+}
+
+/// 미리보기 서버를 띄운다. 명령은 하네스의 `[preview] command` 뿐이며, 에이전트가 준 문자열은 쓰지 않는다.
+/// `exec` 와 같은 런타임 규칙을 따른다: Docker 를 쓸 수 없어도 이 PC 에서 실행하는 것으로 넘어가지 않는다.
+pub async fn serve(cfg: &HarnessConfig, workspace: &Path, port: u16) -> Result<Service, String> {
+    let preview = cfg.preview.as_ref().filter(|p| !p.command.trim().is_empty()).ok_or("하네스에 미리보기 명령([preview] command)이 없습니다")?;
+    let (mut command, container) = match cfg.sandbox.runtime {
+        Runtime::Docker => {
+            check_docker_values(cfg)?;
+            let network = preview.network.to_lowercase();
+            let bad = network.is_empty() || network.starts_with('-') || network.chars().any(|c| c.is_whitespace() || c.is_control());
+            if bad || network == "host" || network == "none" || network.starts_with("container:") {
+                return Err(format!(
+                    "preview.network = '{}' 는 쓸 수 없습니다. 미리보기 컨테이너는 포트를 열어야 하므로 격리된 네트워크(예: bridge)가 필요합니다",
+                    preview.network
+                ));
+            }
+            // 이 실행의 미리보기 컨테이너가 남아 있으면 먼저 지운다(서버가 갑자기 끝났던 경우).
+            let name = format!("nexus-preview-{}", container_suffix(workspace));
+            let _ = docker().args(["rm", "-f", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+            let mut c = docker();
+            c.args(docker_serve_args(cfg, preview, &name, workspace, port));
+            (c, Some(name))
+        }
+        Runtime::Host => {
+            let host = preview_host(cfg);
+            let mut c = crate::hooks::shell(&fill_preview(&preview.command, port, host));
+            crate::hooks::own_group(&mut c);
+            c.current_dir(workspace).env("PORT", port.to_string()).env("HOST", host).env("BROWSER", "none");
+            (c, None)
+        }
+    };
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| match container {
+            Some(_) => format!("Docker 를 실행하지 못했습니다: {e}"),
+            None => format!("미리보기 명령을 시작하지 못했습니다: {e}"),
+        })?;
+    let pid = child.id();
+    #[cfg(windows)]
+    let _job = job::Job::contain(&child);
+    Ok(Service {
+        child,
+        pid,
+        container,
+        #[cfg(windows)]
+        _job,
+    })
+}
+
+/// 작업공간 경로에서 컨테이너 이름에 붙일 짧은 식별자를 만든다(실행마다 다르고, 같은 실행이면 같다).
+fn container_suffix(workspace: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(workspace.to_string_lossy().as_bytes());
+    hex::encode(&digest[..6])
+}
+
+#[cfg(windows)]
+mod job {
+    //! Windows 작업 객체. 핸들이 닫히면(서버가 어떻게 끝나든) 안에 든 프로세스가 모두 끝난다.
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct Job(HANDLE);
+
+    // 핸들은 프로세스 전역 값이라 다른 스레드에서 닫아도 된다.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        pub fn contain(child: &tokio::process::Child) -> Option<Self> {
+            let process = child.raw_handle()?;
+            // SAFETY: 널 인자로 이름 없는 작업 객체를 만들고, 만든 핸들만 쓴다.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let job = Job(handle);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 || AssignProcessToJobObject(handle, process as HANDLE) == 0 {
+                    return None;
+                }
+                Some(job)
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: contain 에서 만든 핸들을 한 번만 닫는다.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SandboxStatus {
     pub runtime: Runtime,
@@ -506,6 +735,18 @@ mod tests {
         assert!(never_started(&out(1, "Error response from daemon: container abc is not running\n")));
         assert!(!never_started(&out(1, "tests failed\nNo such container\n")));
         assert!(!never_started(&out(0, "No such container")));
+    }
+
+    #[test]
+    fn preview_container_publishes_only_to_localhost_and_mounts_only_the_workspace() {
+        let cfg = HarnessConfig::parse("[sandbox]\nruntime = 'docker'\n[preview]\ncommand = 'npx next dev -p {port} -H {host}'\n").unwrap();
+        let preview = cfg.preview.clone().unwrap();
+        let args = docker_serve_args(&cfg, &preview, "nexus-preview-x", Path::new("D:/ws"), 5123);
+        let joined = args.join(" ");
+        assert!(joined.contains("-p 127.0.0.1:5123:5123"), "{joined}");
+        assert!(joined.contains("--network bridge") && joined.contains("--cap-drop ALL") && joined.contains("--read-only"));
+        assert_eq!(args.iter().filter(|a| *a == "-v").count(), 1, "마운트는 작업공간 하나뿐이어야 한다");
+        assert_eq!(args.last().unwrap(), "npx next dev -p 5123 -H 0.0.0.0");
     }
 
     #[test]

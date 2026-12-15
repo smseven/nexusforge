@@ -31,6 +31,7 @@ use nexus_core::images;
 use nexus_core::insights::{self, ProposalStore};
 use nexus_core::model::{EventBody, RunStatus};
 use nexus_core::repo::{self, RepoLink};
+use nexus_core::preview::PreviewServer;
 use nexus_core::provider::{AgentProvider, LlmProvider, SimulatedProvider};
 use nexus_core::reference;
 use nexus_core::sandbox;
@@ -69,6 +70,8 @@ struct AppState {
     builds: Mutex<HashMap<String, ImageBuild>>,
     /// 사람이 봐야 할 일을 알릴 곳(데스크톱 앱의 OS 알림). 웹 서버에는 없고, 브라우저가 스스로 알린다.
     notifier: Option<Notifier>,
+    /// 사람이 띄운 미리보기 서버. 실행마다 하나. 띄우는 동안 같은 실행의 미리보기를 또 띄우지 않게 잠근 채 띄운다.
+    previews: tokio::sync::Mutex<HashMap<String, Arc<PreviewServer>>>,
 }
 
 /// 지난 실행 목록에서 돌려주는 최대 개수(고정한 실행은 따로 더한다)
@@ -1045,6 +1048,55 @@ struct DeleteRequest {
 /// 실행의 기록과 작업 폴더를 지운다. 사람이 지난 실행 목록에서 요청했을 때만 부른다.
 /// 진행 중인 실행은 지우지 않는다. 저장소를 연결한 실행에 커밋하지 않은 변경이 있으면 `discardChanges` 없이는 지우지 않는다.
 /// 작업 폴더는 원본 저장소의 worktree 에서 떼어 내고, 결과 브랜치(`nexus/<실행 id>`)는 남긴다.
+/// 미리보기에 쓸 하네스: 실행을 시작할 때 고정한 설정이다. 스냅샷이 없는 실행이면 None.
+fn preview_harness(run: &Run) -> Option<HarnessConfig> {
+    RunSnapshot::load(run.dir()).ok().map(|s| s.settings.harness)
+}
+
+async fn preview_json(state: &Shared, id: &str, config: Option<&HarnessConfig>) -> Value {
+    let preview = config.and_then(|c| c.preview.as_ref()).filter(|p| !p.command.trim().is_empty());
+    let status = state.previews.lock().await.get(id).map(|p| p.status());
+    json!({
+        "configured": preview.is_some(),
+        "command": preview.map(|p| p.command.clone()),
+        "runtime": config.map(|c| c.sandbox.runtime),
+        "status": status,
+    })
+}
+
+/// 미리보기 설정과 서버 상태. 서버 출력의 끝부분도 함께 준다(화면에만 보여 주고 기록에 남기지 않는다).
+async fn preview_get(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    let config = preview_harness(&run);
+    Ok(Json(preview_json(&state, &id, config.as_ref()).await))
+}
+
+/// 사람이 누른 "미리보기 시작". 하네스의 `[preview] command` 를 그 실행의 런타임으로 띄운다.
+/// 이미 돌고 있으면 그대로 둔다.
+async fn preview_start(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    let config = preview_harness(&run)
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "실행 설정 스냅샷이 없는 실행은 미리볼 수 없습니다"))?;
+    {
+        let mut previews = state.previews.lock().await;
+        if !previews.get(&id).is_some_and(|p| p.is_running()) {
+            let server = PreviewServer::start(&config, &run.workspace()).await.map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+            previews.insert(id.clone(), server);
+        }
+    }
+    Ok(Json(preview_json(&state, &id, Some(&config)).await))
+}
+
+async fn preview_stop(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let run = find_run(&state, &id)?;
+    let server = state.previews.lock().await.get(&id).cloned();
+    if let Some(server) = server {
+        server.stop().await;
+    }
+    let config = preview_harness(&run);
+    Ok(Json(preview_json(&state, &id, config.as_ref()).await))
+}
+
 async fn run_delete(
     State(state): State<Shared>,
     Path(id): Path<String>,
@@ -1094,6 +1146,10 @@ async fn run_delete(
                 return Err(busy());
             }
         }
+    }
+    // 미리보기 서버가 작업 폴더의 파일을 잡고 있으면 지울 수 없다. 먼저 끝낸다.
+    if let Some(preview) = state.previews.lock().await.remove(&id) {
+        preview.stop().await;
     }
     // 작업 폴더를 마운트한 컨테이너가 남아 있으면 폴더를 지우지 못할 수 있다.
     sandbox::release(&run.workspace()).await;
@@ -1280,7 +1336,9 @@ pub fn build(cfg: AppConfig, notifier: Option<Notifier>) -> (Router, Control) {
     let studio = cfg.studio.clone();
     let state: Shared = Arc::new(AppState {
         notifier,
-        cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()), sop_runs: Mutex::new(HashMap::new()), builds: Mutex::new(HashMap::new()) });
+        cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()), sop_runs: Mutex::new(HashMap::new()), builds: Mutex::new(HashMap::new()),
+        previews: tokio::sync::Mutex::new(HashMap::new()),
+    });
     let control = Control(state.clone());
     let router = Router::new()
         .route("/api/bootstrap", get(bootstrap))
@@ -1321,6 +1379,9 @@ pub fn build(cfg: AppConfig, notifier: Option<Notifier>) -> (Router, Control) {
         .route("/api/engines/{id}/models", post(tools::model_add))
         .route("/api/engines/{id}/models/delete", post(tools::model_remove))
         .route("/api/stats", get(tools::stats_get))
+        .route("/api/runs/{id}/preview", get(preview_get))
+        .route("/api/runs/{id}/preview/start", post(preview_start))
+        .route("/api/runs/{id}/preview/stop", post(preview_stop))
         .route("/api/insights", get(insights_get))
         .route("/api/insights/propose", post(insights_propose))
         .route("/api/insights/proposals/{id}", post(insights_resolve))

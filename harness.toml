@@ -35,3 +35,9 @@ require_hooks_pass = true
 min_test_coverage = 80.0
 coverage_regex = 'all files\s*\|\s*([\d.]+)'
 max_self_heal_retries = 3
+
+# Studio 의 미리보기 탭에서 사람이 "미리보기 시작"을 누르면 띄우는 서버. {port}·{host} 는 하네스가 채운다.
+# 기본은 작업 폴더를 정적 파일로 보여 준다. 서버가 있는 앱이면 그 앱을 띄우는 명령으로 바꾼다(PORT·HOST 환경 변수 제공).
+# runtime = "docker" 이면 미리보기 컨테이너만 network(기본 bridge)를 쓴다. 포트는 이 PC 의 127.0.0.1 에만 열린다.
+[preview]
+command = "npx --yes serve@14 --no-clipboard --listen tcp://{host}:{port} ."

@@ -11,6 +11,7 @@ import type {
   Generated,
   InsightStats,
   MemoryEntry,
+  PreviewInfo,
   Proposal,
   ReferenceCheck,
   RepoChanges,
@@ -99,6 +100,11 @@ export const api = {
       referencePath,
       model,
     }),
+  /** 미리보기 설정과 서버 상태 */
+  preview: (runId: string) => request<PreviewInfo>(`/api/runs/${runId}/preview`),
+  /** 하네스의 [preview] 명령으로 개발 서버를 띄운다. 이미 돌고 있으면 그대로 둔다. */
+  startPreview: (runId: string) => request<PreviewInfo>(`/api/runs/${runId}/preview/start`, {}),
+  stopPreview: (runId: string) => request<PreviewInfo>(`/api/runs/${runId}/preview/stop`, {}),
   changes: (runId: string) => request<RepoChanges>(`/api/runs/${runId}/changes`),
   /** `secretsReviewed` 는 변경에 시크릿 경고가 있을 때, 사람이 확인하고 커밋하기로 했다는 표시다. */
   commit: (runId: string, message: string, tree: string, secretsReviewed = false) =>

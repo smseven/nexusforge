@@ -23,3 +23,7 @@ undoc = { version = "=0.31.0", default-features = false, features = ["docx", "xl
 unhwp = { version = "=0.25.0", default-features = false, features = ["hwp5", "hwpx"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+# 미리보기 서버를 작업 객체에 넣어, 서버가 갑자기 끝나도 그 아래 프로세스가 남지 않게 한다.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
