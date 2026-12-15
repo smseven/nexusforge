@@ -3,7 +3,9 @@
 pub mod accounts;
 pub mod http;
 pub mod oauth;
+pub mod pages;
 pub mod secret;
+mod session;
 pub mod store;
 
 use std::path::PathBuf;
@@ -11,6 +13,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 
 pub use http::{client_addr, Gate, Identity};
+pub use pages::{escape, Session};
 
 /// 앱이 인증 서버를 붙일 때 주는 설정.
 #[derive(Debug, Clone)]

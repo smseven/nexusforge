@@ -19,7 +19,7 @@ use crate::secret::{random_token, same, Clock};
 use crate::store::{Account, Ledger, Store};
 
 /// 비밀번호의 최소 글자 수.
-const MIN_PASSWORD_CHARS: usize = 12;
+pub const MIN_PASSWORD_CHARS: usize = 12;
 /// 잠금까지의 연속 실패 횟수.
 const MAX_FAILURES: u32 = 5;
 /// 잠금 시간(초).
@@ -62,6 +62,8 @@ pub struct AccountView {
     pub role: String,
     pub disabled: bool,
     pub has_totp: bool,
+    /// 다음 로그인에서 비밀번호를 바꿔야 한다(새 계정, 관리자가 재설정한 계정).
+    pub must_change_password: bool,
     pub last_login_at: Option<u64>,
 }
 
@@ -74,6 +76,7 @@ impl From<&Account> for AccountView {
             role: a.role.clone(),
             disabled: a.disabled,
             has_totp: a.totp_secret.is_some(),
+            must_change_password: a.must_change_password,
             last_login_at: a.last_login_at,
         }
     }
@@ -151,6 +154,8 @@ pub struct Accounts {
     ledger: Arc<Ledger>,
     clock: Arc<dyn Clock>,
     failures: Mutex<HashMap<String, Failures>>,
+    /// OTP 앱에 보일 발급자 이름. 비어 있으면 `otpauth://` 주소에 넣지 않는다.
+    issuer: String,
 }
 
 impl Accounts {
@@ -159,7 +164,14 @@ impl Accounts {
             ledger: Arc::new(Ledger::new(store)),
             clock,
             failures: Mutex::new(HashMap::new()),
+            issuer: String::new(),
         }
+    }
+
+    /// `otpauth://` 주소의 발급자(OTP 앱에 보일 이름)를 정한다.
+    pub fn with_issuer(mut self, issuer: &str) -> Self {
+        self.issuer = issuer.to_string();
+        self
     }
 
     /// 계정과 토큰 묶음을 고칠 때 함께 쥐는 저장소와 잠금.
@@ -238,8 +250,14 @@ impl Accounts {
         }
         let bytes: [u8; 20] = rand::random();
         let secret = base32_encode(&bytes);
+        let (label, issuer) = if self.issuer.is_empty() {
+            (percent_encode(id), String::new())
+        } else {
+            let issuer = percent_encode(&self.issuer);
+            (format!("{issuer}:{}", percent_encode(id)), format!("&issuer={issuer}"))
+        };
         let uri = format!(
-            "otpauth://totp/{id}?secret={secret}&algorithm=SHA1&digits=6&period={TOTP_STEP_SECS}"
+            "otpauth://totp/{label}?secret={secret}{issuer}&algorithm=SHA1&digits=6&period={TOTP_STEP_SECS}"
         );
         Ok(TotpSetup { secret, uri })
     }
@@ -485,6 +503,19 @@ fn valid_id(id: &str) -> bool {
         })
 }
 
+/// RFC 3986 의 unreserved 글자 말고는 모두 `%XX` 로 적는다.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn temporary_password() -> String {
     random_token()[..TEMPORARY_PASSWORD_CHARS].to_string()
 }
@@ -676,6 +707,22 @@ mod tests {
         assert!(view.has_totp);
         assert_eq!(view.last_login_at, Some(START));
         assert_eq!(f.accounts.check_totp("kim", &code), Err(LoginError::Invalid));
+    }
+
+    #[test]
+    fn totp_uri_carries_the_issuer() {
+        let f = fixture();
+        f.admin.add_account("kim", "김", "kim@h.example", "member").unwrap();
+        let plain = f.accounts.begin_totp("kim").unwrap();
+        assert!(plain.uri.starts_with("otpauth://totp/kim?secret="), "{}", plain.uri);
+        assert!(!plain.uri.contains("issuer="));
+
+        let named = Accounts::new(f.store.clone(), f.clock.clone()).with_issuer("데모 앱");
+        let setup = named.begin_totp("kim").unwrap();
+        let issuer = "%EB%8D%B0%EB%AA%A8%20%EC%95%B1";
+        assert!(setup.uri.starts_with(&format!("otpauth://totp/{issuer}:kim?")), "{}", setup.uri);
+        assert!(setup.uri.contains(&format!("&issuer={issuer}&")), "{}", setup.uri);
+        assert!(setup.uri.contains(&format!("secret={}", setup.secret)));
     }
 
     #[test]

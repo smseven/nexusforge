@@ -1,6 +1,7 @@
 //! HTTP 면: 메타데이터, 등록·토큰·폐기 엔드포인트, bearer 검사, 공개 주소 경계.
 //!
-//! [`Gate::router`] 는 기계가 부르는 엔드포인트를, [`Gate::protect`] 는 bearer 검사를,
+//! [`Gate::router`] 는 기계가 부르는 엔드포인트와 브라우저 페이지([`crate::pages`])를,
+//! [`Gate::protect`] 는 bearer 검사를,
 //! [`Gate::host_guard`] 는 공개 주소의 경계(`Host`, `Origin`, 본문 한도, 보안 헤더)를 맡는다.
 //! 토큰·코드·verifier 는 토큰 응답 본문 말고는 어디에도 싣지 않는다. CORS 헤더는 내지 않는다.
 
@@ -23,6 +24,8 @@ use serde_json::{json, Value};
 
 use crate::accounts::{Accounts, Admin};
 use crate::oauth::{OAuth, OAuthError};
+use crate::pages;
+use crate::session::Sessions;
 use crate::secret::{Clock, SystemClock};
 use crate::store::{FileStore, Store};
 use crate::Config;
@@ -31,6 +34,8 @@ use crate::Config;
 const BODY_LIMIT: usize = 1 << 20;
 /// 접속 주소 하나가 1분에 토큰·폐기 엔드포인트를 부를 수 있는 횟수.
 const TOKEN_REQUESTS_PER_MINUTE: usize = 60;
+/// 접속 주소 하나가 1분에 로그인(비밀번호, TOTP)을 시도할 수 있는 횟수.
+const LOGIN_ATTEMPTS_PER_MINUTE: usize = 10;
 
 /// 인증 서버 하나. 복제해도 같은 상태를 가리킨다.
 #[derive(Clone)]
@@ -43,6 +48,10 @@ struct Inner {
     oauth: Arc<OAuth>,
     /// 접속 주소 → 지난 1분 동안 토큰·폐기 엔드포인트를 부른 시각.
     token_hits: Mutex<HashMap<String, Vec<u64>>>,
+    /// 접속 주소 → 지난 1분 동안 로그인을 시도한 시각.
+    login_hits: Mutex<HashMap<String, Vec<u64>>>,
+    /// 브라우저 세션. 메모리에만 둔다.
+    sessions: Sessions,
 }
 
 /// bearer 검사를 통과한 호출자. [`Gate::protect`] 가 요청의 extensions 에 넣는다.
@@ -78,7 +87,7 @@ impl Gate {
         clock: Arc<dyn Clock>,
     ) -> Result<Gate> {
         config.validate()?;
-        let accounts = Arc::new(Accounts::new(store, clock.clone()));
+        let accounts = Arc::new(Accounts::new(store, clock.clone()).with_issuer(&config.app_name));
         let oauth = Arc::new(OAuth::new(accounts.ledger(), clock.clone(), config.clone()));
         Ok(Gate(Arc::new(Inner {
             config,
@@ -86,21 +95,25 @@ impl Gate {
             accounts,
             oauth,
             token_hits: Mutex::new(HashMap::new()),
+            login_hits: Mutex::new(HashMap::new()),
+            sessions: Sessions::default(),
         })))
     }
 
-    /// 메타데이터(RFC 8414, RFC 9728)와 `/oauth/register`, `/oauth/token`, `/oauth/revoke`.
+    /// 메타데이터(RFC 8414, RFC 9728), `/oauth/register`, `/oauth/token`, `/oauth/revoke` 와
+    /// 브라우저 페이지(`/login`, `/login/totp`, `/account`, `/logout`, `/oauth/authorize`,
+    /// `/authgate.css`).
     pub fn router(&self) -> Router {
         let resource_metadata =
             format!("/.well-known/oauth-protected-resource{}", self.0.config.resource_path);
-        Router::new()
+        let machine = Router::new()
             .route("/.well-known/oauth-authorization-server", get(server_metadata))
             .route("/.well-known/oauth-protected-resource", get(resource_metadata_doc))
             .route(&resource_metadata, get(resource_metadata_doc))
             .route("/oauth/register", post(register))
             .route("/oauth/token", post(token))
-            .route("/oauth/revoke", post(revoke))
-            .with_state(self.clone())
+            .route("/oauth/revoke", post(revoke));
+        pages::routes(machine).with_state(self.clone())
     }
 
     /// `inner` 의 모든 요청에 유효한 bearer 토큰을 요구하고, 통과하면 [`Identity`] 를
@@ -138,6 +151,10 @@ impl Gate {
         &self.0.clock
     }
 
+    pub(crate) fn sessions(&self) -> &Sessions {
+        &self.0.sessions
+    }
+
     /// 요청의 접속 주소. 소켓 주소는 `ConnectInfo<SocketAddr>` 가 있을 때만 안다.
     pub(crate) fn addr_of(&self, headers: &HeaderMap, extensions: &Extensions) -> String {
         let socket = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
@@ -146,14 +163,24 @@ impl Gate {
 
     /// 토큰·폐기 엔드포인트의 접속 주소별 한도를 하나 쓴다. 넘었으면 거짓.
     fn allow_token_request(&self, addr: &str) -> bool {
+        self.within_limit(&self.0.token_hits, addr, TOKEN_REQUESTS_PER_MINUTE)
+    }
+
+    /// 로그인 시도의 접속 주소별 한도를 하나 쓴다. 넘었으면 거짓.
+    pub(crate) fn allow_login_attempt(&self, addr: &str) -> bool {
+        self.within_limit(&self.0.login_hits, addr, LOGIN_ATTEMPTS_PER_MINUTE)
+    }
+
+    /// 지난 1분 동안 `addr` 가 `limit` 번 미만 썼으면 한 번을 쓰고 참.
+    fn within_limit(&self, hits: &Mutex<HashMap<String, Vec<u64>>>, addr: &str, limit: usize) -> bool {
         let now = self.clock().now();
-        let mut hits = self.0.token_hits.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hits = hits.lock().unwrap_or_else(|e| e.into_inner());
         hits.retain(|_, times| {
             times.retain(|t| now.saturating_sub(*t) < 60);
             !times.is_empty()
         });
         let times = hits.entry(addr.to_string()).or_default();
-        if times.len() >= TOKEN_REQUESTS_PER_MINUTE {
+        if times.len() >= limit {
             return false;
         }
         times.push(now);
@@ -210,7 +237,7 @@ pub fn client_addr(headers: &HeaderMap, socket: Option<SocketAddr>, trusted_prox
 }
 
 /// 동기 저장소 일을 블로킹 스레드에서 한다. 스레드가 죽었으면 `None`.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tokio::task::spawn_blocking(work).await.ok()
 }
 
