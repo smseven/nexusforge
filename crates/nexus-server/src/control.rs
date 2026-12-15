@@ -33,8 +33,24 @@ impl Control {
         runs.values().filter(|run| run_busy(&self.0, run)).count()
     }
 
-    /// 진행 중인 일을 멈추고 미리보기 서버와 띄워 둔 컨테이너를 정리한다. SOP 실행은 "멈춤"으로 남아 다음에 재개할 수 있다.
+    /// 원격 창구의 인증 서버. 열려 있지 않으면 None. 관리 화면과 시험이 계정·연결을 다루는 데 쓴다.
+    pub fn remote_gate(&self) -> Option<authgate::Gate> {
+        self.0.remote.as_ref().map(|remote| remote.gate.clone())
+    }
+
+    /// `shutdown` 이 불리면 끝나는 미래. 공개 리스너의 `with_graceful_shutdown` 에 넘긴다.
+    pub fn closing(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut closing = self.0.closing.subscribe();
+        async move {
+            let _ = closing.wait_for(|closed| *closed).await;
+        }
+    }
+
+    /// 공개 리스너를 닫고, 진행 중인 일을 멈추고 미리보기 서버와 띄워 둔 컨테이너를 정리한다.
+    /// SOP 실행은 "멈춤"으로 남아 다음에 재개할 수 있다.
     pub async fn shutdown(&self) {
+        // 원격 요청을 먼저 막는다. 그 뒤로는 원격에서 새 일을 시작하지 못한다.
+        self.0.closing.send_replace(true);
         // 미리보기 서버(그 아래 프로세스나 컨테이너 포함)는 서버가 끝나도 남을 수 있다. 먼저 모두 끝낸다.
         let previews: Vec<_> = self.0.previews.lock().await.drain().map(|(_, server)| server).collect();
         for server in previews {

@@ -2,6 +2,7 @@
 //! 웹 서버 바이너리와 데스크톱 앱이 같은 `serve` 를 쓴다.
 
 mod control;
+mod remote;
 mod tools;
 mod work;
 
@@ -72,6 +73,10 @@ struct AppState {
     notifier: Option<Notifier>,
     /// 사람이 띄운 미리보기 서버. 실행마다 하나. 띄우는 동안 같은 실행의 미리보기를 또 띄우지 않게 잠근 채 띄운다.
     previews: tokio::sync::Mutex<HashMap<String, Arc<PreviewServer>>>,
+    /// 원격 창구(`remote.toml`). 웹 서버 실행 파일이 `build_all` 로 열 때만 있다.
+    remote: Option<remote::Remote>,
+    /// 참이 되면 공개 리스너가 닫힌다(`Control::shutdown`).
+    closing: tokio::sync::watch::Sender<bool>,
 }
 
 /// 지난 실행 목록에서 돌려주는 최대 개수(고정한 실행은 따로 더한다)
@@ -1394,16 +1399,48 @@ pub fn router(cfg: AppConfig) -> Router {
     build(cfg, None).0
 }
 
-/// 라우터와, 서버를 품은 프로그램이 쓰는 손잡이를 만든다.
+/// 로컬 라우터와, 서버를 품은 프로그램이 쓰는 손잡이를 만든다. 원격 창구는 열지 않는다(데스크톱 앱).
 pub fn build(cfg: AppConfig, notifier: Option<Notifier>) -> (Router, Control) {
-    let studio = cfg.studio.clone();
-    let state: Shared = Arc::new(AppState {
+    let state = new_state(cfg, notifier, None);
+    (local_router(state.clone()), Control(state))
+}
+
+/// 웹 서버 실행 파일이 쓰는 라우터 묶음
+pub struct Built {
+    /// 127.0.0.1 의 Studio 와 로컬 API(`guard_local`). `build` 가 돌려주는 것과 같다.
+    pub local: Router,
+    /// 원격 창구가 열렸으면 공개 라우터와 그 주소(`remote.toml` 의 bind, port)
+    pub public: Option<(Router, std::net::SocketAddr)>,
+    pub control: Control,
+    /// `remote.toml` 이 켜져 있지만 열 수 없었던 이유. 이때도 로컬 서버는 뜬다.
+    pub remote_error: Option<String>,
+}
+
+/// 로컬 라우터와, `remote.toml` 이 켜져 있으면 공개 라우터까지 만든다. 원격 설정이 틀려도 실패하지 않고
+/// 그 이유를 `remote_error` 에 담는다.
+pub fn build_all(cfg: AppConfig, notifier: Option<Notifier>) -> anyhow::Result<Built> {
+    let (remote, remote_error) = match remote::open(&cfg) {
+        Ok(remote) => (remote, None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+    let state = new_state(cfg, notifier, remote);
+    let public = state.remote.as_ref().map(|r| (remote::router(state.clone()), r.addr));
+    Ok(Built { local: local_router(state.clone()), public, control: Control(state), remote_error })
+}
+
+fn new_state(cfg: AppConfig, notifier: Option<Notifier>, remote: Option<remote::Remote>) -> Shared {
+    Arc::new(AppState {
         notifier,
         cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()), sop_runs: Mutex::new(HashMap::new()), builds: Mutex::new(HashMap::new()),
         previews: tokio::sync::Mutex::new(HashMap::new()),
-    });
-    let control = Control(state.clone());
-    let router = Router::new()
+        remote,
+        closing: tokio::sync::watch::channel(false).0,
+    })
+}
+
+fn local_router(state: Shared) -> Router {
+    let studio = state.cfg.studio.clone();
+    Router::new()
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/brief/draft", post(brief_draft))
         .route("/api/harness/detect", post(harness_detect))
@@ -1471,8 +1508,7 @@ pub fn build(cfg: AppConfig, notifier: Option<Notifier>) -> (Router, Control) {
             } else {
                 cors
             }
-        });
-    (router, control)
+        })
 }
 
 pub async fn run(listener: tokio::net::TcpListener, router: Router) -> anyhow::Result<()> {

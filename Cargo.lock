@@ -2275,6 +2275,7 @@ name = "nexus-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "authgate",
  "axum",
  "futures",
  "nexus-core",

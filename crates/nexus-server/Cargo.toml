@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+authgate = { version = "0.1.0", path = "../authgate" }
 axum = "0.8.9"
 futures = "0.3.34"
 nexus-core = { version = "0.1.0", path = "../nexus-core" }
