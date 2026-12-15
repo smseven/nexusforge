@@ -90,8 +90,59 @@ pub struct TotpSetup {
 /// 계정 id 의 연속 실패와 잠금.
 #[derive(Default)]
 struct Failures {
+    /// 끝난 시도 중 연속 실패 수.
     count: u32,
+    /// 검증 중인 시도 수. 끝나지 않은 시도도 실패로 셈해 동시에 5번을 넘겨 맞혀 보지 못하게 한다.
+    pending: u32,
     until: u64,
+}
+
+/// 잠금 카운터에 자리를 잡아 둔 시도 하나. 결과 없이 버려지면 자리만 돌려준다.
+struct Attempt<'a> {
+    accounts: &'a Accounts,
+    id: &'a str,
+    open: bool,
+}
+
+impl Attempt<'_> {
+    /// 실패를 센다. 5번째면 15분 잠그고 [`LoginError::Locked`] 를 돌려준다.
+    fn fail(mut self, now: u64) -> LoginError {
+        self.settle(|f| {
+            f.count += 1;
+            if f.count < MAX_FAILURES {
+                return LoginError::Invalid;
+            }
+            f.count = 0;
+            f.until = now + LOCK_SECS;
+            LoginError::Locked { until: f.until }
+        })
+    }
+
+    /// 로그인을 마쳤다. 연속 실패를 지운다.
+    fn succeed(mut self) {
+        self.settle(|f| f.count = 0);
+    }
+
+    fn settle<R>(&mut self, change: impl FnOnce(&mut Failures) -> R) -> R {
+        self.open = false;
+        let now = self.accounts.clock.now();
+        let mut failures = self.accounts.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = failures.entry(self.id.to_string()).or_default();
+        entry.pending = entry.pending.saturating_sub(1);
+        let result = change(entry);
+        if entry.count == 0 && entry.pending == 0 && entry.until <= now {
+            failures.remove(self.id);
+        }
+        result
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.settle(|_| ());
+        }
+    }
 }
 
 /// 로그인 확인과 본인의 비밀번호·TOTP 변경.
@@ -118,14 +169,14 @@ impl Accounts {
     /// 아이디와 비밀번호를 확인한다. 없는 아이디에도 argon2 검증을 한 번 한다.
     pub fn check_password(&self, id: &str, password: &str) -> Result<LoginStep, LoginError> {
         let now = self.clock.now();
-        self.ensure_unlocked(id, now)?;
+        let attempt = self.reserve(id, now)?;
         let account = self.find(id);
         let matched = match &account {
             Some(a) => verify_password(&a.password_hash, password),
             None => verify_password(dummy_hash(), password),
         };
         let Some(account) = account.filter(|_| matched) else {
-            return Err(self.fail(id, now));
+            return Err(attempt.fail(now));
         };
         if account.disabled {
             return Err(LoginError::Disabled);
@@ -140,11 +191,11 @@ impl Accounts {
     /// TOTP 코드를 확인한다. 받으면 그 시간 단계와 로그인 시각을 저장한다.
     pub fn check_totp(&self, id: &str, code: &str) -> Result<(), LoginError> {
         let now = self.clock.now();
-        self.ensure_unlocked(id, now)?;
+        let attempt = self.reserve(id, now)?;
         let _held = self.ledger.hold_accounts();
         let mut all = self.ledger.store.accounts().map_err(|_| LoginError::Invalid)?;
         let Some(account) = all.iter_mut().find(|a| a.id == id) else {
-            return Err(self.fail(id, now));
+            return Err(attempt.fail(now));
         };
         if account.disabled {
             return Err(LoginError::Disabled);
@@ -154,12 +205,12 @@ impl Accounts {
             .as_deref()
             .and_then(|secret| matching_step(secret, code, now, account.totp_last_step));
         let Some(step) = step else {
-            return Err(self.fail(id, now));
+            return Err(attempt.fail(now));
         };
         account.totp_last_step = step;
         account.last_login_at = Some(now);
         self.ledger.store.save_accounts(&all).map_err(|_| LoginError::Invalid)?;
-        self.succeed(id);
+        attempt.succeed();
         Ok(())
     }
 
@@ -193,6 +244,7 @@ impl Accounts {
     }
 
     /// 비밀키로 만든 코드를 확인한 뒤 저장한다. 이때를 로그인한 때로 본다.
+    /// 이미 비밀키가 있으면 거절한다. 지우는 것은 [`Admin::reset_totp`] 뿐이다.
     pub fn confirm_totp(&self, id: &str, secret: &str, code: &str) -> Result<()> {
         if base32_decode(secret)?.len() < 16 {
             bail!("TOTP 비밀키가 너무 짧다");
@@ -202,6 +254,9 @@ impl Accounts {
             if account.disabled {
                 bail!("비활성 계정이다: {id}");
             }
+            if account.totp_secret.is_some() {
+                bail!("이미 TOTP 가 등록된 계정이다: {id}");
+            }
             let Some(step) = matching_step(secret, code, now, 0) else {
                 bail!("OTP 코드가 맞지 않는다");
             };
@@ -210,7 +265,10 @@ impl Accounts {
             account.last_login_at = Some(now);
             Ok(())
         })?;
-        self.succeed(id);
+        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = failures.get_mut(id) {
+            entry.count = 0;
+        }
         Ok(())
     }
 
@@ -236,33 +294,22 @@ impl Accounts {
         self.ledger.store.save_accounts(&all)
     }
 
-    fn ensure_unlocked(&self, id: &str, now: u64) -> Result<(), LoginError> {
-        let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        match failures.get(id) {
-            Some(f) if f.until > now => Err(LoginError::Locked { until: f.until }),
-            _ => Ok(()),
-        }
-    }
-
-    /// 실패를 하나 센다. 5번째면 15분 잠그고 [`LoginError::Locked`] 를 돌려준다.
-    fn fail(&self, id: &str, now: u64) -> LoginError {
+    /// 잠기지 않았고 끝난 실패와 검증 중인 시도를 합쳐 5번 미만일 때만 자리를 잡는다.
+    /// 확인과 자리 잡기를 한 잠금 안에서 해서, 동시에 들어온 요청도 5번까지만 검증한다.
+    fn reserve<'a>(&'a self, id: &'a str, now: u64) -> Result<Attempt<'a>, LoginError> {
         let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         if failures.len() >= MAX_TRACKED_IDS {
-            failures.retain(|_, f| f.until > now);
+            failures.retain(|_, f| f.until > now || f.pending > 0);
         }
         let entry = failures.entry(id.to_string()).or_default();
-        entry.count += 1;
-        if entry.count < MAX_FAILURES {
-            return LoginError::Invalid;
+        if entry.until > now {
+            return Err(LoginError::Locked { until: entry.until });
         }
-        entry.count = 0;
-        entry.until = now + LOCK_SECS;
-        LoginError::Locked { until: entry.until }
-    }
-
-    fn succeed(&self, id: &str) {
-        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        failures.remove(id);
+        if entry.count + entry.pending >= MAX_FAILURES {
+            return Err(LoginError::Locked { until: now + LOCK_SECS });
+        }
+        entry.pending += 1;
+        Ok(Attempt { accounts: self, id, open: true })
     }
 }
 
@@ -708,5 +755,80 @@ mod tests {
         f.admin.reset_totp("kim").unwrap();
         assert!(!f.accounts.get("kim").unwrap().has_totp);
         assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), Ok(LoginStep::NeedSetup));
+    }
+
+    /// 16개 스레드가 한꺼번에 `attempt` 를 부른 결과.
+    fn burst<T: Send>(attempt: impl Fn() -> T + Sync) -> Vec<T> {
+        let barrier = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        attempt()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    fn assert_at_most_five_invalid<T: std::fmt::Debug>(results: &[Result<T, LoginError>]) {
+        let invalid = results.iter().filter(|r| matches!(r, Err(LoginError::Invalid))).count();
+        assert!(invalid <= 5, "{invalid} 번 검증했다: {results:?}");
+        let rest_locked = results
+            .iter()
+            .all(|r| matches!(r, Err(LoginError::Invalid | LoginError::Locked { .. })));
+        assert!(rest_locked, "{results:?}");
+    }
+
+    #[test]
+    fn concurrent_wrong_passwords_are_checked_at_most_five_times() {
+        let f = fixture();
+        f.admin.add_account("kim", "김", "kim@h.example", "member").unwrap();
+        f.accounts.change_password("kim", NEW_PASSWORD).unwrap();
+
+        let results = burst(|| f.accounts.check_password("kim", "wrong password!"));
+        assert_at_most_five_invalid(&results);
+        let after = f.accounts.check_password("kim", NEW_PASSWORD);
+        assert!(matches!(after, Err(LoginError::Locked { .. })), "{after:?}");
+    }
+
+    #[test]
+    fn concurrent_wrong_totp_codes_are_checked_at_most_five_times() {
+        let f = fixture();
+        let secret = f.ready("kim");
+        f.clock.advance(300);
+        let s = f.step();
+        let near: Vec<String> =
+            (s - 1..=s + 1).map(|step| totp_code(&secret, step).unwrap()).collect();
+        let wrong = (0..1_000_000)
+            .map(|n| format!("{n:06}"))
+            .find(|c| !near.contains(c))
+            .unwrap();
+
+        let results = burst(|| f.accounts.check_totp("kim", &wrong));
+        assert_at_most_five_invalid(&results);
+        let correct = f.accounts.check_totp("kim", &near[1]);
+        assert!(matches!(correct, Err(LoginError::Locked { .. })), "{correct:?}");
+    }
+
+    #[test]
+    fn confirm_totp_refuses_to_replace_an_existing_secret() {
+        let f = fixture();
+        let secret = f.ready("kim");
+        let stored = |f: &Fixture| {
+            let all = f.store.accounts().unwrap();
+            all.into_iter().find(|a| a.id == "kim").unwrap().totp_secret
+        };
+
+        let other = f.accounts.begin_totp("kim").unwrap();
+        let code = totp_code(&other.secret, f.step()).unwrap();
+        assert!(f.accounts.confirm_totp("kim", &other.secret, &code).is_err());
+        assert_eq!(stored(&f), Some(secret));
+
+        f.admin.reset_totp("kim").unwrap();
+        f.accounts.confirm_totp("kim", &other.secret, &code).unwrap();
+        assert_eq!(stored(&f), Some(other.secret));
     }
 }
