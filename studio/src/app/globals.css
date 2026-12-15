@@ -2965,6 +2965,7 @@ select:focus-visible,
   flex: none;
   max-height: 60%;
   overflow: auto;
+}
 
 /* ---------- 왼쪽 영역 탭: 역할 그래프 · 미리보기 ---------- */
 
