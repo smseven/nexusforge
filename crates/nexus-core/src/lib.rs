@@ -23,6 +23,7 @@ pub mod model;
 pub mod preview;
 pub mod provider;
 pub mod reference;
+pub mod remote;
 pub mod repo;
 pub mod requirements;
 pub mod review;

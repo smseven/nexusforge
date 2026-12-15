@@ -58,8 +58,8 @@ pub struct Instruction {
     pub text: String,
 }
 
-/// 승인 요청에 대한 사람의 답: (승인했는지, 반려 사유)
-type ApprovalAnswer = (bool, Option<String>);
+/// 승인 요청에 대한 사람의 답: (승인했는지, 반려 사유, 원격으로 답한 계정)
+type ApprovalAnswer = (bool, Option<String>, Option<Actor>);
 
 /// 중단 요청 때문에 단계를 끝내지 못했을 때 쓰는 사유. 실패와 구분하는 데는 `Run::stop_requested` 를 쓴다.
 pub const STOPPED_BY_USER: &str = "사용자가 중단했습니다";
@@ -505,9 +505,14 @@ impl Run {
 
     /// 사유를 붙여 승인 요청에 답한다. 반려 사유는 재개할 때 재작업 단계의 에이전트에게 전달된다.
     pub fn resolve_approval_with(&self, step_id: &str, approved: bool, reason: Option<String>) -> bool {
+        self.resolve_approval_by(step_id, approved, reason, None)
+    }
+
+    /// 답한 사람을 적어 승인 요청에 답한다. `by` 는 원격으로 답한 계정이고, 로컬에서 답하면 None.
+    pub fn resolve_approval_by(&self, step_id: &str, approved: bool, reason: Option<String>, by: Option<Actor>) -> bool {
         let reason = reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
         match self.approvals.lock().unwrap().remove(step_id) {
-            Some(tx) => tx.send((approved, reason)).is_ok(),
+            Some(tx) => tx.send((approved, reason, by)).is_ok(),
             None => false,
         }
     }
@@ -629,20 +634,31 @@ impl Engine {
 
     /// 자료를 붙인 목표로 시작한다. `attachments` 는 실행 기록 폴더의 첨부 보관 폴더에 이미 보관한 것이어야 한다.
     pub async fn execute_with(&self, run: Arc<Run>, sop: Sop, goal: String, attachments: Vec<Attachment>) {
+        self.execute_by(run, sop, goal, attachments, None).await
+    }
+
+    /// 요청한 계정을 적어 시작한다. `requested_by` 는 원격으로 시작한 계정이고, 로컬에서 시작하면 None.
+    pub async fn execute_by(&self, run: Arc<Run>, sop: Sop, goal: String, attachments: Vec<Attachment>, requested_by: Option<Actor>) {
         run.emit(EventBody::RunStarted {
             sop_id: sop.id.clone(),
             goal: goal.clone(),
             provider: self.provider.name().to_string(),
             harness: self.harness_name.clone(),
             attachments,
+            requested_by,
         });
         self.finish(&run, &sop, &goal, 0).await;
     }
 
     /// `Run::prepare_resume` 가 돌려준 단계부터 실행을 이어 간다. 작업 폴더와 이벤트 기록은 그대로 이어 쓴다.
     pub async fn resume(&self, run: Arc<Run>, sop: Sop, goal: String, from: usize) {
+        self.resume_by(run, sop, goal, from, None).await
+    }
+
+    /// 재개한 사람을 적어 이어 간다. `by` 는 원격으로 재개한 계정이고, 로컬에서 재개하면 None.
+    pub async fn resume_by(&self, run: Arc<Run>, sop: Sop, goal: String, from: usize, by: Option<Actor>) {
         let Some(step) = sop.steps.get(from) else { return };
-        run.emit(EventBody::RunResumed { step_id: step.id.clone(), role: step.role.clone() });
+        run.emit(EventBody::RunResumed { step_id: step.id.clone(), role: step.role.clone(), by });
         self.finish(&run, &sop, &goal, from).await;
     }
 
@@ -771,14 +787,14 @@ impl Engine {
                     summary: step.goal.clone().unwrap_or_else(|| step.title.clone()),
                     design_previews: step.design_previews.clone(),
                 });
-                let (approved, reason) = tokio::select! {
-                    answer = rx => answer.unwrap_or((false, None)),
+                let (approved, reason, by) = tokio::select! {
+                    answer = rx => answer.unwrap_or((false, None, None)),
                     _ = run.stopped() => {
                         run.cancel_approval(&sid);
                         return Err(STOPPED_BY_USER.into());
                     }
                 };
-                run.emit(EventBody::ApprovalResolved { step_id: sid.clone(), role: rid.clone(), approved, reason: reason.clone() });
+                run.emit(EventBody::ApprovalResolved { step_id: sid.clone(), role: rid.clone(), approved, reason: reason.clone(), by });
                 if !approved {
                     return Err(match reason {
                         Some(reason) => format!("'{}' 단계에서 반려되었습니다: {reason}", step.title),

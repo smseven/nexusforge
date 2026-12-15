@@ -3,8 +3,10 @@
 
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::model::Actor;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +36,22 @@ pub struct RunSummary {
     pub workspace: String,
     /// 사람이 고정한 실행. 목록의 맨 위에 두고, 고정을 풀기 전에는 지우지 않는다.
     pub pinned: bool,
+    /// 원격으로 시작한 실행이면 그 계정(실행 설정 스냅샷의 기록). 로컬에서 시작했으면 싣지 않는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<Actor>,
+}
+
+/// 실행 설정 스냅샷(`run.json`)에서 요청자만 읽는다. 설정 전부를 읽고 해시를 맞춰 보지는 않는다.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Requester {
+    #[serde(default)]
+    requested_by: Option<Actor>,
+}
+
+fn requester(run_dir: &Path) -> Option<Actor> {
+    let text = std::fs::read_to_string(run_dir.join(crate::snapshot::FILE)).ok()?;
+    serde_json::from_str::<Requester>(&text).ok()?.requested_by
 }
 
 /// 실행을 고정했다는 표시 파일(실행 기록 폴더 안)
@@ -138,6 +156,7 @@ pub fn summarize(id: &str, run_dir: &Path) -> Option<RunSummary> {
         repo,
         commits,
         pinned: is_pinned(run_dir),
+        requested_by: requester(run_dir),
         workspace: run_dir.join("workspace").to_string_lossy().into_owned(),
     })
 }
@@ -160,4 +179,26 @@ pub fn list(data_root: &Path, limit: usize) -> Vec<RunSummary> {
         run.pinned || seen <= limit
     });
     runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_requester_comes_from_the_snapshot_and_is_omitted_for_local_runs() {
+        let dir = std::env::temp_dir().join(format!("nexus-history-requester-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("audit.jsonl"), r#"{"seq":0,"ts":1,"runId":"r","type":"run.started","sopId":"s","goal":"g","provider":"p","harness":"h"}"#).unwrap();
+        let local = summarize("r", &dir).unwrap();
+        assert!(local.requested_by.is_none());
+        assert!(serde_json::to_value(&local).unwrap().get("requestedBy").is_none());
+
+        std::fs::write(dir.join(crate::snapshot::FILE), r#"{"version":1,"hash":"x","requestedBy":{"accountId":"acc-1","name":"홍길동"}}"#).unwrap();
+        let remote = summarize("r", &dir).unwrap();
+        assert_eq!(remote.requested_by, Some(Actor { account_id: "acc-1".into(), name: "홍길동".into() }));
+        assert_eq!(serde_json::to_value(&remote).unwrap()["requestedBy"]["accountId"], "acc-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

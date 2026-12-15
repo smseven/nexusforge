@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nexus_core::{config::HarnessConfig, engine::{Engine, Run}, engines::ChatModel,
-    model::{EventBody, RunStatus}, provider::LlmProvider, skills::SkillRegistry, sop::parse_sop};
+    model::{Actor, EventBody, RunStatus}, provider::LlmProvider, skills::SkillRegistry, sop::parse_sop};
 
 struct Model {
     replies: Mutex<VecDeque<String>>,
@@ -111,6 +111,23 @@ async fn rejection_prevents_implementation_and_duplicate_approval() {
     task.await.unwrap();
     assert_eq!(run.status(), RunStatus::Failed);
     assert_eq!(model.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn approval_records_who_resolved_it() {
+    let (engine, _, run) = setup(&[r#"{"actions":[{"type":"say","text":"review design"}],"done":true}"#]);
+    let task = tokio::spawn({ let run = run.clone(); async move { engine.execute(run, sop(), "goal".into()).await } });
+    wait_approval(&run).await;
+    let actor = Actor { account_id: "acc-1".into(), name: "홍길동".into() };
+    assert!(run.resolve_approval_by("approve", false, Some("범위가 넓다".into()), Some(actor.clone())));
+    task.await.unwrap();
+    let events = run.events();
+    assert!(matches!(&events[0].body, EventBody::RunStarted { requested_by: None, .. }), "로컬에서 시작한 실행에는 요청자가 없다");
+    let by = events.iter().find_map(|e| match &e.body {
+        EventBody::ApprovalResolved { by, reason, .. } => Some((by.clone(), reason.clone())),
+        _ => None,
+    });
+    assert_eq!(by, Some((Some(actor), Some("범위가 넓다".to_string()))));
 }
 
 #[tokio::test]

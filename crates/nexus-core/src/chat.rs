@@ -1155,6 +1155,11 @@ Now reply with the next JSON object."#,
 
     /// 자료를 붙인 지시를 처리한다. `attachments` 는 `attachment_store` 에 이미 보관한 것이어야 한다.
     pub async fn run_turn_with(self: Arc<Self>, text: String, attachments: Vec<Attachment>) {
+        self.run_turn_by(text, attachments, None).await
+    }
+
+    /// 지시한 사람을 적어 처리한다. `by` 는 원격으로 지시한 계정이고, 로컬에서 지시하면 None.
+    pub async fn run_turn_by(self: Arc<Self>, text: String, attachments: Vec<Attachment>, by: Option<Actor>) {
         let run = &self.run;
         let sid = format!("t{}", self.turns.fetch_add(1, Ordering::SeqCst) + 1);
         let (human, agent, harness) = (self.human.clone(), self.agent.clone(), self.harness.clone());
@@ -1168,6 +1173,7 @@ Now reply with the next JSON object."#,
             role: human.clone(),
             text: text.clone(),
             attachments: attachments.clone(),
+            by,
         });
         run.emit(EventBody::Handoff {
             step_id: sid.clone(),

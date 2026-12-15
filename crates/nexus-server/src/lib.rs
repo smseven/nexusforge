@@ -1051,6 +1051,7 @@ async fn run_commit(
         files: done.files,
         message,
         secrets: done.secrets,
+        by: None,
     });
     Ok(Json(json!(done)))
 }

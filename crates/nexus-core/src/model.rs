@@ -265,6 +265,14 @@ pub enum HookPhase {
     PreExit,
 }
 
+/// 원격(MCP)으로 일을 요청한 계정. 로컬 Studio 에서 한 일에는 없다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Actor {
+    pub account_id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum EventBody {
@@ -277,6 +285,9 @@ pub enum EventBody {
         /// 목표에 붙인 자료. 내용은 싣지 않고, 실행 기록 폴더의 `attachments` 에서 이름으로 읽는다.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<crate::attachments::Attachment>,
+        /// 원격으로 시작한 계정. 로컬(Studio)에서 시작했으면 없고, 싣지 않는다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<Actor>,
     },
     #[serde(rename = "step.started", rename_all = "camelCase")]
     StepStarted { step_id: String, role: String, title: String },
@@ -314,6 +325,9 @@ pub enum EventBody {
         /// 반려한 사람이 적은 사유. 재개하면 재작업 단계의 에이전트에게 전달된다.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// 원격으로 요청한 계정. 로컬(Studio)에서 한 일이면 없고, 싣지 않는다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Actor>,
     },
     #[serde(rename = "checkpoint.saved", rename_all = "camelCase")]
     CheckpointSaved {
@@ -348,6 +362,9 @@ pub enum EventBody {
         /// 이 지시에 붙인 자료. 내용은 싣지 않고, 실행 기록 폴더의 `attachments` 에서 이름으로 읽는다.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<crate::attachments::Attachment>,
+        /// 원격으로 요청한 계정. 로컬(Studio)에서 한 일이면 없고, 싣지 않는다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Actor>,
     },
     #[serde(rename = "tool.read", rename_all = "camelCase")]
     ToolRead { step_id: String, role: String, path: String, bytes: usize },
@@ -401,7 +418,13 @@ pub enum EventBody {
     ChatContinued { sop_id: String, engine: String },
     /// 멈춘 실행을 `step_id` 단계부터 다시 시작했다.
     #[serde(rename = "run.resumed", rename_all = "camelCase")]
-    RunResumed { step_id: String, role: String },
+    RunResumed {
+        step_id: String,
+        role: String,
+        /// 원격으로 요청한 계정. 로컬(Studio)에서 한 일이면 없고, 싣지 않는다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Actor>,
+    },
     /// 기존 저장소 `source` 의 커밋 `base` 를 작업 폴더로 꺼냈다. 결과는 `branch` 로 돌려보낸다.
     /// `dirty` 는 원본에 있던 커밋되지 않은 변경 수로, 작업 폴더에는 들어 있지 않다.
     #[serde(rename = "repo.attached", rename_all = "camelCase")]
@@ -416,6 +439,9 @@ pub enum EventBody {
         message: String,
         #[serde(default, skip_serializing_if = "is_zero")]
         secrets: usize,
+        /// 원격으로 요청한 계정. 로컬(Studio)에서 한 일이면 없고, 싣지 않는다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Actor>,
     },
     /// 참조 문서 폴더 `folder` 를 이 실행에 연결했다. `always` 는 매번 싣는 문서, `on_demand` 는 필요할 때 읽는
     /// 문서 수, `demoted` 는 `항상` 폴더에 있지만 한도 때문에 필요 시 참조로 옮긴 문서다. 내용은 싣지 않는다.
@@ -485,4 +511,50 @@ pub enum RunStatus {
     Failed,
     /// 사용자가 멈췄거나, 서버가 꺼지면서 끝나지 못했다. 실패와 함께 재개할 수 있다.
     Stopped,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(body: EventBody) -> String {
+        serde_json::to_string(&body).unwrap()
+    }
+
+    #[test]
+    fn events_without_actors_serialize_as_before() {
+        let started = EventBody::RunStarted { sop_id: "s".into(), goal: "g".into(), provider: "p".into(), harness: "h".into(), attachments: Vec::new(), requested_by: None };
+        assert_eq!(json(started), r#"{"type":"run.started","sopId":"s","goal":"g","provider":"p","harness":"h"}"#);
+        let resolved = EventBody::ApprovalResolved { step_id: "a".into(), role: "human".into(), approved: true, reason: None, by: None };
+        assert_eq!(json(resolved), r#"{"type":"approval.resolved","stepId":"a","role":"human","approved":true}"#);
+        let user = EventBody::ChatUser { step_id: "t1".into(), role: "human".into(), text: "x".into(), attachments: Vec::new(), by: None };
+        assert_eq!(json(user), r#"{"type":"chat.user","stepId":"t1","role":"human","text":"x"}"#);
+        let resumed = EventBody::RunResumed { step_id: "b".into(), role: "dev".into(), by: None };
+        assert_eq!(json(resumed), r#"{"type":"run.resumed","stepId":"b","role":"dev"}"#);
+        let committed = EventBody::RepoCommitted { branch: "nexus/1".into(), commit: "c".into(), files: 1, message: "m".into(), secrets: 0, by: None };
+        let text = json(committed);
+        assert_eq!(text, r#"{"type":"repo.committed","branch":"nexus/1","commit":"c","files":1,"message":"m"}"#);
+        assert!(!text.contains("\"by\""));
+        // 예전 기록(키가 없는 것)도 그대로 읽힌다.
+        let old: EventBody = serde_json::from_str(r#"{"type":"run.resumed","stepId":"b","role":"dev"}"#).unwrap();
+        assert!(matches!(old, EventBody::RunResumed { by: None, .. }));
+    }
+
+    #[test]
+    fn actor_round_trips_in_camel_case() {
+        let actor = Actor { account_id: "acc-1".into(), name: "홍길동".into() };
+        let value = serde_json::to_value(&actor).unwrap();
+        assert_eq!(value, serde_json::json!({ "accountId": "acc-1", "name": "홍길동" }));
+        assert_eq!(serde_json::from_value::<Actor>(value).unwrap(), actor);
+
+        let started = EventBody::RunStarted { sop_id: "s".into(), goal: "g".into(), provider: "p".into(), harness: "h".into(), attachments: Vec::new(), requested_by: Some(actor.clone()) };
+        let value = serde_json::to_value(&started).unwrap();
+        assert_eq!(value["requestedBy"]["accountId"], "acc-1");
+        let back: EventBody = serde_json::from_value(value).unwrap();
+        assert!(matches!(back, EventBody::RunStarted { requested_by: Some(a), .. } if a == actor));
+
+        let resolved = EventBody::ApprovalResolved { step_id: "a".into(), role: "human".into(), approved: false, reason: None, by: Some(actor.clone()) };
+        let value = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(value["by"], serde_json::json!({ "accountId": "acc-1", "name": "홍길동" }));
+    }
 }

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::HarnessConfig;
-use crate::model::Sop;
+use crate::model::{Actor, Sop};
 
 /// 실행 기록 폴더 안의 스냅샷 파일 이름
 pub const FILE: &str = "run.json";
@@ -63,6 +63,10 @@ pub struct RunSnapshot {
     pub hash: String,
     #[serde(flatten)]
     pub settings: RunSettings,
+    /// 원격으로 시작한 계정. 누구의 실행인지의 근거다. 로컬에서 시작했으면 없고, 싣지 않는다.
+    /// 실행의 동작을 정하는 설정이 아니므로 해시에 넣지 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<Actor>,
 }
 
 fn hash_of(settings: &RunSettings) -> Result<String> {
@@ -72,7 +76,12 @@ fn hash_of(settings: &RunSettings) -> Result<String> {
 
 impl RunSnapshot {
     pub fn new(settings: RunSettings) -> Result<Self> {
-        Ok(Self { version: VERSION, hash: hash_of(&settings)?, settings })
+        Ok(Self { version: VERSION, hash: hash_of(&settings)?, settings, requested_by: None })
+    }
+
+    /// 요청한 계정을 적는다. 해시는 그대로다.
+    pub fn with_requester(self, actor: Option<Actor>) -> Self {
+        Self { requested_by: actor, ..self }
     }
 
     /// 실행 기록 폴더에 남긴다. 쓰다 끊겨도 반쪽 파일이 남지 않게 임시 파일에 쓴 뒤 이름을 바꾼다.
@@ -188,6 +197,25 @@ mod tests {
         assert_eq!(loaded.settings.harness.hooks.post_edit["javascript"], ["node --check {file}"]);
         assert_eq!(loaded.settings.sop.steps[0].id, "build");
         assert!(!dir.join("run.json.tmp").exists());
+    }
+
+    #[test]
+    fn requester_does_not_change_the_hash_and_survives_a_reload() {
+        let dir = temp("requester");
+        let local = RunSnapshot::new(settings()).unwrap();
+        assert!(local.requested_by.is_none());
+        assert!(serde_json::to_value(&local).unwrap().get("requestedBy").is_none(), "로컬 실행에는 싣지 않는다");
+        let actor = Actor { account_id: "acc-1".into(), name: "홍길동".into() };
+        let remote = RunSnapshot::new(settings()).unwrap().with_requester(Some(actor.clone()));
+        assert_eq!(remote.hash, local.hash);
+        remote.save(&dir).unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["requestedBy"]["accountId"], "acc-1");
+        let loaded = RunSnapshot::load(&dir).unwrap();
+        assert_eq!(loaded.hash, local.hash);
+        assert_eq!(loaded.requested_by, Some(actor));
+        assert!(serde_json::to_value(&loaded.settings).unwrap().get("requestedBy").is_none(), "설정(해시 대상)에 섞이지 않는다");
     }
 
     #[test]

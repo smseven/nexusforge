@@ -282,6 +282,8 @@ export interface RunSummary {
   workspace: string;
   /** 사람이 고정한 실행. 고정을 풀기 전에는 지울 수 없다. */
   pinned: boolean;
+  /** 원격으로 시작한 실행이면 그 계정(실행 설정 스냅샷의 기록). 로컬에서 시작했으면 없다. */
+  requestedBy?: Actor;
   /**
    * 이어서 쓸 수 있는지: 서버가 아직 기억하고 있거나, 실행 설정 스냅샷으로 다시 만들 수 있다.
    * 아니면 읽기 전용으로 열린다.
@@ -403,8 +405,14 @@ export interface ExitItem {
 
 export type HandoffKind = 'artifact' | 'verify' | 'feedback';
 
+/** 원격(MCP)으로 일을 요청한 계정. 로컬 Studio 에서 한 일에는 없다. */
+export interface Actor {
+  accountId: string;
+  name: string;
+}
+
 export type RunEventBody =
-  | { type: 'run.started'; sopId: string; goal: string; provider: string; harness: string; attachments?: AttachmentInfo[] }
+  | { type: 'run.started'; sopId: string; goal: string; provider: string; harness: string; attachments?: AttachmentInfo[]; requestedBy?: Actor }
   | { type: 'step.started'; stepId: string; role: string; title: string }
   | { type: 'skill.loaded'; stepId: string; role: string; skill: string; tokens: number }
   | { type: 'agent.message'; stepId: string; role: string; text: string }
@@ -416,7 +424,7 @@ export type RunEventBody =
   | { type: 'circuit.open'; stepId: string; role: string; attempts: number }
   | { type: 'handoff'; stepId: string; from: string; to: string; artifact: string; kind: HandoffKind }
   | { type: 'approval.requested'; stepId: string; role: string; summary: string; designPreviews?: DesignPreview[] }
-  | { type: 'approval.resolved'; stepId: string; role: string; approved: boolean; reason?: string | null }
+  | { type: 'approval.resolved'; stepId: string; role: string; approved: boolean; reason?: string | null; by?: Actor }
   | { type: 'checkpoint.saved'; stepId: string; role: string; hash: string; files: number; snapshot?: string | null; safety?: boolean }
   | { type: 'checkpoint.restored'; stepId: string; role: string; hash: string; files: number; toSeq: number }
   | { type: 'chat.continued'; sopId: string; engine: string }
@@ -424,7 +432,7 @@ export type RunEventBody =
   | { type: 'exit.checked'; stepId: string; role: string; met: boolean; items: ExitItem[] }
   | { type: 'requirements.checked'; stepId: string; role: string; required: boolean; items: RequirementItem[] }
   | { type: 'step.completed'; stepId: string; role: string }
-  | { type: 'chat.user'; stepId: string; role: string; text: string; attachments?: AttachmentInfo[] }
+  | { type: 'chat.user'; stepId: string; role: string; text: string; attachments?: AttachmentInfo[]; by?: Actor }
   | { type: 'tool.read'; stepId: string; role: string; path: string; bytes: number }
   | { type: 'tool.search'; stepId: string; role: string; query: string; path: string; regex: boolean; matches: number; files: number }
   | {
@@ -444,7 +452,7 @@ export type RunEventBody =
   | { type: 'run.completed' }
   | { type: 'run.failed'; reason: string }
   | { type: 'run.stopped'; stepId: string; role: string }
-  | { type: 'run.resumed'; stepId: string; role: string }
+  | { type: 'run.resumed'; stepId: string; role: string; by?: Actor }
   | { type: 'repo.attached'; source: string; base: string; baseBranch?: string | null; branch: string; dirty: number }
   | {
       type: 'reference.attached';
@@ -461,7 +469,7 @@ export type RunEventBody =
   | { type: 'rework.started'; stepId: string; role: string; from: string; round: number }
   | { type: 'instructions.loaded'; stepId: string; role: string; files: InstructionFile[] }
   | { type: 'skill.read'; stepId: string; role: string; skill: string; file: string }
-  | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string; secrets?: number };
+  | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string; secrets?: number; by?: Actor };
 
 export type RunEvent = RunEventBody & { seq: number; ts: number; runId: string };
 
