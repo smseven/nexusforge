@@ -1,8 +1,8 @@
 //! OAuth 2.1 의 규칙: 클라이언트 등록, 인가 코드, 토큰 발급·갱신·폐기·검사. HTTP 는 없다.
 //!
 //! 토큰과 인가 코드는 SHA-256 해시로만 담는다. 인가 코드는 메모리에만 두고 60초 동안 한 번만
-//! 받는다. 갱신 토큰은 쓸 때마다 새 묶음으로 바뀌고, 넘겨준 묶음은 `access_hash` 를 비운 채
-//! 갱신 토큰이 만료될 때까지 남겨 둔다. 그 갱신 토큰이 다시 오면 재사용으로 보고 같은
+//! 받는다. 갱신 토큰은 쓸 때마다 새 묶음으로 바뀌지만 만료 시각은 처음 로그인한 때부터 센
+//! 그대로다. 넘겨준 묶음은 `access_hash` 를 비운 채 갱신 토큰이 만료될 때까지 남겨 둔다. 그 갱신 토큰이 다시 오면 재사용으로 보고 같은
 //! `family_id` 의 묶음을 모두 지운다. 토큰을 검사할 때마다 계정을 다시 읽어, 비활성 계정은
 //! 거절하고 스코프는 지금 역할이 허용하는 것으로 좁힌다.
 
@@ -347,7 +347,9 @@ impl OAuth {
         }
 
         let family_id = random_token();
-        let (grant, set) = self.mint(&family_id, &account.id, client_id, scopes, now, now);
+        let refresh_expires = now + self.config.refresh_ttl;
+        let (grant, set) =
+            self.mint(&family_id, &account.id, client_id, scopes, now, now, refresh_expires);
         {
             let _held = self.ledger.hold_grants();
             let mut all = self.ledger.store.grants().map_err(|_| OAuthError::storage())?;
@@ -396,8 +398,16 @@ impl OAuth {
             }
             all[i].access_hash.clear();
             all[i].access_expires = 0;
-            let (grant, set) =
-                self.mint(&old.family_id, &account.id, client_id, scopes, old.created_at, now);
+            // 갱신 토큰의 수명은 처음 로그인한 때부터 센다. 갱신해도 늘지 않는다.
+            let (grant, set) = self.mint(
+                &old.family_id,
+                &account.id,
+                client_id,
+                scopes,
+                old.created_at,
+                now,
+                old.refresh_expires,
+            );
             all.push(grant);
             self.save_grants(all, now)?;
             (account.id, set)
@@ -525,6 +535,7 @@ impl OAuth {
     }
 
     /// 새 토큰과 그 해시를 담은 묶음.
+    #[allow(clippy::too_many_arguments)]
     fn mint(
         &self,
         family_id: &str,
@@ -533,6 +544,7 @@ impl OAuth {
         scopes: Vec<String>,
         created_at: u64,
         now: u64,
+        refresh_expires: u64,
     ) -> (Grant, TokenSet) {
         let access_token = random_token();
         let refresh_token = random_token();
@@ -545,7 +557,7 @@ impl OAuth {
             access_hash: sha256_hex(&access_token),
             access_expires: now + self.config.access_ttl,
             refresh_hash: sha256_hex(&refresh_token),
-            refresh_expires: now + self.config.refresh_ttl,
+            refresh_expires,
             created_at,
             last_used_at: now,
         };
@@ -981,6 +993,21 @@ mod tests {
         let old = f.tokens(&client, "kim", "member");
         f.clock.advance(30 * DAY);
         assert_eq!(f.refused(&old.refresh_token, &client), "invalid_grant");
+    }
+
+    #[test]
+    fn refresh_lifetime_is_absolute() {
+        let f = fixture();
+        let client = f.client();
+        let first = f.tokens(&client, "kim", "member");
+        f.clock.advance(29 * DAY);
+        let second = f.oauth.refresh(&first.refresh_token, &client.client_id).unwrap();
+        let hash = sha256_hex(&second.refresh_token);
+        let grants = f.store.grants().unwrap();
+        let renewed = grants.iter().find(|g| g.refresh_hash == hash).unwrap();
+        assert_eq!(renewed.refresh_expires, START + 30 * DAY);
+        f.clock.advance(DAY + 1);
+        assert_eq!(f.refused(&second.refresh_token, &client), "invalid_grant");
     }
 
     #[test]
