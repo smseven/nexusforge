@@ -1,0 +1,3 @@
+name = "Go"
+description = "Go 와 자주 쓰는 모듈(chi, gin, testify, uuid 등)을 미리 받아 둔 이미지. 네트워크 없이 go mod tidy, 빌드, 테스트, 커버리지 측정이 된다."
+tag = "nexusforge/go:1"

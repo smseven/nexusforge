@@ -1,0 +1,15 @@
+#!/bin/sh
+# JaCoCo CSV 리포트(들)의 줄 커버리지 합계를 출력한다. 하네스의 coverage_regex 가 이 줄을 읽는다.
+# 출력: LINE COVERAGE: 85.30%
+reports=$(find . -path '*/build/reports/jacoco/test/jacocoTestReport.csv' -not -path './.cache/*' 2>/dev/null)
+if [ -z "$reports" ]; then
+  echo "JaCoCo 리포트가 없습니다. 먼저 gradle test jacocoTestReport 를 실행하세요." >&2
+  exit 1
+fi
+# 열: GROUP,PACKAGE,CLASS,INSTRUCTION_MISSED,INSTRUCTION_COVERED,BRANCH_MISSED,BRANCH_COVERED,LINE_MISSED,LINE_COVERED,...
+cat $reports | awk -F, 'NR > 1 && $1 != "GROUP" { missed += $8; covered += $9 }
+  END {
+    total = missed + covered
+    if (total == 0) { print "LINE COVERAGE: 0.00%"; exit 0 }
+    printf "LINE COVERAGE: %.2f%% (%d/%d lines)\n", 100 * covered / total, covered, total
+  }'

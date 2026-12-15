@@ -11,12 +11,25 @@ const SHOWN = 300;
 const FILTER_FROM = 12;
 
 /** 격리 작업 폴더의 파일 목록과 내용 보기. `version` 이 바뀌면 목록을 다시 읽는다. */
-export function Files({ runId, version }: { runId: string | null; version: number }) {
+export function Files({
+  runId,
+  version,
+  request,
+  onExport,
+}: {
+  runId: string | null;
+  version: number;
+  /** 다른 곳(승인 카드)에서 열어 달라고 한 파일. `n` 이 바뀔 때마다 연다. */
+  request?: { path: string; n: number } | null;
+  /** 폴더로 내보내기: 폴더를 고르는 창을 연다 */
+  onExport?: () => void;
+}) {
   const [files, setFiles] = useState<WorkspaceFile[]>([]);
   const [workspace, setWorkspace] = useState('');
   const [open, setOpen] = useState<{ path: string; content: string; truncated: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!runId) {
@@ -52,6 +65,20 @@ export function Files({ runId, version }: { runId: string | null; version: numbe
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version]);
+
+  useEffect(() => {
+    if (request && runId) show(request.path);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request?.n]);
+
+  const openWith = (opener: 'folder' | 'editor') => {
+    if (!runId) return;
+    setNotice(null);
+    api
+      .openWith(runId, opener)
+      .then(() => setNotice(opener === 'folder' ? '탐색기에서 열었습니다.' : 'VS Code 로 열었습니다.'))
+      .catch((e: Error) => setError(e.message));
+  };
 
   const show = (path: string) => {
     if (!runId) return;
@@ -94,6 +121,23 @@ export function Files({ runId, version }: { runId: string | null; version: numbe
       <p className="panel-note">
         격리 작업 폴더: <code>{workspace}</code>
       </p>
+      <div className="file-tools" role="toolbar" aria-label="작업 결과 꺼내기">
+        <a className={`btn${files.length === 0 ? ' is-disabled' : ''}`} href={files.length > 0 ? api.archiveUrl(runId) : undefined} download title="작업 폴더의 파일을 ZIP 하나로 받습니다(빌드 캐시 제외).">
+          ZIP 받기
+        </a>
+        {onExport && (
+          <button className="btn" onClick={onExport} disabled={files.length === 0} title="고른 폴더 아래에 새 폴더를 만들어 복사합니다. 있던 파일은 덮어쓰지 않습니다.">
+            폴더로 내보내기
+          </button>
+        )}
+        <button className="btn" onClick={() => openWith('folder')} title="이 PC 의 파일 탐색기로 작업 폴더를 엽니다.">
+          탐색기에서 열기
+        </button>
+        <button className="btn" onClick={() => openWith('editor')} title="VS Code(code 명령)로 작업 폴더를 엽니다.">
+          VS Code 로 열기
+        </button>
+      </div>
+      {notice && <p className="msg-ok" role="status">{notice}</p>}
       {error && <p className="msg-bad">{error}</p>}
       {files.length > FILTER_FROM && (
         <div className="file-filter">

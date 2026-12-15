@@ -2,8 +2,8 @@
 
 import { useState } from 'react';
 
-import { api } from '@/lib/api';
-import type { BriefField, BriefTemplate, EngineInfo, HarnessPreset } from '@/lib/types';
+import { api, ApiError } from '@/lib/api';
+import type { BriefField, BriefFile, BriefTemplate, EngineInfo, HarnessPreset } from '@/lib/types';
 import { useDialog } from '@/lib/ui';
 
 type Kind = BriefTemplate['kind'];
@@ -70,11 +70,18 @@ export function loadDraft(): ProjectBriefValue | null {
   }
 }
 
+const toFile = (v: ProjectBriefValue): BriefFile => ({
+  summary: v.summary,
+  fields: v.fields,
+  picks: Object.fromEntries(Object.entries(v.picks).filter(([, id]) => id)),
+});
+
 export function ProjectBrief({
   templates,
   presets,
-  engines = [],
-  defaultEngine = '',
+  engines,
+  defaultEngine,
+  folder,
   initial,
   restored,
   onApply,
@@ -83,10 +90,11 @@ export function ProjectBrief({
 }: {
   templates: BriefTemplate[];
   presets: HarnessPreset[];
-  /** AI 초안 작성에 쓸 수 있는 엔진 */
-  engines?: EngineInfo[];
-  /** 처음 골라 둘 엔진(지금 쓰는 엔진) */
-  defaultEngine?: string;
+  /** 초안을 써 줄 AI 엔진 */
+  engines: EngineInfo[];
+  defaultEngine: string;
+  /** 브리프 파일(.nexus-brief.md)을 둘 폴더의 기본값: 연결한 저장소 경로 */
+  folder: string;
   /** 지금 적용돼 있는 브리프, 또는 지난번에 쓴 것 */
   initial: ProjectBriefValue | null;
   /** `initial` 이 지난번에 쓴 것을 불러온 것인지 */
@@ -128,6 +136,81 @@ export function ProjectBrief({
     }
   };
   const dialog = useDialog<HTMLDivElement>(onClose);
+  const [idea, setIdea] = useState('');
+  const [engine, setEngine] = useState(defaultEngine || (engines.find((e) => e.available)?.id ?? ''));
+  const [working, setWorking] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [filePath, setFilePath] = useState(folder);
+  const [askOverwrite, setAskOverwrite] = useState(false);
+
+  const run = async (label: string, work: () => Promise<string>) => {
+    setWorking(label);
+    setMessage(null);
+    try {
+      setMessage({ ok: true, text: await work() });
+    } catch (e) {
+      setMessage({ ok: false, text: (e as Error).message });
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  /** 엔진이 쓴 초안으로 칸을 채운다. 채운 칸은 직접 고친 칸으로 보아 템플릿을 바꿔도 덮어쓰지 않는다. */
+  const fillDraft = () =>
+    run('draft', async () => {
+      const draft = await api.draftBrief(engine, undefined, idea, value.fields);
+      setValue((v) => {
+        const fields = { ...v.fields };
+        const edited = new Set(v.edited);
+        for (const f of FIELDS) {
+          if (draft.fields[f.id]?.trim()) {
+            fields[f.id] = draft.fields[f.id];
+            edited.add(f.id);
+          }
+        }
+        edited.add('summary');
+        return { ...v, summary: draft.summary, fields, edited: [...edited] };
+      });
+      return '초안을 채웠습니다. 사실과 다른 곳과 "(가정)" 표시를 확인하고 고친 뒤 적용하세요.';
+    });
+
+  const numberPrd = () =>
+    run('number', async () => {
+      const r = await api.numberRequirements(value.fields.prd);
+      if (r.added > 0) edit('prd', r.prd);
+      return r.added > 0
+        ? `인수 조건 ${r.added}개에 ID 를 붙였습니다(모두 ${r.total}개). 완료 게이트가 이 ID 로 테스트를 찾습니다.`
+        : r.total > 0
+          ? `이미 모든 인수 조건에 ID 가 있습니다(${r.total}개).`
+          : '"인수 조건" 제목 아래의 목록을 찾지 못했습니다. PRD 에 "### 인수 조건" 절을 두세요.';
+    });
+
+  const loadFile = () =>
+    run('load', async () => {
+      const { brief, file } = await api.loadBriefFile(filePath);
+      if (!brief) return `${file} 이(가) 이 폴더에 없습니다.`;
+      const picks = { ...emptyBrief().picks, ...brief.picks };
+      const fields = { ...emptyBrief().fields, ...brief.fields };
+      // 파일에서 읽은 내용은 사람이 쓴 것이다. 템플릿을 바꿔도 덮어쓰지 않는다.
+      const edited = (['summary', ...FIELDS.map((f) => f.id)] as ProjectBriefValue['edited']).filter((k) => (k === 'summary' ? brief.summary : fields[k as BriefField]).trim());
+      setValue({ picks, summary: brief.summary, fields, edited });
+      return `${file} 을(를) 불러왔습니다.`;
+    });
+
+  const saveFile = (overwrite: boolean) =>
+    run('save', async () => {
+      setAskOverwrite(false);
+      try {
+        const { path } = await api.saveBriefFile(filePath, toFile(value), overwrite);
+        return `${path} 에 저장했습니다. 저장소에 커밋하면 함께 쓰는 사람도 불러올 수 있습니다.`;
+      } catch (e) {
+        if (e instanceof ApiError && e.body.exists) {
+          setAskOverwrite(true);
+          return '같은 이름의 파일이 이미 있고 내용이 다릅니다. 덮어쓸지 골라 주세요.';
+        }
+        throw e;
+      }
+    });
 
   const pick = (kind: Kind, id: string) => templates.find((t) => t.kind === kind && t.id === id) ?? null;
   /** 고른 템플릿들의 같은 항목을 업종 → 아키텍처 → 언어 순으로 이어 붙인다. */
@@ -184,6 +267,42 @@ export function ProjectBrief({
         <div className="modal-body">
           <section className="gen-form">
             {restored && <p className="panel-note brief-restored">지난번에 적용한 내용을 불러왔습니다.</p>}
+            <div className="field" role="group" aria-label="AI 초안">
+              <span>AI 초안 (선택)</span>
+              <small className="field-hint">한두 줄 아이디어를 적으면 고른 템플릿을 바탕으로 엔진이 PRD 와 인수 조건(AC-1, AC-2…) 초안을 씁니다. 다듬은 뒤 적용하세요.</small>
+              <textarea value={idea} onChange={(e) => setIdea(e.target.value)} rows={3} maxLength={2000} placeholder="예: 동네 빵집이 하루 전에 빵을 예약받는 웹앱. 사장님 한 명이 관리." aria-label="아이디어" />
+              <div className="field-row">
+                <select className="select" value={engine} onChange={(e) => setEngine(e.target.value)} aria-label="초안을 쓸 엔진" disabled={working !== null}>
+                  {engines.map((e) => (
+                    <option key={e.id} value={e.id} disabled={!e.available}>
+                      {e.name}
+                      {e.available ? '' : ' (미설치)'}
+                    </option>
+                  ))}
+                </select>
+                <button type="button" className="btn" onClick={() => void fillDraft()} disabled={working !== null || !idea.trim() || !engine}>
+                  {working === 'draft' ? '쓰는 중…' : '초안 채우기'}
+                </button>
+              </div>
+            </div>
+            <div className="field" role="group" aria-label="브리프 파일">
+              <span>브리프 파일 (.nexus-brief.md)</span>
+              <small className="field-hint">프로젝트 폴더에 저장해 두면 브라우저나 PC 가 바뀌어도 같은 브리프로 시작합니다.</small>
+              <input value={filePath} onChange={(e) => setFilePath(e.target.value)} placeholder="프로젝트(저장소) 폴더 경로" aria-label="브리프 파일 폴더" spellCheck={false} />
+              <div className="field-row">
+                <button type="button" className="btn" onClick={() => void loadFile()} disabled={working !== null || !filePath.trim()}>
+                  불러오기
+                </button>
+                <button type="button" className="btn" onClick={() => void saveFile(false)} disabled={working !== null || !filePath.trim() || !value.summary.trim()}>
+                  저장
+                </button>
+                {askOverwrite && (
+                  <button type="button" className="btn btn-danger" onClick={() => void saveFile(true)} disabled={working !== null}>
+                    덮어쓰기
+                  </button>
+                )}
+              </div>
+            </div>
             {KINDS.map((k) => {
               const list = templates.filter((t) => t.kind === k.id);
               return (
@@ -257,6 +376,11 @@ export function ProjectBrief({
               <div key={f.id} className="field">
                 <span className="brief-label">
                   <label htmlFor={`brief-${f.id}`}>{f.label}</label>
+                  {f.id === 'prd' && (
+                    <button type="button" className="link" onClick={() => void numberPrd()} disabled={working !== null || !value.fields.prd.trim()} title="인수 조건 목록에서 ID 가 없는 항목에 AC-1, AC-2… 를 붙입니다.">
+                      요구사항 번호 붙이기
+                    </button>
+                  )}
                   {value.edited.includes(f.id) && (
                     <button type="button" className="link" onClick={() => refill(f.id)} title="직접 고친 내용을 버리고 고른 템플릿의 초안으로 되돌립니다.">
                       템플릿으로 되돌리기
@@ -280,7 +404,11 @@ export function ProjectBrief({
 
         <footer className="modal-foot">
           <div className="foot-msg">
-            {tooLong ? (
+            {message ? (
+              <span className={message.ok ? 'msg-ok' : 'msg-bad'} role="status">
+                {message.text}
+              </span>
+            ) : tooLong ? (
               <span className="msg-bad">
                 너무 깁니다: {length.toLocaleString()}자 / {LIMIT.toLocaleString()}자. 줄여야 적용할 수 있습니다.
               </span>

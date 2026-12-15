@@ -232,7 +232,7 @@ try {
 
   // 직접 고친 칸은 템플릿을 바꿔도 남고, 손대지 않은 칸만 바뀐다.
   await field('Coding convention (코딩 규칙)').fill('- 우리 팀 규칙: 함수는 30줄을 넘기지 않는다');
-  await pickIn('언어 · 프레임워크', /Rust/).click();
+  await pickIn('언어 · 프레임워크', /^Rust cargo/).click();
   assert.equal(await field('Coding convention (코딩 규칙)').inputValue(), '- 우리 팀 규칙: 함수는 30줄을 넘기지 않는다');
   assert((await field('Design stack (기술 스택)').inputValue()).includes('cargo'));
   await dialog.getByRole('button', { name: '템플릿으로 되돌리기' }).click();

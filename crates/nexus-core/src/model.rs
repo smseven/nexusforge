@@ -101,6 +101,9 @@ pub struct Step {
     /// 적지 않으면 바로 앞의 작업 단계(게이트가 아닌 단계)로 돌아간다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rework: Option<String>,
+    /// 이 단계에서 엔진과 주고받는 최대 횟수. 적지 않으면 기본값(`chat::MAX_ITERATIONS`)을 쓴다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u32>,
     #[serde(default)]
     pub handoff: Vec<Handoff>,
     // 아래 필드는 기본값이면 싣지 않는다: 이 필드가 생기기 전에 남긴 실행 설정 스냅샷의 해시가 그대로 맞아야 한다.
@@ -256,7 +259,15 @@ pub enum HookPhase {
 #[serde(tag = "type")]
 pub enum EventBody {
     #[serde(rename = "run.started", rename_all = "camelCase")]
-    RunStarted { sop_id: String, goal: String, provider: String, harness: String },
+    RunStarted {
+        sop_id: String,
+        goal: String,
+        provider: String,
+        harness: String,
+        /// 목표에 붙인 자료. 내용은 싣지 않고, 실행 기록 폴더의 `attachments` 에서 이름으로 읽는다.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<crate::attachments::Attachment>,
+    },
     #[serde(rename = "step.started", rename_all = "camelCase")]
     StepStarted { step_id: String, role: String, title: String },
     #[serde(rename = "skill.loaded", rename_all = "camelCase")]
@@ -289,7 +300,22 @@ pub enum EventBody {
         reason: Option<String>,
     },
     #[serde(rename = "checkpoint.saved", rename_all = "camelCase")]
-    CheckpointSaved { step_id: String, role: String, hash: String, files: usize },
+    CheckpointSaved {
+        step_id: String,
+        role: String,
+        hash: String,
+        files: usize,
+        /// 사본을 남긴 폴더 이름(`checkpoints/<snapshot>`). 없으면 되돌릴 수 없는 예전 기록이다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<String>,
+        /// 되돌리기 직전에 자동으로 남긴 사본인지. 되돌린 것을 다시 무를 때 쓴다.
+        #[serde(default, skip_serializing_if = "is_false")]
+        safety: bool,
+    },
+    /// 사람의 요청으로 작업 폴더를 `to_seq` 번 이벤트(`checkpoint.saved`)의 상태로 되돌렸다.
+    /// `step_id`·`role`·`hash`·`files` 는 그 체크포인트의 것이다. SOP 실행은 그 단계 다음부터 다시 할 수 있다.
+    #[serde(rename = "checkpoint.restored", rename_all = "camelCase")]
+    CheckpointRestored { step_id: String, role: String, hash: String, files: usize, to_seq: u64 },
     #[serde(rename = "exit.checked", rename_all = "camelCase")]
     ExitChecked { step_id: String, role: String, met: bool, items: Vec<ExitItem> },
     /// 완료 게이트에서 목표의 요구사항(ID 를 붙여 적은 것)마다 판정한 결과.
@@ -313,10 +339,38 @@ pub enum EventBody {
     /// `files` 는 일치한 줄이 있는 파일 수다. 찾은 내용은 싣지 않는다.
     #[serde(rename = "tool.search", rename_all = "camelCase")]
     ToolSearch { step_id: String, role: String, query: String, path: String, regex: bool, matches: usize, files: usize },
+    /// 엔진 호출을 시작했다. 받는 동안의 바이트 수는 기록하지 않고 `progress` 로만 흘려보낸다.
+    #[serde(rename = "engine.started", rename_all = "camelCase")]
+    EngineStarted { step_id: String, role: String, engine: String, iteration: u32, max_iterations: u32, prompt_chars: usize },
     #[serde(rename = "engine.call", rename_all = "camelCase")]
-    EngineCall { step_id: String, role: String, engine: String, duration_ms: u64, ok: bool },
+    EngineCall {
+        step_id: String,
+        role: String,
+        engine: String,
+        duration_ms: u64,
+        ok: bool,
+        /// 이번 지시(SOP 는 단계)에서 몇 번째 호출인지(1부터). 예전 기록에는 0.
+        #[serde(default)]
+        iteration: u32,
+        /// 보낸 프롬프트의 길이(문자)
+        #[serde(default)]
+        prompt_chars: usize,
+        /// 엔진 CLI 에서 받은 바이트
+        #[serde(default)]
+        bytes: u64,
+        /// 실패했을 때의 종류(`engines::ErrorKind`)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<crate::engines::ErrorKind>,
+    },
     #[serde(rename = "memory.saved", rename_all = "camelCase")]
-    MemorySaved { step_id: String, role: String, text: String },
+    MemorySaved {
+        step_id: String,
+        role: String,
+        text: String,
+        /// 이 메모를 쓰는 범위: 모든 프로젝트 또는 이 저장소
+        #[serde(default)]
+        scope: crate::memory::Scope,
+    },
     #[serde(rename = "turn.failed", rename_all = "camelCase")]
     TurnFailed { step_id: String, role: String, reason: String },
     #[serde(rename = "run.completed")]
@@ -326,6 +380,9 @@ pub enum EventBody {
     /// 사용자가 실행을 멈췄다. `step_id` 는 끝내지 못한 단계(재개하면 여기부터 다시 한다).
     #[serde(rename = "run.stopped", rename_all = "camelCase")]
     RunStopped { step_id: String, role: String },
+    /// 완료한 SOP 실행을 같은 작업 폴더에서 대화형 개발로 바꿨다. 이 뒤의 기록은 대화다.
+    #[serde(rename = "chat.continued", rename_all = "camelCase")]
+    ChatContinued { sop_id: String, engine: String },
     /// 멈춘 실행을 `step_id` 단계부터 다시 시작했다.
     #[serde(rename = "run.resumed", rename_all = "camelCase")]
     RunResumed { step_id: String, role: String },
@@ -393,6 +450,15 @@ pub struct RunEvent {
     pub run_id: String,
     #[serde(flatten)]
     pub body: EventBody,
+}
+
+/// 진행 중인 엔진 호출의 상태. 화면에만 흘려보내고 감사 로그에는 남기지 않는다(초마다 쌓이지 않게).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub step_id: String,
+    pub iteration: u32,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

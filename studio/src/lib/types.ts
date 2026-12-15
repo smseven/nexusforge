@@ -23,6 +23,8 @@ export interface Step {
   gate?: 'approval' | 'exit' | 'review' | null;
   /** 게이트에서 반려·미달(리뷰는 P1)이면 되돌아가 다시 할 단계 id. 없으면 바로 앞의 작업 단계 */
   rework?: string | null;
+  /** 이 단계에서 엔진과 주고받는 최대 횟수. 없으면 기본값(12) */
+  max_iterations?: number | null;
   handoff: { to: string; artifact: string }[];
   /** 사람이 실행을 시작할 때 뺄 수 있는 단계 */
   optional?: boolean;
@@ -86,6 +88,8 @@ export interface HarnessConfig {
     cpus: number;
     timeout_ms: number;
     allowed_commands: string[];
+    /** 이미지에 미리 받아 둬 네트워크 없이 쓸 수 있는 패키지 */
+    packages?: string[];
   };
   guardrails: { blocked_commands: string[]; blocked_paths: string[]; scan_secrets: boolean };
   hooks: { pre_exit: string[]; post_edit: Record<string, string[]> };
@@ -134,6 +138,8 @@ export interface MemoryEntry {
   ts: number;
   text: string;
   session: string;
+  /** global: 모든 프로젝트, repo: 이 저장소에서만 */
+  scope: 'global' | 'repo';
 }
 
 export interface InsightStats {
@@ -170,6 +176,12 @@ export interface SandboxStatus {
   ready: boolean;
   problem?: 'daemon' | 'image' | null;
   detail: string;
+  /** 이 이미지를 만들 수 있는 정의(templates/images). 공개 이미지면 없다. */
+  definition?: { id: string; name: string; description: string } | null;
+  /** 이 PC 의 이미지가 지금의 정의와 다른 내용으로 만들어졌는지 */
+  outdated?: boolean;
+  /** 진행 중이거나 끝난 이미지 만들기 */
+  build?: { state: 'running' | 'done' | 'failed'; log: string[]; error?: string | null } | null;
 }
 
 export interface EngineInfo {
@@ -183,6 +195,8 @@ export interface EngineInfo {
   attachments: string[];
   /** 고를 수 있는 모델. 고르지 않으면 CLI 의 기본 모델을 쓴다. */
   models: EngineModel[];
+  /** 모델을 고르는 옵션이 있어 모델을 추가할 수 있는지 */
+  modelArg: boolean;
 }
 
 export interface EngineModel {
@@ -260,6 +274,8 @@ export interface RunSummary {
   repo?: { source: string; branch: string } | null;
   commits: number;
   workspace: string;
+  /** 사람이 고정한 실행. 고정을 풀기 전에는 지울 수 없다. */
+  pinned: boolean;
   /**
    * 이어서 쓸 수 있는지: 서버가 아직 기억하고 있거나, 실행 설정 스냅샷으로 다시 만들 수 있다.
    * 아니면 읽기 전용으로 열린다.
@@ -338,6 +354,8 @@ export interface Committed {
 
 export interface Bootstrap {
   version: string;
+  /** 데스크톱 앱이면 OS 알림은 앱이 띄운다 */
+  desktop?: boolean;
   engines: EngineInfo[];
   provider: string;
   sops: Sop[];
@@ -380,7 +398,7 @@ export interface ExitItem {
 export type HandoffKind = 'artifact' | 'verify' | 'feedback';
 
 export type RunEventBody =
-  | { type: 'run.started'; sopId: string; goal: string; provider: string; harness: string }
+  | { type: 'run.started'; sopId: string; goal: string; provider: string; harness: string; attachments?: AttachmentInfo[] }
   | { type: 'step.started'; stepId: string; role: string; title: string }
   | { type: 'skill.loaded'; stepId: string; role: string; skill: string; tokens: number }
   | { type: 'agent.message'; stepId: string; role: string; text: string }
@@ -393,15 +411,29 @@ export type RunEventBody =
   | { type: 'handoff'; stepId: string; from: string; to: string; artifact: string; kind: HandoffKind }
   | { type: 'approval.requested'; stepId: string; role: string; summary: string }
   | { type: 'approval.resolved'; stepId: string; role: string; approved: boolean; reason?: string | null }
-  | { type: 'checkpoint.saved'; stepId: string; role: string; hash: string; files: number }
+  | { type: 'checkpoint.saved'; stepId: string; role: string; hash: string; files: number; snapshot?: string | null; safety?: boolean }
+  | { type: 'checkpoint.restored'; stepId: string; role: string; hash: string; files: number; toSeq: number }
+  | { type: 'chat.continued'; sopId: string; engine: string }
+  | { type: 'engine.started'; stepId: string; role: string; engine: string; iteration: number; maxIterations: number; promptChars: number }
   | { type: 'exit.checked'; stepId: string; role: string; met: boolean; items: ExitItem[] }
   | { type: 'requirements.checked'; stepId: string; role: string; required: boolean; items: RequirementItem[] }
   | { type: 'step.completed'; stepId: string; role: string }
   | { type: 'chat.user'; stepId: string; role: string; text: string; attachments?: AttachmentInfo[] }
   | { type: 'tool.read'; stepId: string; role: string; path: string; bytes: number }
   | { type: 'tool.search'; stepId: string; role: string; query: string; path: string; regex: boolean; matches: number; files: number }
-  | { type: 'engine.call'; stepId: string; role: string; engine: string; durationMs: number; ok: boolean }
-  | { type: 'memory.saved'; stepId: string; role: string; text: string }
+  | {
+      type: 'engine.call';
+      stepId: string;
+      role: string;
+      engine: string;
+      durationMs: number;
+      ok: boolean;
+      iteration?: number;
+      promptChars?: number;
+      bytes?: number;
+      error?: EngineErrorKind | null;
+    }
+  | { type: 'memory.saved'; stepId: string; role: string; text: string; scope?: 'global' | 'repo' }
   | { type: 'turn.failed'; stepId: string; role: string; reason: string }
   | { type: 'run.completed' }
   | { type: 'run.failed'; reason: string }
@@ -461,4 +493,59 @@ export interface ReferenceCheck {
   demoted: ReferenceDemoted[];
   skipped: ReferenceSkipped[];
   skippedMore: number;
+}
+
+export type EngineErrorKind = 'timeout' | 'login' | 'limit' | 'spawn' | 'output' | 'other';
+
+/** 엔진이 답하는 동안 받은 양. 기록에는 남지 않고 화면에만 온다. */
+export interface CallProgress {
+  stepId: string;
+  iteration: number;
+  bytes: number;
+}
+
+/** 대기 중인 승인의 검토 자료 */
+export interface ApprovalReview {
+  stepId: string;
+  /** named: 승인 단계의 설명에 이름이 나온 파일 */
+  files: { path: string; named: boolean }[];
+  /** 앞서 반려했으면 그 뒤로 달라진 내용 */
+  rework?: { reason?: string | null; diff: string; truncated: boolean } | null;
+}
+
+export interface EngineCheck {
+  installed: boolean;
+  version?: string | null;
+  ok: boolean;
+  durationMs: number;
+  errorKind?: EngineErrorKind | null;
+  error?: string | null;
+}
+
+/** `.nexus-brief.md` 의 내용 */
+export interface BriefFile {
+  summary: string;
+  fields: Partial<Record<BriefField, string>>;
+  picks: Partial<Record<BriefTemplate['kind'], string>>;
+}
+
+export interface StatGroup {
+  runs: number;
+  sopRuns: number;
+  completed: number;
+  failed: number;
+  firstChecks: number;
+  firstPassed: number;
+  healNeeded: number;
+  healed: number;
+  blocked: number;
+  circuitOpens: number;
+}
+
+export interface Dashboard {
+  real: StatGroup;
+  simulated: StatGroup;
+  steps: { sopId: string; stepId: string; title: string; count: number; avgMs: number; avgCalls: number; maxCalls: number }[];
+  engines: { engine: string; calls: number; failures: number; avgMs: number; avgPromptChars: number; errors: Record<string, number> }[];
+  proposals: { id: string; title: string; resolvedTs: number; before: StatGroup; after: StatGroup }[];
 }

@@ -1,0 +1,12 @@
+#!/bin/sh
+# 샌드박스의 next 명령. build 와 dev 는 webpack 으로 돌린다.
+# Turbopack 은 프로젝트 폴더 밖의 파일을 읽지 않아, 이 이미지가 패키지를 둔 /node_modules 를 찾지 못한다.
+case "$1" in
+  build|dev)
+    case " $* " in
+      *" --turbopack "*|*" --turbo "*|*" --webpack "*) ;;
+      *) set -- "$@" --webpack ;;
+    esac
+    ;;
+esac
+exec node /node_modules/next/dist/bin/next "$@"

@@ -1,0 +1,3 @@
+name = "Rust"
+description = "Rust 안정 버전, clippy, rustfmt, cargo-llvm-cov 와 자주 쓰는 크레이트(axum, tokio, serde 등)를 미리 받아 둔 이미지. 네트워크 없이 빌드·테스트·커버리지 측정이 된다."
+tag = "nexusforge/rust:1"

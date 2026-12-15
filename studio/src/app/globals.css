@@ -1945,6 +1945,24 @@ select:focus-visible,
   opacity: 0.6;
   cursor: wait;
 }
+/* 이미지를 만드는 동안 로그의 마지막 줄. 길면 잘라 보이고, 마우스를 올리면 최근 로그가 보인다. */
+.badge-sandbox .build-log {
+  max-width: 360px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+.badge-sandbox .build-log.is-bad {
+  color: var(--red-soft);
+}
+.rules dd.packages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
 
 /* ---------- 메모리 · 개선 제안 ---------- */
 
@@ -2758,6 +2776,297 @@ select:focus-visible,
 }
 .approval-reason::placeholder {
   color: var(--text-3);
+}
+
+/* ---------- 실행 중인 엔진 호출 ---------- */
+.call-status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.call-status i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cyan);
+  animation: call-pulse 1.2s ease-in-out infinite;
+}
+@keyframes call-pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .call-status i {
+    animation: none;
+  }
+}
+
+/* ---------- 목표에 붙인 자료 ---------- */
+.topbar-row.sop-files {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sop-files .composer-files {
+  margin: 0;
+}
+
+/* ---------- 승인 카드: 검토할 산출물, 반려 뒤 바뀐 내용 ---------- */
+.approval-files {
+  flex-wrap: wrap;
+}
+.approval .file-chip {
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+.approval .file-chip.is-named {
+  border-color: rgba(185, 160, 255, 0.6);
+}
+.approval-rework {
+  flex-direction: column;
+  align-items: stretch !important;
+  gap: 4px !important;
+}
+.approval-rework .link {
+  align-self: flex-start;
+}
+.approval-rework .file-content {
+  max-height: 260px;
+  margin: 0;
+}
+
+/* ---------- 체크포인트 되돌리기 ---------- */
+.tl-body .link {
+  margin-left: 6px;
+  font-size: 12px;
+}
+.restore-ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* ---------- 작업 결과 꺼내기 ---------- */
+.file-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.file-tools a.btn {
+  text-decoration: none;
+}
+.file-tools a.btn.is-disabled {
+  pointer-events: none;
+  opacity: 0.5;
+}
+.toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 560px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--glass);
+  box-shadow: 0 8px 24px var(--shadow);
+  font-size: 13px;
+}
+.toast code {
+  word-break: break-all;
+}
+
+/* ---------- 지난 실행: 거르기, 고정, 정리 ---------- */
+.history-tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.filter-chips .chip {
+  cursor: pointer;
+  border: 1px solid var(--line-2);
+}
+.filter-chips .chip:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+.history-list .pin {
+  flex: none;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-size: 15px;
+  color: var(--text-3);
+  padding: 2px 4px;
+}
+.history-list .pin.is-on {
+  color: var(--amber);
+}
+
+/* ---------- 엔진 점검 ---------- */
+.engine-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.engine-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.engine-card-head div {
+  display: flex;
+  flex-direction: column;
+}
+.engine-check {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+}
+.model-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.model-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.model-list code {
+  min-width: 190px;
+}
+.model-list span {
+  flex: 1;
+  color: var(--text-2);
+}
+.model-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.model-add .goal {
+  flex: 1 1 150px;
+  height: 32px;
+}
+
+/* ---------- 실행 통계 ---------- */
+.dashboard h4 {
+  margin: 18px 0 8px;
+}
+.dashboard h4:first-child {
+  margin-top: 0;
+}
+.stat-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+.stat-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.stat-tile b {
+  font-size: 26px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.stat-tile span {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.stat-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 10px;
+}
+.stat-table caption {
+  text-align: left;
+  padding: 4px 0 6px;
+  font-weight: 600;
+}
+.stat-table th,
+.stat-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.stat-table thead th {
+  font-weight: 500;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.stat-table th[scope='row'] {
+  font-weight: 500;
+}
+.stat-table th[scope='row'] small {
+  margin-left: 4px;
+}
+.stat-table .bar-col {
+  width: 40%;
+  position: relative;
+}
+/* 단계별 소요: 한 가지 값이라 한 색만 쓴다. 숫자는 글자 색으로 막대 옆에 둔다. */
+.stat-table .bar {
+  display: inline-block;
+  height: 10px;
+  min-width: 2px;
+  max-width: calc(100% - 64px);
+  border-radius: 0 4px 4px 0;
+  background: var(--cyan);
+  vertical-align: middle;
+}
+.stat-table .bar-value {
+  margin-left: 8px;
+  color: var(--text-2);
+}
+.stat-table.compare td,
+.stat-table.compare th {
+  width: 33%;
+}
+/* 승인 카드는 내용(산출물, 바뀐 내용)이 늘어도 줄어들지 않는다. 넘치는 만큼 타임라인이 줄어든다. */
+.side > .approval {
+  flex: none;
+  max-height: 60%;
+  overflow: auto;
 }
 
 /* ---------- 왼쪽 영역 탭: 역할 그래프 · 미리보기 ---------- */

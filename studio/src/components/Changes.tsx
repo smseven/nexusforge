@@ -24,6 +24,23 @@ function diffLineClass(line: string): string {
   return '';
 }
 
+/** unified diff 를 줄마다 색을 입혀 보여 준다. */
+export function DiffView({ diff, truncated, note = '' }: { diff: string; truncated: boolean; note?: string }) {
+  return (
+    <>
+      <pre className="file-content diff" aria-label="변경 내용">
+        {diff.split('\n').map((line, i) => (
+          <span key={i} className={diffLineClass(line)}>
+            {line}
+            {'\n'}
+          </span>
+        ))}
+      </pre>
+      {truncated && <p className="panel-note">변경이 커서 앞부분만 표시했습니다. {note}</p>}
+    </>
+  );
+}
+
 /**
  * 기존 저장소에서 가져온 작업 폴더의 변경을 보여 주고, 사람이 확인한 뒤 결과 브랜치에 커밋한다.
  * `version` 이 바뀌면 변경을 다시 읽는다. 커밋은 이 화면의 버튼으로만 일어난다.
@@ -162,15 +179,7 @@ export function Changes({
               </li>
             ))}
           </ul>
-          <pre className="file-content diff" aria-label="변경 내용">
-            {changes.diff.split('\n').map((line, i) => (
-              <span key={i} className={diffLineClass(line)}>
-                {line}
-                {'\n'}
-              </span>
-            ))}
-          </pre>
-          {changes.truncated && <p className="panel-note">변경이 커서 앞부분만 표시했습니다. 커밋에는 전체가 들어갑니다.</p>}
+          <DiffView diff={changes.diff} truncated={changes.truncated} note="커밋에는 전체가 들어갑니다." />
           {changes.secretsTotal > 0 && (
             <div className="secret-warning" role="alert">
               <b>시크릿으로 보이는 값이 {changes.secretsTotal}곳 있습니다</b>

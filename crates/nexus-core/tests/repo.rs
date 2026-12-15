@@ -180,8 +180,8 @@ async fn agent_edits_the_checkout_and_only_a_human_commit_reaches_the_branch() {
     assert!(changes.diff.contains("+export const sub") && changes.diff.contains("// sum"));
     assert!(!changes.committed);
     // 체크포인트는 바뀐 파일만 남긴다.
-    assert!(data.join("runs").join(&s.run.id).join("checkpoints/t1/src/sub.mjs").is_file());
-    assert!(!data.join("runs").join(&s.run.id).join("checkpoints/t1/README.md").exists());
+    assert!(data.join("runs").join(&s.run.id).join("checkpoints/t1-1/src/sub.mjs").is_file());
+    assert!(!data.join("runs").join(&s.run.id).join("checkpoints/t1-1/README.md").exists());
 
     // 에이전트의 턴이 끝나도 원본 저장소에는 아무것도 생기지 않는다.
     assert_eq!(git(&source, &["branch", "--list", "nexus/*"]), "");

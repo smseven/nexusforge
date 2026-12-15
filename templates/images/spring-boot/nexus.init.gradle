@@ -1,0 +1,15 @@
+// 샌드박스에서 모든 Java 프로젝트에 JaCoCo 를 붙인다. 프로젝트의 build.gradle 에 적지 않아도
+// `gradle test jacocoTestReport` 로 커버리지 CSV 가 나오고, nexus-coverage 가 그 합계를 출력한다.
+allprojects {
+    plugins.withId('java') {
+        project.apply plugin: 'jacoco'
+        project.tasks.named('jacocoTestReport') {
+            dependsOn project.tasks.named('test')
+            reports {
+                csv.required = true
+                xml.required = false
+                html.required = false
+            }
+        }
+    }
+}

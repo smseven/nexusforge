@@ -47,6 +47,53 @@ export interface RunView {
   reviews: ReviewView[];
   /** 실행을 시작할 때 읽어 둔 저장소 지침 파일 */
   instructions: InstructionFile[];
+  /** 지금 답을 기다리는 엔진 호출 */
+  call: { stepId: string; iteration: number; maxIterations: number; ts: number; engine: string } | null;
+}
+
+/**
+ * 되돌린 구간을 뺀 이벤트(Rust 의 `engine::effective_events` 와 같은 규칙).
+ * `checkpoint.restored` 를 만나면 그 체크포인트까지의 기록만 남기고 그 뒤를 잇는다.
+ * 단계의 체크포인트는 단계를 끝내기 직전에 남으므로, 이어지는 `step.completed` 까지를 체크포인트의 상태로 본다.
+ */
+export function effectiveEvents(events: RunEvent[]): RunEvent[] {
+  let at = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].type === 'checkpoint.restored') {
+      at = i;
+      break;
+    }
+  }
+  if (at < 0) return events;
+  const restored = events[at] as Extract<RunEvent, { type: 'checkpoint.restored' }>;
+  const saved = events.slice(0, at).findIndex((e) => e.seq === restored.toSeq);
+  if (saved < 0) return events;
+  let end = saved + 1;
+  const point = events[saved];
+  if (point.type === 'checkpoint.saved' && !point.safety) {
+    for (let i = saved + 1; i < at; i++) {
+      const e = events[i];
+      if (e.type === 'step.completed' && e.stepId === point.stepId) {
+        end = i + 1;
+        break;
+      }
+      if (e.type !== 'handoff') break;
+    }
+  }
+  return [...effectiveEvents(events.slice(0, end)), ...events.slice(at)];
+}
+
+/** 대화로 이어 간 SOP 실행이면 그 지점 뒤의 기록(대화)만. 저장소 연결은 앞에서 가져온다. */
+export function chatPart(events: RunEvent[]): RunEvent[] {
+  let cut = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].type === 'chat.continued') {
+      cut = i;
+      break;
+    }
+  }
+  if (cut < 0) return events;
+  return [...events.slice(0, cut).filter((e) => e.type === 'repo.attached'), ...events.slice(cut + 1)];
 }
 
 const emptyRole = (): RoleView => ({
@@ -60,7 +107,10 @@ const emptyRole = (): RoleView => ({
 });
 
 /** 이벤트 목록에서 화면 상태를 계산한다. 이벤트만 있으면 언제든 같은 화면을 다시 만들 수 있다. */
-export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
+export function deriveRun(sop: Sop, all: RunEvent[]): RunView {
+  // 커밋은 되돌려도 없던 일이 아니다. 나머지 상태는 되돌린 구간을 뺀 기록으로 계산한다.
+  const scoped = sop.interactive ? chatPart(all) : all;
+  const events = effectiveEvents(scoped);
   const view: RunView = {
     status: 'idle',
     harness: null,
@@ -77,12 +127,33 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
     skipped: {},
     reviews: [],
     instructions: [],
+    call: null,
   };
   const role = (id: string) => (view.roles[id] ??= emptyRole());
   const harnessId = sop.roles.find((r) => r.kind === 'harness')?.id;
 
+  for (const e of scoped) if (e.type === 'repo.committed') view.commits.push({ commit: e.commit, files: e.files, message: e.message });
   for (const e of events) {
+    if (e.type !== 'engine.started' && e.type !== 'handoff' && e.type !== 'skill.loaded') {
+      if (view.call && ('stepId' in e ? e.stepId === view.call.stepId : true)) {
+        // 답이 왔거나 단계가 끝났다.
+        if (e.type === 'engine.call' || e.type === 'step.completed' || e.type === 'turn.failed' || e.type.startsWith('run.')) view.call = null;
+      }
+    }
     switch (e.type) {
+      case 'engine.started':
+        view.call = { stepId: e.stepId, iteration: e.iteration, maxIterations: e.maxIterations, ts: e.ts, engine: e.engine };
+        break;
+      case 'checkpoint.restored':
+        if (!sop.interactive) {
+          view.status = 'stopped';
+          view.approval = null;
+          view.activeStep = null;
+          view.stoppedAt = null;
+          view.exit = null;
+        }
+        Object.assign(role(e.role), { status: 'idle', activity: `체크포인트로 되돌림`, tone: 'warn' });
+        break;
       case 'run.started':
         view.status = 'running';
         view.harness = e.harness;
@@ -286,9 +357,6 @@ export function deriveRun(sop: Sop, events: RunEvent[]): RunView {
         break;
       case 'repo.attached':
         view.repo = { source: e.source, base: e.base, baseBranch: e.baseBranch, branch: e.branch, dirty: e.dirty };
-        break;
-      case 'repo.committed':
-        view.commits.push({ commit: e.commit, files: e.files, message: e.message });
         break;
       case 'run.failed':
         view.status = 'failed';

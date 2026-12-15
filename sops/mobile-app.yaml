@@ -45,12 +45,14 @@ steps:
     handoff: [{ to: mobile, artifact: 승인된 설계 }]
   - id: core
     role: mobile
+    max_iterations: 24
     title: 로직과 프로젝트 뼈대
     goal: 파일은 한 번에 3개 이하로 나눠 쓴다. package.json, tsconfig.json, app.json과 src/domain·src/data의 로직(.ts)을 만들고 각 로직 옆에 node:test 테스트를 쓴 뒤 node --test로 통과를 확인한다. 저장소는 인터페이스로 받아 테스트에서 가짜를 쓴다.
     skills: [expo-react-native]
     verify: harness
   - id: screens
     role: mobile
+    max_iterations: 24
     title: 화면 구현과 연결
     goal: 파일은 한 번에 3개 이하로 나눠 쓴다. docs/ux.md의 모든 화면을 app/과 src/ui/에 구현하고 로직과 연결한다. 화면별 상태와 접근성 라벨을 빠짐없이 넣는다. 화면에 넣을 계산이 생기면 로직으로 옮기고 테스트한다. 구현한 화면과 아직 못 한 것을 요약한다.
     skills: [expo-react-native]

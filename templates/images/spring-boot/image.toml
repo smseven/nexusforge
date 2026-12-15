@@ -1,0 +1,3 @@
+name = "Spring Boot (Gradle)"
+description = "JDK 21, Gradle 9 와 Spring Boot 4.1 스타터(webmvc, validation, data-jpa, h2, actuator, test)를 미리 받아 둔 이미지. 네트워크 없이 gradle 빌드·테스트와 JaCoCo 커버리지 측정이 된다."
+tag = "nexusforge/spring-boot:1"

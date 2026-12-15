@@ -3,7 +3,8 @@
 #
 # 항목 추가만으로 엔진이 늘어난다:
 #   command     프롬프트를 표준 입력으로 받아 답을 표준 출력으로 내는 명령
-#   output      "text" (표준 출력 전체가 답) 또는 "json" (json_field 의 문자열이 답)
+#   output      "text" (표준 출력 전체가 답), "json" (json_field 의 문자열이 답),
+#               "stream-json" (줄 단위 JSON. 마지막 result 줄이 답이고, 그 앞의 줄은 Studio 가 받는 양을 보여 주는 데 쓴다)
 #   login_hint  인증이 안 돼 있을 때 사용자에게 보여 줄 안내
 #   model_arg   모델을 고르는 옵션. {model} 자리에 고른 모델의 id 가 들어간다.
 #               command 에 {model_arg} 를 적으면 그 자리에, 없으면 명령 끝에 붙는다
@@ -14,9 +15,8 @@
 id = "claude"
 name = "Claude (Claude Code 구독)"
 description = "Claude Code CLI 를 도구 없이 호출한다."
-command = 'claude -p --output-format json --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence'
-output = "json"
-json_field = "result"
+command = 'claude -p --output-format stream-json --verbose --include-partial-messages --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence'
+output = "stream-json"
 login_hint = "터미널에서 claude 를 실행한 뒤 /login 으로 구독 계정에 로그인하세요."
 timeout_ms = 180000
 model_arg = "--model {model}"
@@ -27,7 +27,7 @@ model_arg = "--model {model}"
 #   kinds    받는 자료 종류: "image", "pdf"
 [engine.attachments]
 mode = "messages"
-command = 'claude -p --input-format stream-json --output-format stream-json --verbose --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence'
+command = 'claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence'
 kinds = ["image", "pdf"]
 
 [[engine.model]]

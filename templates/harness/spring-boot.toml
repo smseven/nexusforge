@@ -1,28 +1,45 @@
 [template]
-name = "Spring Boot"
+name = "Spring Boot (Gradle)"
 stack = "java"
-description = "Gradle 컴파일과 테스트 통과. 운영 DB 변경 명령을 차단한다. 커버리지 기준은 JaCoCo 리포트 형식에 맞춰 켠다."
+description = "Gradle 컴파일과 테스트, JaCoCo 줄 커버리지 70%. 운영 DB 변경 명령을 차단한다. 이미지(nexusforge/spring-boot:1)는 Studio 에서 만든다."
 
 [sandbox]
 runtime = "docker"
-image = "eclipse-temurin:21-jdk"
+image = "nexusforge/spring-boot:1"
 network = "none"
-memory_mb = 1024
+memory_mb = 4096
 cpus = 2.0
-timeout_ms = 180000
-allowed_commands = ["gradlew compileJava", "gradlew test", "gradlew check", "git status", "git diff"]
+# 첫 명령은 Gradle 이 빌드 스크립트 컴파일 캐시를 만들어 2분 안팎 걸린다. 캐시는 .cache 에 남는다.
+timeout_ms = 600000
+allowed_commands = ["gradle", "git status", "git diff"]
+packages = [
+  "gradle 9.9.3 (wrapper 없음: gradlew 대신 gradle 명령)",
+  "org.springframework.boot 4.1.3 (Gradle 플러그인, 이 버전 그대로)",
+  "io.spring.dependency-management 1.1.7",
+  "spring-boot-starter-web / spring-boot-starter-webmvc",
+  "spring-boot-starter-validation",
+  "spring-boot-starter-data-jpa",
+  "spring-boot-starter-actuator",
+  "h2 (runtimeOnly)",
+  "spring-boot-starter-test / spring-boot-starter-webmvc-test / spring-boot-starter-data-jpa-test",
+  "junit-platform-launcher (testRuntimeOnly)",
+  "mavenCentral() 저장소만 (repositories 에 다른 저장소를 더하면 받아 둔 캐시를 쓰지 못한다)",
+]
 
 [guardrails]
-blocked_commands = ["git push -f", "git push --force", "rm -rf", "DROP TABLE", "TRUNCATE", "bootRun --args=--spring.profiles.active=prod"]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "DROP TABLE", "TRUNCATE", "bootRun --args=--spring.profiles.active=prod", "gradlew"]
 blocked_paths = [".env", ".git", "application-prod.yml", "application-prod.properties"]
 scan_secrets = true
 
 [hooks]
-pre_exit = ["gradlew test"]
+# JaCoCo 는 이미지가 모든 Java 프로젝트에 붙인다. nexus-coverage 가 리포트의 줄 커버리지 합계를 출력한다.
+pre_exit = ["gradle -q test jacocoTestReport && nexus-coverage"]
 
 [hooks.post_edit]
-java = ["gradlew compileJava"]
+java = ["gradle -q compileJava compileTestJava"]
 
 [exit_criteria]
 require_hooks_pass = true
+min_test_coverage = 70.0
+coverage_regex = 'LINE COVERAGE: ([\d.]+)%'
 max_self_heal_retries = 3

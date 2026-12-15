@@ -6,8 +6,8 @@ harness: rust
 
 ## Design stack
 - 언어: Rust stable, 최신 edition. 빌드와 테스트는 cargo.
-- 검증: 파일을 쓸 때마다 `cargo check` 와 `cargo clippy -- -D warnings`, 완료 전에 `cargo test`.
-- 전제: 필요한 크레이트가 컨테이너 이미지나 vendor 폴더에 이미 있어야 한다. 샌드박스 안에서는 내려받을 수 없다.
+- 검증: 파일을 쓸 때마다 `cargo check` 와 `cargo clippy -- -D warnings`, 완료 전에 `cargo llvm-cov` 로 테스트와 줄 커버리지 80% 이상.
+- 의존성: 샌드박스 이미지에 받아 둔 크레이트만 쓴다(axum, tokio, serde, clap, tracing, rusqlite 등). 웹 서버는 axum, 비동기는 tokio.
 
 ## Coding convention
 - 이름: 함수·변수·모듈은 snake_case, 타입과 트레이트는 PascalCase, 상수는 UPPER_SNAKE_CASE.

@@ -3,6 +3,9 @@
 import type { Finding, RunEvent, Sop } from '@/lib/types';
 import { useStickToBottom } from '@/lib/ui';
 
+import { useState } from 'react';
+
+import { ERROR_LABEL } from './EngineManager';
 import { DEMOTE_REASON, SKIP_REASON } from './ReferenceField';
 
 const RULE_LABEL: Record<string, string> = {
@@ -48,12 +51,57 @@ function Row({ tone, tag, children }: { tone: string; tag: string; children: Rea
   );
 }
 
-export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) => string }) {
+/** 체크포인트 되돌리기. 한 번 더 눌러 확인받는다. */
+function RestoreButton({ onRestore, disabled }: { onRestore: () => Promise<void>; disabled: boolean }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  if (!asking) {
+    return (
+      <button className="link" onClick={() => setAsking(true)} disabled={disabled} title={disabled ? '에이전트가 작업 중일 때는 되돌릴 수 없습니다.' : '작업 폴더를 이 시점의 상태로 되돌립니다.'}>
+        이 시점으로 되돌리기
+      </button>
+    );
+  }
+  return (
+    <span className="restore-ask" role="alertdialog" aria-label="체크포인트 되돌리기">
+      그 뒤의 파일 변경이 사라집니다. 지금 상태는 따로 남겨 다시 되돌릴 수 있습니다.
+      <button
+        className="btn btn-danger"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          void onRestore().finally(() => {
+            setBusy(false);
+            setAsking(false);
+          });
+        }}
+      >
+        {busy ? '되돌리는 중…' : '되돌리기'}
+      </button>
+      <button className="btn btn-ghost" onClick={() => setAsking(false)} disabled={busy}>
+        취소
+      </button>
+    </span>
+  );
+}
+
+/** 체크포인트를 되돌릴 수 있게 하는 것: 작업 중인지와 되돌리는 동작 */
+export interface Restorer {
+  busy: boolean;
+  restore: (seq: number) => Promise<void>;
+}
+
+export function EventRow({ e, roleName, restorer }: { e: RunEvent; roleName: (id: string) => string; restorer?: Restorer }) {
   switch (e.type) {
     case 'run.started':
       return (
         <Row tone="info" tag="시작">
           <b>{e.goal.split(/\r?\n/)[0]}</b>
+          {e.attachments && e.attachments.length > 0 && (
+            <small>
+              붙인 자료 {e.attachments.length}개: {e.attachments.map((a) => a.name).join(', ')}
+            </small>
+          )}
           {/* 프로젝트 브리프처럼 여러 줄인 목표는 첫 줄만 보이고, 나머지는 펼쳐서 본다. */}
           {/\n/.test(e.goal.trim()) && (
             <details>
@@ -156,8 +204,22 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
       );
     case 'checkpoint.saved':
       return (
-        <Row tone="dim" tag="체크포인트">
-          <code>{e.hash}</code> <small>파일 {e.files}개</small>
+        <Row tone="dim" tag={e.safety ? '되돌리기 전' : '체크포인트'}>
+          <code>{e.hash}</code> <small>파일 {e.files}개{e.safety ? ' · 되돌리기 직전의 상태' : ''}</small>
+          {restorer && e.snapshot && <RestoreButton disabled={restorer.busy} onRestore={() => restorer.restore(e.seq)} />}
+        </Row>
+      );
+    case 'checkpoint.restored':
+      return (
+        <Row tone="warn" tag="되돌림">
+          <b>작업 폴더를 체크포인트 {e.hash} 로 되돌렸습니다</b>
+          <small>{e.stepId} 시점 · 파일 {e.files}개. 이 뒤의 파일 변경은 사라졌습니다.</small>
+        </Row>
+      );
+    case 'chat.continued':
+      return (
+        <Row tone="info" tag="대화로">
+          <b>SOP 실행을 마치고 같은 작업 폴더에서 대화로 이어 갑니다</b>
         </Row>
       );
     case 'requirements.checked': {
@@ -220,13 +282,17 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
     case 'memory.saved':
       return (
         <Row tone="skill" tag="기억">
-          {e.text}
+          {e.text} {e.scope === 'repo' && <small>이 저장소</small>}
         </Row>
       );
     case 'engine.call':
       return (
         <Row tone={e.ok ? 'dim' : 'bad'} tag="엔진">
-          {e.engine} <small>{(e.durationMs / 1000).toFixed(1)}초{e.ok ? '' : ' · 실패'}</small>
+          {e.engine}{' '}
+          <small>
+            {e.iteration ? `${e.iteration}회차 · ` : ''}
+            {(e.durationMs / 1000).toFixed(1)}초{e.ok ? '' : ` · 실패${e.error ? `(${ERROR_LABEL[e.error]})` : ''}`}
+          </small>
         </Row>
       );
     case 'turn.failed':
@@ -353,13 +419,22 @@ export function EventRow({ e, roleName }: { e: RunEvent; roleName: (id: string) 
   }
 }
 
-export function Timeline({ sop, events, filterRole }: { sop: Sop; events: RunEvent[]; filterRole: string | null }) {
+/** 타임라인의 단계 번호. 대화의 지시는 `t3` 처럼 번호가 붙어 있고, 대화로 이어 간 실행에는 SOP 의 단계도 남아 있다. */
+function stepNumber(sop: Sop, stepId: string): string {
+  const turn = /^t(\d+)$/.exec(stepId);
+  if (turn) return turn[1];
+  const index = sop.steps.findIndex((s) => s.id === stepId);
+  return index >= 0 ? String(index + 1) : '·';
+}
+
+export function Timeline({ sop, events, filterRole, restorer }: { sop: Sop; events: RunEvent[]; filterRole: string | null; restorer?: Restorer }) {
   const roleName = (id: string) => sop.roles.find((r) => r.id === id)?.name ?? id;
   // 새 이벤트가 오면 맨 아래를 따라가되, 위로 올려 읽는 중이면 그대로 둔다.
   const scroll = useStickToBottom<HTMLDivElement>(events.length);
 
   const visible = events.filter((e) => {
-    if (e.type === 'step.completed') return false;
+    // 호출 시작은 상태 바에 보이고, 끝나면 `engine.call` 이 남는다.
+    if (e.type === 'step.completed' || e.type === 'engine.started') return false;
     if (!filterRole) return true;
     if (e.type === 'handoff') return e.from === filterRole || e.to === filterRole;
     return !('role' in e) || e.role === filterRole;
@@ -379,12 +454,12 @@ export function Timeline({ sop, events, filterRole }: { sop: Sop; events: RunEve
       {visible.map((e) =>
         e.type === 'step.started' ? (
           <div key={e.seq} className="tl-step">
-            <i>{sop.interactive ? e.stepId.replace(/^t/, '') : sop.steps.findIndex((s) => s.id === e.stepId) + 1}</i>
+            <i>{stepNumber(sop, e.stepId)}</i>
             <b>{e.title}</b>
             <span>{roleName(e.role)}</span>
           </div>
         ) : (
-          <EventRow key={e.seq} e={e} roleName={roleName} />
+          <EventRow key={e.seq} e={e} roleName={roleName} restorer={restorer} />
         ),
       )}
     </div>

@@ -1,6 +1,10 @@
 //! NexusForge API 서버. Studio 정적 파일과 실행 API(SSE 포함)를 한 포트에서 제공한다.
 //! 웹 서버 바이너리와 데스크톱 앱이 같은 `serve` 를 쓴다.
 
+mod control;
+mod tools;
+mod work;
+
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -23,8 +27,8 @@ use nexus_core::folders;
 use nexus_core::generator::{self, GenerateRequest};
 use nexus_core::guardrails;
 use nexus_core::history;
+use nexus_core::images;
 use nexus_core::insights::{self, ProposalStore};
-use nexus_core::memory::MemoryStore;
 use nexus_core::model::{EventBody, RunStatus};
 use nexus_core::repo::{self, RepoLink};
 use nexus_core::preview::PreviewServer;
@@ -41,6 +45,8 @@ use tokio_stream::wrappers::BroadcastStream;
 use axum::http::{header, HeaderValue, Method};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
+
+pub use control::{Control, Notice, Notifier};
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -60,9 +66,38 @@ struct AppState {
     chats: Mutex<HashMap<String, Arc<ChatSession>>>,
     /// SOP 실행을 재개할 때 다시 쓰는 엔진·SOP·목표. 시작할 때 고정한 것을 그대로 쓴다.
     sop_runs: Mutex<HashMap<String, SopRun>>,
+    /// 이미지 정의 id → 진행 중이거나 끝난 이미지 빌드. 서버를 다시 시작하면 잊는다(만든 이미지는 Docker 에 남는다).
+    builds: Mutex<HashMap<String, ImageBuild>>,
+    /// 사람이 봐야 할 일을 알릴 곳(데스크톱 앱의 OS 알림). 웹 서버에는 없고, 브라우저가 스스로 알린다.
+    notifier: Option<Notifier>,
     /// 사람이 띄운 미리보기 서버. 실행마다 하나. 띄우는 동안 같은 실행의 미리보기를 또 띄우지 않게 잠근 채 띄운다.
     previews: tokio::sync::Mutex<HashMap<String, Arc<PreviewServer>>>,
 }
+
+/// 지난 실행 목록에서 돌려주는 최대 개수(고정한 실행은 따로 더한다)
+const HISTORY_LIMIT: usize = 300;
+
+/// 실행을 서버의 기억에 넣는다.
+fn remember_run(state: &Shared, runs: &mut HashMap<String, Arc<Run>>, run: &Arc<Run>) {
+    if let Some(notifier) = &state.notifier {
+        control::watch(notifier.clone(), run);
+    }
+    runs.insert(run.id.clone(), run.clone());
+}
+
+/// Studio 의 "이미지 만들기" 로 시작한 `docker build` 한 건
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageBuild {
+    /// running, done, failed
+    state: &'static str,
+    /// 로그의 마지막 줄들
+    log: std::collections::VecDeque<String>,
+    error: Option<String>,
+}
+
+/// 빌드 로그를 몇 줄까지 기억할지
+const BUILD_LOG_LINES: usize = 200;
 
 #[derive(Clone)]
 struct SopRun {
@@ -161,6 +196,8 @@ async fn bootstrap(State(state): State<Shared>) -> Result<Json<Value>, ApiError>
                 "attachments": e.attachments.as_ref().map(|a| a.kinds.clone()).unwrap_or_default(),
                 // 고를 수 있는 모델. 고르지 않으면 CLI 의 기본 모델을 쓴다.
                 "models": e.model_choices(),
+                // 모델 옵션이 있어 모델을 추가할 수 있는지
+                "modelArg": e.model_arg.is_some(),
             })
         })
         .collect();
@@ -168,6 +205,8 @@ async fn bootstrap(State(state): State<Shared>) -> Result<Json<Value>, ApiError>
         "engines": engines,
         "version": env!("CARGO_PKG_VERSION"),
         "provider": "simulated",
+        // 데스크톱 앱이면 OS 알림은 앱이 띄운다. 화면이 브라우저 알림을 따로 요청하지 않는다.
+        "desktop": state.notifier.is_some(),
         "sops": sops,
         "skills": skills.meta(),
         "harness": harness,
@@ -198,6 +237,9 @@ struct StartRun {
     /// 이번 실행에서 뺄 단계 id. SOP 에 `optional: true` 로 적힌 단계만 뺄 수 있다.
     #[serde(default)]
     skip_steps: Vec<String>,
+    /// 목표에 붙인 자료(이미지, PDF, 글 파일). AI 엔진으로 실행할 때만 쓴다. 모든 단계의 에이전트가 함께 본다.
+    #[serde(default)]
+    attachments: Vec<Upload>,
 }
 
 /// 참조 문서 폴더를 훑어, 실행에 연결할 폴더와 요약을 만든다. 경로가 비어 있으면 None.
@@ -323,6 +365,11 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         (Arc::new(LlmProvider(model)), Some(kinds))
     } else { (Arc::new(SimulatedProvider::new(&root)), None) };
     let skills = SkillRegistry::load(&root).map_err(bad)?;
+    let uploads = match &media_kinds {
+        Some(kinds) => work::decode_uploads(req.attachments, kinds)?,
+        None if req.attachments.is_empty() => Vec::new(),
+        None => return Err(api_error(StatusCode::BAD_REQUEST, "시뮬레이션 에이전트는 붙인 자료를 보지 않습니다. AI 엔진을 고르거나 자료를 빼세요")),
+    };
     let reference = match &media_kinds {
         Some(kinds) => inspect_reference(req.reference_path.as_deref(), &config, kinds).await?,
         None => None,
@@ -330,6 +377,8 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
     // 스냅샷에는 사용자가 고른 하네스를 그대로 남긴다(저장소 보호 규칙은 다시 만들 때 더한다).
     let chosen = config.clone();
     let run = create_run(&state, &sop.id, req.repo_path.as_deref(), &mut config).await?;
+    let attached = work::save_uploads(&attachments::Store::new(run.dir()), &uploads)
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     save_snapshot(&run, RunSettings {
         kind: RunKind::Sop,
         engine: req.engine.clone(),
@@ -351,11 +400,11 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         provider,
         pace_ms: state.cfg.pace_ms,
     });
-    state.runs.lock().unwrap().insert(run.id.clone(), run.clone());
+    remember_run(&state, &mut state.runs.lock().unwrap(), &run);
     state.sop_runs.lock().unwrap().insert(run.id.clone(), SopRun { engine: engine.clone(), sop: sop.clone(), goal: goal.clone() });
     let id = run.id.clone();
     let repo = run.repo().cloned();
-    tokio::spawn(async move { engine.execute(run, sop, goal).await });
+    tokio::spawn(async move { engine.execute_with(run, sop, goal, attached).await });
     Ok(Json(json!({ "runId": id, "repo": repo })))
 }
 
@@ -469,7 +518,7 @@ async fn list_runs(State(state): State<Shared>) -> Result<Json<Value>, ApiError>
     // 서버가 기억하지 못하는 실행은 실행 설정 스냅샷이 있고 그 엔진을 쓸 수 있으면 이어서 쓸 수 있다.
     let runs = tokio::task::spawn_blocking(move || {
         let engines = load_engines(&root).unwrap_or_default();
-        history::list(&data, 100)
+        history::list(&data, HISTORY_LIMIT)
             .into_iter()
             .map(|run| {
                 let restorable = RunSnapshot::load(&data.join("runs").join(&run.id))
@@ -525,7 +574,7 @@ fn find_run(state: &Shared, id: &str) -> Result<Arc<Run>, ApiError> {
             return Ok(run.clone());
         }
         let run = Run::open(&state.cfg.data, id).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-        runs.insert(id.to_string(), run.clone());
+        remember_run(state, &mut runs, &run);
         run
     };
     // 되살리지 못하면 읽기 전용이다. 사유는 재개하거나 지시할 때 알려 준다.
@@ -567,12 +616,29 @@ async fn run_events(
     let last = past.last().map(|e| e.seq).unwrap_or(0);
     // 화면이 느려 놓친 이벤트가 생기면(Lagged) 흐름을 끝낸다. 화면이 다시 붙으면서 기록에서 빠진 것을 이어받는다.
     // 조용히 건너뛰면 화면 상태가 기록과 어긋난 채로 남는다.
-    let live = BroadcastStream::new(rx)
-        .take_while(|r| futures::future::ready(r.is_ok()))
-        .filter_map(move |r| async move { r.ok().filter(|e| e.seq > last) });
-    let stream = stream::iter(past.into_iter().filter(move |e| e.seq > after))
-        .chain(live)
-        .map(|e| Ok(Event::default().id(e.seq.to_string()).data(serde_json::to_string(&e).unwrap_or_default())));
+    // 엔진이 답하는 동안의 진행(`progress`)은 번호 없이 함께 보낸다. 기록이 아니므로 놓쳐도 되고, 이어받기에도 들지 않는다.
+    enum Message {
+        Event(Box<nexus_core::model::RunEvent>),
+        Progress(nexus_core::model::Progress),
+        Lost,
+    }
+    let progress = BroadcastStream::new(run.subscribe_progress())
+        .filter_map(|r| futures::future::ready(r.ok().map(Message::Progress)));
+    // 실행이 서버의 기억에서 사라지면(삭제, 대화로 바꾸기) 이벤트 흐름이 끝난다. 그때도 연결을 끝내 화면이 다시 붙게 한다.
+    let events = BroadcastStream::new(rx)
+        .map(|r| r.map_or(Message::Lost, |e| Message::Event(Box::new(e))))
+        .chain(stream::once(futures::future::ready(Message::Lost)));
+    drop(run);
+    let live = stream::select(events, progress)
+        .take_while(|m| futures::future::ready(!matches!(m, Message::Lost)))
+        .filter(move |m| futures::future::ready(!matches!(m, Message::Event(e) if e.seq <= last)));
+    let stream = stream::iter(past.into_iter().filter(move |e| e.seq > after).map(|e| Message::Event(Box::new(e)))).chain(live).map(|m| {
+        Ok(match m {
+            Message::Event(e) => Event::default().id(e.seq.to_string()).data(serde_json::to_string(&e).unwrap_or_default()),
+            Message::Progress(p) => Event::default().event("progress").data(serde_json::to_string(&p).unwrap_or_default()),
+            Message::Lost => Event::default().comment("end"),
+        })
+    });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -772,7 +838,7 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
     let session = ChatSession::with_run(run, &sop, model, config, skills, &state.cfg.data).map_err(bad)?;
     session.set_brief(brief);
     let id = session.run.id.clone();
-    state.runs.lock().unwrap().insert(id.clone(), session.run.clone());
+    remember_run(&state, &mut state.runs.lock().unwrap(), &session.run);
     state.chats.lock().unwrap().insert(id.clone(), session.clone());
     Ok(Json(json!({
         "sessionId": id,
@@ -823,35 +889,18 @@ async fn chat_message(
     if text.is_empty() && req.attachments.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "메시지를 입력하세요"));
     }
-    if req.attachments.len() > attachments::PER_MESSAGE {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            format!("자료는 한 번에 {}개까지 넘길 수 있습니다", attachments::PER_MESSAGE),
-        ));
-    }
     // 턴을 시작하기 전에 모든 자료를 확인한다: 형식, 크기, 이미지·PDF 는 이 대화의 엔진이 받는지.
-    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
-    let kinds = session.media_kinds();
-    let mut uploads: Vec<(String, Vec<u8>)> = Vec::new();
-    for upload in req.attachments {
-        let data = attachments::decode(&upload.data).map_err(bad)?;
-        attachments::check(&upload.name, &data, &kinds).map_err(bad)?;
-        uploads.push((upload.name, data));
-    }
+    let uploads = work::decode_uploads(req.attachments, &session.media_kinds())?;
     if !session.try_begin() {
         return Err(api_error(StatusCode::CONFLICT, "에이전트가 아직 작업 중입니다"));
     }
-    let store = session.attachment_store();
-    let mut saved = Vec::new();
-    for (name, data) in &uploads {
-        match store.save(name, data) {
-            Ok(attachment) => saved.push(attachment),
-            Err(e) => {
-                session.cancel_begin();
-                return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
-            }
+    let saved = match work::save_uploads(&session.attachment_store(), &uploads) {
+        Ok(saved) => saved,
+        Err(e) => {
+            session.cancel_begin();
+            return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
         }
-    }
+    };
     tokio::spawn(session.run_turn_with(text, saved));
     Ok(Json(json!({ "ok": true })))
 }
@@ -1075,6 +1124,9 @@ async fn run_delete(
     if run_busy(&state, &run) {
         return Err(api_error(StatusCode::CONFLICT, "진행 중인 실행은 지울 수 없습니다. 먼저 중단하세요"));
     }
+    if history::is_pinned(run.dir()) {
+        return Err(api_error(StatusCode::CONFLICT, "고정한 실행은 지울 수 없습니다. 먼저 고정을 푸세요"));
+    }
     let branch = run.repo().map(|link| link.branch.clone());
     if let (Some(link), false) = (run.repo().cloned(), req.discard_changes) {
         let workspace = run.workspace();
@@ -1117,6 +1169,8 @@ async fn run_delete(
     if let Some(preview) = state.previews.lock().await.remove(&id) {
         preview.stop().await;
     }
+    // 작업 폴더를 마운트한 컨테이너가 남아 있으면 폴더를 지우지 못할 수 있다.
+    sandbox::release(&run.workspace()).await;
     let removed = {
         let run = run.clone();
         tokio::task::spawn_blocking(move || run.remove()).await.map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -1131,22 +1185,6 @@ async fn run_delete(
     state.chats.lock().unwrap().remove(&id);
     state.runs.lock().unwrap().remove(&id);
     Ok(Json(json!({ "ok": true, "branch": branch })))
-}
-
-/// 장기 메모리 목록
-async fn memory_list(State(state): State<Shared>) -> Json<Value> {
-    Json(json!({ "entries": MemoryStore::new(&state.cfg.data).list() }))
-}
-
-async fn memory_delete(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    let removed = MemoryStore::new(&state.cfg.data)
-        .remove(&id)
-        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    if removed {
-        Ok(Json(json!({ "ok": true })))
-    } else {
-        Err(api_error(StatusCode::NOT_FOUND, "메모를 찾을 수 없습니다"))
-    }
 }
 
 /// 실행 기록에서 집계한 실패 패턴과 지금까지의 제안
@@ -1275,23 +1313,96 @@ fn sandbox_config(state: &Shared, req: &SandboxRequest) -> Result<HarnessConfig,
     }
 }
 
-/// 샌드박스를 지금 쓸 수 있는지 알려 준다.
+/// 샌드박스를 지금 쓸 수 있는지 알려 준다. 이미지가 `templates/images` 의 정의로 만드는 것이면
+/// 그 정의(`definition`), 만든 이미지가 지금 정의와 다른지(`outdated`), 진행 중인 빌드(`build`)도 함께 알려 준다.
 async fn sandbox_status(State(state): State<Shared>, Json(req): Json<SandboxRequest>) -> Result<Json<Value>, ApiError> {
     let config = sandbox_config(&state, &req)?;
-    Ok(Json(json!(sandbox::status(&config).await)))
+    sandbox_report(&state, &config).await
+}
+
+async fn sandbox_report(state: &Shared, config: &HarnessConfig) -> Result<Json<Value>, ApiError> {
+    let mut value = json!(sandbox::status(config).await);
+    if config.sandbox.runtime != nexus_core::config::Runtime::Docker {
+        return Ok(Json(value));
+    }
+    let defs = images::load_definitions(&state.cfg.root).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let Some(def) = images::find_for(&defs, &config.sandbox.image) else { return Ok(Json(value)) };
+    let ready = value["ready"].as_bool().unwrap_or(false);
+    let outdated = ready && images::built_hash(&def.tag).await.is_some_and(|built| built != def.hash);
+    let build = state.builds.lock().unwrap().get(&def.id).cloned();
+    value["definition"] = json!({ "id": def.id, "name": def.name, "description": def.description });
+    value["outdated"] = json!(outdated);
+    value["build"] = json!(build);
+    Ok(Json(value))
+}
+
+/// 하네스의 이미지를 `templates/images` 의 정의로 만든다. 사람이 Studio 에서 눌렀을 때만 부른다.
+/// 몇 분 걸리므로 바로 돌아오고, 진행은 상태 확인(`/api/sandbox/status`)의 `build` 로 알려 준다.
+async fn sandbox_build(State(state): State<Shared>, Json(req): Json<SandboxRequest>) -> Result<Json<Value>, ApiError> {
+    let config = sandbox_config(&state, &req)?;
+    let defs = images::load_definitions(&state.cfg.root).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let def = images::find_for(&defs, &config.sandbox.image).cloned().ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            format!("이미지 '{}' 의 정의가 templates/images 에 없습니다. 공개 이미지라면 받기를 쓰세요", config.sandbox.image),
+        )
+    })?;
+    {
+        let mut builds = state.builds.lock().unwrap();
+        if builds.get(&def.id).is_some_and(|b| b.state == "running") {
+            return Err(api_error(StatusCode::CONFLICT, "이 이미지를 이미 만들고 있습니다"));
+        }
+        builds.insert(def.id.clone(), ImageBuild { state: "running", log: Default::default(), error: None });
+    }
+    let (task_state, root) = (state.clone(), state.cfg.root.clone());
+    tokio::spawn(async move {
+        let id = def.id.clone();
+        let log_state = task_state.clone();
+        let result = images::build(&root, &def, |line| {
+            if let Some(build) = log_state.builds.lock().unwrap().get_mut(&id) {
+                build.log.push_back(line);
+                while build.log.len() > BUILD_LOG_LINES {
+                    build.log.pop_front();
+                }
+            }
+        })
+        .await;
+        if let Some(build) = task_state.builds.lock().unwrap().get_mut(&id) {
+            match result {
+                // 앞선 이미지로 띄워 둔 컨테이너는 아래에서 정리한다.
+                Ok(()) => build.state = "done",
+                Err(e) => {
+                    build.state = "failed";
+                    build.error = Some(format!("{e:#}"));
+                }
+            }
+        }
+        sandbox::release_all().await;
+    });
+    sandbox_report(&state, &config).await
 }
 
 /// 샌드박스 이미지를 받은 뒤 상태를 다시 알려 준다.
 async fn sandbox_pull(State(state): State<Shared>, Json(req): Json<SandboxRequest>) -> Result<Json<Value>, ApiError> {
     let config = sandbox_config(&state, &req)?;
     sandbox::pull_image(&config).await.map_err(|e| api_error(StatusCode::BAD_GATEWAY, e))?;
-    Ok(Json(json!(sandbox::status(&config).await)))
+    sandbox_report(&state, &config).await
 }
 
 pub fn router(cfg: AppConfig) -> Router {
+    build(cfg, None).0
+}
+
+/// 라우터와, 서버를 품은 프로그램이 쓰는 손잡이를 만든다.
+pub fn build(cfg: AppConfig, notifier: Option<Notifier>) -> (Router, Control) {
     let studio = cfg.studio.clone();
-    let state: Shared = Arc::new(AppState { cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()), sop_runs: Mutex::new(HashMap::new()), previews: tokio::sync::Mutex::new(HashMap::new()) });
-    Router::new()
+    let state: Shared = Arc::new(AppState {
+        notifier,
+        cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()), sop_runs: Mutex::new(HashMap::new()), builds: Mutex::new(HashMap::new()),
+        previews: tokio::sync::Mutex::new(HashMap::new()),
+    });
+    let control = Control(state.clone());
+    let router = Router::new()
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/brief/draft", post(brief_draft))
         .route("/api/harness/detect", post(harness_detect))
@@ -1300,7 +1411,15 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/reference/check", post(reference_check))
         .route("/api/harness/generate", post(harness_generate))
         .route("/api/harness/save", post(harness_save))
-        .route("/api/runs", post(start_run).get(list_runs))
+        .route("/api/runs", post(start_run).layer(DefaultBodyLimit::max(MESSAGE_BODY_LIMIT)).get(list_runs))
+        .route("/api/runs/uncommitted", get(work::runs_uncommitted))
+        .route("/api/runs/{id}/restore", post(work::run_restore))
+        .route("/api/runs/{id}/chat", post(work::run_continue))
+        .route("/api/runs/{id}/review", get(work::run_review))
+        .route("/api/runs/{id}/archive", get(work::run_archive))
+        .route("/api/runs/{id}/export", post(work::run_export))
+        .route("/api/runs/{id}/open", post(work::run_open))
+        .route("/api/runs/{id}/pin", post(work::run_pin))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/config", get(run_config))
         .route("/api/runs/{id}/approval", post(approve))
@@ -1312,16 +1431,26 @@ pub fn router(cfg: AppConfig) -> Router {
         .route("/api/runs/{id}/changes", get(run_changes))
         .route("/api/runs/{id}/commit", post(run_commit))
         .route("/api/runs/{id}/delete", post(run_delete))
+        .route("/api/memory", get(tools::memory_list))
+        .route("/api/memory/{id}/delete", post(tools::memory_delete))
+        .route("/api/memory/{id}/move", post(tools::memory_move))
+        .route("/api/brief/draft", post(tools::brief_draft))
+        .route("/api/brief/number", post(tools::brief_number))
+        .route("/api/brief/load", post(tools::brief_load))
+        .route("/api/brief/save", post(tools::brief_save))
+        .route("/api/engines/{id}/check", post(tools::engine_check))
+        .route("/api/engines/{id}/models", post(tools::model_add))
+        .route("/api/engines/{id}/models/delete", post(tools::model_remove))
+        .route("/api/stats", get(tools::stats_get))
         .route("/api/runs/{id}/preview", get(preview_get))
         .route("/api/runs/{id}/preview/start", post(preview_start))
         .route("/api/runs/{id}/preview/stop", post(preview_stop))
-        .route("/api/memory", get(memory_list))
-        .route("/api/memory/{id}/delete", post(memory_delete))
         .route("/api/insights", get(insights_get))
         .route("/api/insights/propose", post(insights_propose))
         .route("/api/insights/proposals/{id}", post(insights_resolve))
         .route("/api/sandbox/status", post(sandbox_status))
         .route("/api/sandbox/pull", post(sandbox_pull))
+        .route("/api/sandbox/build", post(sandbox_build))
         .route("/api/chat", post(start_chat))
         .route("/api/chat/{id}/messages", post(chat_message).layer(DefaultBodyLimit::max(MESSAGE_BODY_LIMIT)))
         .route("/api/chat/{id}/stop", post(chat_stop))
@@ -1342,10 +1471,11 @@ pub fn router(cfg: AppConfig) -> Router {
             } else {
                 cors
             }
-        })
+        });
+    (router, control)
 }
 
-pub async fn serve(listener: tokio::net::TcpListener, cfg: AppConfig) -> anyhow::Result<()> {
-    axum::serve(listener, router(cfg)).await?;
+pub async fn run(listener: tokio::net::TcpListener, router: Router) -> anyhow::Result<()> {
+    axum::serve(listener, router).await?;
     Ok(())
 }

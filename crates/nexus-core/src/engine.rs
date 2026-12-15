@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, oneshot, watch};
 
+use crate::attachments::Attachment;
 use crate::checkpoint;
 use crate::config::HarnessConfig;
 use crate::guardrails;
@@ -29,6 +30,8 @@ pub struct Run {
     dir: PathBuf,
     inner: Mutex<RunInner>,
     tx: broadcast::Sender<RunEvent>,
+    /// 진행 중인 엔진 호출의 상태(받은 바이트). 기록에 남기지 않고 지금 보고 있는 화면에만 보낸다.
+    progress: broadcast::Sender<Progress>,
     approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalAnswer>>>,
     /// 사용자의 중단 요청. 엔진은 안전한 지점(단계 사이, 승인 대기, 엔진 호출 대기)에서 이를 보고 멈춘다.
     stop: watch::Sender<bool>,
@@ -120,6 +123,12 @@ impl Run {
                 EventBody::RunCompleted {} => status = RunStatus::Completed,
                 EventBody::RunFailed { .. } => status = RunStatus::Failed,
                 EventBody::RunStopped { .. } => status = RunStatus::Stopped,
+                EventBody::CheckpointRestored { .. } => status = RunStatus::Stopped,
+                // 완료한 SOP 를 대화로 이어 간 실행이다. 이제부터는 대화형 SOP 의 실행으로 본다.
+                EventBody::ChatContinued { sop_id: id, .. } => {
+                    sop_id = id.clone();
+                    status = RunStatus::Stopped;
+                }
                 EventBody::RepoAttached { source, base, base_branch, branch, dirty } => {
                     repo = Some(RepoLink::restore(source.clone(), base.clone(), base_branch.clone(), branch.clone(), *dirty, &dir));
                 }
@@ -143,12 +152,14 @@ impl Run {
 
     fn build(id: String, sop_id: &str, dir: PathBuf, repo: Option<RepoLink>) -> Arc<Self> {
         let (tx, _) = broadcast::channel(1024);
+        let (progress, _) = broadcast::channel(64);
         Arc::new(Self {
             id,
             sop_id: sop_id.to_string(),
             dir,
             inner: Mutex::new(RunInner { events: Vec::new(), status: RunStatus::Running }),
             tx,
+            progress,
             approvals: Mutex::new(HashMap::new()),
             stop: watch::Sender::new(false),
             repo,
@@ -258,6 +269,88 @@ impl Run {
         }
     }
 
+    /// 지금 작업 폴더를 체크포인트로 남기고 `checkpoint.saved` 를 기록한다. 같은 단계를 다시 해도 앞선 사본을 덮지 않는다.
+    /// 사본을 남기지 못해도 해시는 기록한다(그 체크포인트로는 되돌릴 수 없다).
+    pub fn save_checkpoint(&self, step_id: &str, role: &str, safety: bool) -> anyhow::Result<()> {
+        let (hash, files) = self.checkpoint_hash()?;
+        let base: String = step_id.chars().take(60).map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let folder = self.dir.join("checkpoints");
+        let name = (1..).map(|n| format!("{base}-{n}")).find(|name| !folder.join(name).exists()).unwrap_or_default();
+        // 저장소를 연결한 실행은 바뀐 파일이 없으면 빈 폴더가 남는다. 되돌리기는 git 트리로 하므로 상관없다.
+        let saved = std::fs::create_dir_all(folder.join(&name)).map_err(anyhow::Error::from).and_then(|_| self.snapshot(&name));
+        let snapshot = match saved {
+            Ok(()) => Some(name),
+            Err(_) => {
+                // 반쯤 남은 사본은 쓸 수 없다. 방금 만든 폴더만 지운다.
+                let _ = std::fs::remove_dir_all(folder.join(&name));
+                None
+            }
+        };
+        self.emit(EventBody::CheckpointSaved { step_id: step_id.into(), role: role.into(), hash, files, snapshot, safety });
+        Ok(())
+    }
+
+    /// 작업 폴더를 `seq` 번 이벤트(`checkpoint.saved`)의 상태로 되돌린다. 사람이 요청했을 때만 부른다.
+    /// 부르기 전에 실행이 멈춰 있고 다른 작업이 시작되지 않게 잡아 둬야 한다(`reserve`, 대화는 `try_begin`).
+    /// 되돌리기 전의 상태도 체크포인트로 남겨, 되돌린 것을 다시 무를 수 있게 한다.
+    pub fn restore_checkpoint(&self, seq: u64) -> anyhow::Result<()> {
+        let target = self.events().into_iter().find(|e| e.seq == seq).map(|e| e.body);
+        let Some(EventBody::CheckpointSaved { step_id, role, hash, files, snapshot: Some(snapshot), .. }) = target else {
+            anyhow::bail!("되돌릴 수 있는 체크포인트가 아닙니다");
+        };
+        if !checkpoint::is_snapshot_name(&snapshot) {
+            anyhow::bail!("체크포인트 이름이 올바르지 않습니다");
+        }
+        let source = self.dir.join("checkpoints").join(&snapshot);
+        let workspace = self.workspace();
+        if self.repo.is_none() {
+            // 사본이 기록할 때의 내용 그대로인지 먼저 본다. 일부가 지워졌거나 바뀐 사본으로 덮어쓰지 않는다.
+            let same = source.is_dir() && checkpoint::hash_workspace(&source)?.0 == hash;
+            if !same {
+                anyhow::bail!("체크포인트 사본이 없거나 기록한 내용과 다릅니다");
+            }
+        }
+        let before = self.events().len();
+        self.save_checkpoint(&step_id, &role, true)?;
+        let safe = self.events()[before..].iter().any(|e| matches!(&e.body, EventBody::CheckpointSaved { snapshot: Some(_), .. }));
+        if !safe {
+            anyhow::bail!("지금 상태를 먼저 남기지 못해 되돌리지 않았습니다");
+        }
+        match &self.repo {
+            Some(repo) => repo.restore_tree(&workspace, &hash)?,
+            None => checkpoint::restore(&workspace, &source)?,
+        }
+        if self.checkpoint_hash()?.0 != hash {
+            anyhow::bail!("되돌린 내용이 체크포인트와 다릅니다. '되돌리기 전' 체크포인트로 다시 되돌릴 수 있습니다");
+        }
+        self.emit(EventBody::CheckpointRestored { step_id, role, hash, files, to_seq: seq });
+        Ok(())
+    }
+
+    /// 멈춰 있는 SOP 실행을 잡아 둔다: 되돌리거나 대화로 바꾸는 동안 재개·삭제가 끼어들지 않게 상태를 진행 중으로 바꾼다.
+    /// 이미 진행 중이면 None. 일을 마치면 `release` 로 돌려준다(`checkpoint.restored` 를 남겼으면 이미 멈춤이다).
+    pub fn reserve(&self) -> Option<RunStatus> {
+        let mut inner = self.inner.lock().unwrap();
+        (inner.status != RunStatus::Running).then(|| std::mem::replace(&mut inner.status, RunStatus::Running))
+    }
+
+    pub fn release(&self, status: RunStatus) {
+        self.inner.lock().unwrap().status = status;
+    }
+
+    /// 되돌린 구간을 뺀 이벤트. 무엇이 끝났고 무엇을 다시 해야 하는지는 이것으로 판단한다.
+    pub fn effective_events(&self) -> Vec<RunEvent> {
+        effective_events(&self.inner.lock().unwrap().events)
+    }
+
+    pub fn send_progress(&self, progress: Progress) {
+        let _ = self.progress.send(progress);
+    }
+
+    pub fn subscribe_progress(&self) -> broadcast::Receiver<Progress> {
+        self.progress.subscribe()
+    }
+
     /// 이 실행의 기록을 통째로 지운다: 감사 로그, 작업 폴더, 체크포인트, 붙인 자료, 실행 설정 스냅샷.
     /// 저장소를 연결한 실행이면 작업 폴더를 원본 저장소의 worktree 에서 먼저 떼어 낸다. 결과 브랜치는 남긴다.
     /// 되돌릴 수 없다. 사람이 요청했을 때만, 진행 중이 아닌 실행에 부른다.
@@ -344,6 +437,8 @@ impl Run {
             EventBody::RunFailed { .. } => inner.status = RunStatus::Failed,
             EventBody::RunStopped { .. } => inner.status = RunStatus::Stopped,
             EventBody::RunStarted { .. } | EventBody::RunResumed { .. } => inner.status = RunStatus::Running,
+            // SOP 실행은 되돌리면 멈춤이 된다. 재개하면 그 체크포인트 다음 단계부터 다시 한다.
+            EventBody::CheckpointRestored { .. } | EventBody::ChatContinued { .. } => inner.status = RunStatus::Stopped,
             _ => {}
         }
         let event = RunEvent {
@@ -428,6 +523,34 @@ pub struct Engine {
     pub pace_ms: u64,
 }
 
+/// 되돌린 구간을 뺀 이벤트. `checkpoint.restored` 를 만나면 그 체크포인트까지의 기록만 남기고 그 뒤를 잇는다.
+/// 단계의 체크포인트는 단계를 끝내기 직전에 남으므로, 이어지는 `step.completed` 까지를 체크포인트의 상태로 본다.
+pub fn effective_events(events: &[RunEvent]) -> Vec<RunEvent> {
+    let Some((at, to_seq)) = events.iter().enumerate().rev().find_map(|(i, e)| match e.body {
+        EventBody::CheckpointRestored { to_seq, .. } => Some((i, to_seq)),
+        _ => None,
+    }) else {
+        return events.to_vec();
+    };
+    let Some(saved) = events[..at].iter().position(|e| e.seq == to_seq) else { return events.to_vec() };
+    let mut end = saved + 1;
+    if let EventBody::CheckpointSaved { step_id, safety: false, .. } = &events[saved].body {
+        for (i, e) in events[..at].iter().enumerate().skip(saved + 1) {
+            match &e.body {
+                EventBody::StepCompleted { step_id: done, .. } if done == step_id => {
+                    end = i + 1;
+                    break;
+                }
+                EventBody::Handoff { .. } => {}
+                _ => break,
+            }
+        }
+    }
+    let mut kept = effective_events(&events[..end]);
+    kept.extend_from_slice(&events[at..]);
+    kept
+}
+
 /// 아직 끝내지 못한 첫 단계의 위치. 모든 단계를 끝냈으면 None.
 fn resume_index(sop: &Sop, events: &[RunEvent]) -> Option<usize> {
     sop.steps.iter().position(|step| {
@@ -447,6 +570,7 @@ fn rework_index(sop: &Sop, gate: usize) -> Option<usize> {
 /// - 게이트에서 실패했으면(`failed`) 재작업 단계로 돌아간다. 같은 결과물로 게이트만 다시 거치면 또 실패한다.
 /// - 그 밖에는 아직 끝내지 못한 첫 단계다.
 fn resume_point(sop: &Sop, events: &[RunEvent], failed: bool) -> Option<usize> {
+    let events = &effective_events(events);
     let index = resume_index(sop, events)?;
     // 최근 재개(또는 리뷰 게이트의 재작업)가 이미 끝냈던 앞 단계로 돌아간 것이었다면,
     // 그 시점 이후 아직 끝내지 못한 첫 단계를 찾는다.
@@ -500,11 +624,17 @@ impl Engine {
     }
 
     pub async fn execute(&self, run: Arc<Run>, sop: Sop, goal: String) {
+        self.execute_with(run, sop, goal, Vec::new()).await
+    }
+
+    /// 자료를 붙인 목표로 시작한다. `attachments` 는 실행 기록 폴더의 첨부 보관 폴더에 이미 보관한 것이어야 한다.
+    pub async fn execute_with(&self, run: Arc<Run>, sop: Sop, goal: String, attachments: Vec<Attachment>) {
         run.emit(EventBody::RunStarted {
             sop_id: sop.id.clone(),
             goal: goal.clone(),
             provider: self.provider.name().to_string(),
             harness: self.harness_name.clone(),
+            attachments,
         });
         self.finish(&run, &sop, &goal, 0).await;
     }
@@ -517,7 +647,10 @@ impl Engine {
     }
 
     async fn finish(&self, run: &Arc<Run>, sop: &Sop, goal: &str, from: usize) {
-        match self.run_steps(run, sop, goal, from).await {
+        let result = self.run_steps(run, sop, goal, from).await;
+        // 실행이 살아 있는 동안 쓰던 컨테이너를 정리한다. 재개하면 새로 띄운다.
+        crate::sandbox::release(&run.workspace()).await;
+        match result {
             Ok(()) => run.emit(EventBody::RunCompleted {}),
             Err(_) if run.stop_requested() => {
                 // 재개하면 다시 시작할 단계를 적는다(재작업 중이었다면 그 단계).
@@ -533,7 +666,7 @@ impl Engine {
         let max_retries = self.config.exit_criteria.max_self_heal_retries.max(1);
         let mut hooks_ok = true;
         // 재개했다면 이미 끝낸 단계의 자가 수정 횟수도 완료 조건에 반영한다.
-        let mut worst_attempts = run.events().iter().filter_map(|e| match &e.body {
+        let mut worst_attempts = run.effective_events().iter().filter_map(|e| match &e.body {
             EventBody::SelfHealRetry { attempt, .. } => Some(*attempt),
             _ => None,
         }).max().unwrap_or(1);

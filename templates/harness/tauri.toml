@@ -1,0 +1,47 @@
+[template]
+name = "Tauri 데스크톱 앱 (Rust + React)"
+stack = "tauri"
+description = "Rust 쪽 cargo check·clippy·test, 프론트 타입 검사·Vitest 커버리지 80%·vite build. 설치 파일은 사용자 PC·CI 에서 만든다. 이미지(nexusforge/tauri:1)는 Studio 에서 만든다."
+
+[sandbox]
+runtime = "docker"
+image = "nexusforge/tauri:1"
+network = "none"
+memory_mb = 4096
+cpus = 4.0
+# 첫 Rust 명령은 Tauri 와 webkit 바인딩까지 컴파일해 몇 분 걸린다. 이후는 src-tauri/target 이 남아 빠르다.
+timeout_ms = 900000
+allowed_commands = ["cargo check", "cargo clippy", "cargo test", "cargo fmt", "npm run", "npm test", "vitest", "vite", "tsc", "biome", "tauri info", "node", "git status", "git diff"]
+packages = [
+  "tauri 2.13, tauri-build 2.8, tauri-plugin-opener 2 (Rust, src-tauri/Cargo.toml)",
+  "serde 1 (derive), serde_json 1, anyhow 1, thiserror 2, tokio 1 (full) (Rust)",
+  "@tauri-apps/api 2.13.0, @tauri-apps/cli 2.13.0",
+  "react 19.3.1, react-dom 19.3.1, vite 8.4.2, @vitejs/plugin-react 6.3.1",
+  "typescript 6.0.3",
+  "@tanstack/react-query 5.108.7, zod 4.6.7",
+  "vitest 5.1.2, @vitest/coverage-v8 5.1.2, jsdom 31.0.1",
+  "@testing-library/react 16.3.3, @testing-library/dom 10.4.2, @testing-library/user-event 14.6.14, @testing-library/jest-dom 8.0.0",
+  "@biomejs/biome 2.6.10",
+  "node_modules 는 없다: 이미지의 /node_modules 를 쓰므로 npm install 하지 않는다",
+  "tauri build·tauri dev 는 샌드박스에서 하지 않는다(창과 설치 파일은 사용자 PC·CI)",
+]
+
+[guardrails]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "cargo publish", "cargo install", "npm install", "tauri build", "tauri dev", "tauri signer"]
+blocked_paths = [".env", ".git", "src-tauri/keys", "tauri.key"]
+scan_secrets = true
+
+[hooks]
+pre_exit = ["vitest run --coverage", "vite build", "cargo test --manifest-path src-tauri/Cargo.toml"]
+
+[hooks.post_edit]
+# Tauri 는 컴파일할 때 frontendDist(dist/)가 있어야 한다. 아직 vite build 전이면 빈 폴더를 만들어 둔다(빌드 캐시로 표시된다).
+rust = ["mkdir -p dist && cargo check --manifest-path src-tauri/Cargo.toml --message-format=short", "mkdir -p dist && cargo clippy --manifest-path src-tauri/Cargo.toml --message-format=short -- -D warnings"]
+typescript = ["tsc --noEmit -p .", "biome lint {file}"]
+javascript = ["biome lint {file}"]
+
+[exit_criteria]
+require_hooks_pass = true
+min_test_coverage = 80.0
+coverage_regex = 'All files\s*\|\s*([\d.]+)'
+max_self_heal_retries = 3

@@ -64,6 +64,14 @@ pub struct Sandbox {
     pub timeout_ms: u64,
     /// 에이전트가 실행할 수 있는 명령 접두어. 비어 있으면 제한 없음.
     pub allowed_commands: Vec<String>,
+    /// 실행이 살아 있는 동안 컨테이너 하나를 띄워 두고 명령마다 다시 쓴다. 끄면 명령마다 새로 띄운다.
+    /// 기본값(켬)이면 설정을 내보낼 때 적지 않는다(앞서 남긴 실행 설정 스냅샷의 해시가 달라지지 않게).
+    #[serde(skip_serializing_if = "is_true")]
+    pub reuse_container: bool,
+    /// 이미지에 미리 받아 둬 네트워크 없이 쓸 수 있는 패키지(이름과 버전). 에이전트의 프롬프트에 실린다.
+    /// 비어 있으면 설정을 내보낼 때 적지 않는다(이 항목이 생기기 전에 남긴 실행 설정 스냅샷의 해시가 달라지지 않게).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
 }
 
 impl Default for Sandbox {
@@ -76,6 +84,8 @@ impl Default for Sandbox {
             cpus: 2.0,
             timeout_ms: 30_000,
             allowed_commands: Vec::new(),
+            reuse_container: true,
+            packages: Vec::new(),
         }
     }
 }
@@ -116,6 +126,10 @@ pub struct ExitCriteria {
     /// (이 항목이 생기기 전에 남긴 실행 설정 스냅샷의 해시가 달라지지 않게 하기 위해서다).
     #[serde(skip_serializing_if = "is_false")]
     pub require_requirements: bool,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn is_false(value: &bool) -> bool {
