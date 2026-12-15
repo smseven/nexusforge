@@ -1,0 +1,29 @@
+{
+  "name": "nexusforge-tauri-image",
+  "private": true,
+  "description": "이미지에 미리 설치해 둘 프론트 패키지. 여기 적은 패키지만 네트워크 없이 쓸 수 있다. 바꾸면 templates/harness/tauri.toml 의 packages 도 함께 고친다.",
+  "dependencies": {
+    "@tanstack/react-query": "5.108.7",
+    "@tauri-apps/api": "2.13.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@tauri-apps/cli": "2.13.0",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/jest-dom": "8.0.0",
+    "@testing-library/react": "16.3.3",
+    "@testing-library/user-event": "14.6.14",
+    "@types/node": "^24",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "@vitest/coverage-v8": "5.1.2",
+    "jsdom": "31.0.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
+  }
+}

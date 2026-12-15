@@ -294,14 +294,29 @@ impl RepoLink {
         git(workspace, Some(&self.hooks_off))
     }
 
-    /// 작업 폴더의 파일 목록. `.gitignore` 로 무시되는 파일(의존성, 빌드 산출물)과 링크는 빠진다.
+    /// 추적하지 않는 폴더 가운데 빌드 캐시로 표시된 폴더(`CACHEDIR.TAG`)의 경로. 끝에 `/` 가 붙는다.
+    /// `.gitignore` 에 없어도 캐시는 작업 결과가 아니므로 파일 목록, 변경, 커밋에서 뺀다.
+    /// 추적 중인 파일이 든 폴더는 대상이 아니다(git 이 통째로 추적하지 않는 폴더만 본다).
+    fn cache_dirs(&self, workspace: &Path) -> Result<Vec<String>> {
+        let mut cmd = self.git(workspace);
+        cmd.args(["ls-files", "-z", "--others", "--exclude-standard", "--directory"]);
+        let mut found = Vec::new();
+        for entry in output(cmd)?.split('\0').filter(|p| p.ends_with('/')) {
+            find_cache_dirs(workspace, entry, &mut found);
+        }
+        Ok(found)
+    }
+
+    /// 작업 폴더의 파일 목록. `.gitignore` 로 무시되는 파일(의존성, 빌드 산출물)과 빌드 캐시 폴더, 링크는 빠진다.
     pub fn files(&self, workspace: &Path) -> Result<Vec<String>> {
+        let caches = self.cache_dirs(workspace)?;
         let mut cmd = self.git(workspace);
         cmd.args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
         let mut files: Vec<String> = output(cmd)?
             .split('\0')
             .filter(|p| {
                 !p.is_empty()
+                    && !caches.iter().any(|c| p.starts_with(c.as_str()))
                     && crate::guardrails::resolve_within(workspace, p)
                         .is_ok_and(|full| std::fs::symlink_metadata(full).is_ok_and(|m| m.is_file()))
             })
@@ -312,11 +327,20 @@ impl RepoLink {
         Ok(files)
     }
 
-    /// 작업 폴더의 변경을 모두 스테이징하고 그 내용의 식별자(tree)를 돌려준다.
+    /// 작업 폴더의 변경을 모두 스테이징하고 그 내용의 식별자(tree)를 돌려준다. 빌드 캐시 폴더는 넣지 않는다.
     fn stage(&self, workspace: &Path) -> Result<String> {
+        let caches = self.cache_dirs(workspace)?;
         let mut cmd = self.git(workspace);
-        cmd.args(["add", "-A"]);
+        cmd.args(["add", "-A", "--", "."]);
+        cmd.args(caches.iter().map(|dir| format!(":(exclude,literal){dir}")));
         output(cmd)?;
+        if !caches.is_empty() {
+            // 표시가 붙기 전에 들어간 것이 있으면 뺀다. 캐시 폴더는 통째로 추적되지 않는 폴더라 추적 중인 파일은 없다.
+            let mut cmd = self.git(workspace);
+            cmd.args(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"]);
+            cmd.args(caches.iter().map(|dir| format!(":(literal){dir}")));
+            output(cmd)?;
+        }
         let mut cmd = self.git(workspace);
         cmd.arg("write-tree");
         line(cmd)
@@ -407,6 +431,43 @@ impl RepoLink {
         cmd.args(["worktree", "remove", "--force"]).arg(workspace);
         output(cmd).context("작업 폴더(worktree)를 원본 저장소에서 떼어 내지 못했습니다")?;
         Ok(())
+    }
+
+    /// 작업 폴더를 앞서 남긴 체크포인트의 트리(`stage` 가 만든 객체)로 되돌린다. 커밋과 브랜치는 그대로 둔다.
+    /// `.gitignore` 로 무시되는 파일과 빌드 캐시는 건드리지 않는다.
+    pub fn restore_tree(&self, workspace: &Path, tree: &str) -> Result<()> {
+        if tree.len() < 12 || !tree.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("체크포인트 식별자가 아닙니다");
+        }
+        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cmd = self.git(workspace);
+        cmd.args(["rev-parse", "--verify", "-q", &format!("{tree}^{{tree}}")]);
+        let full = line(cmd).map_err(|_| anyhow!("이 체크포인트의 내용이 저장소에 더는 없습니다(git 이 오래된 객체를 정리했습니다)"))?;
+        // 지금 있는 파일을 모두 인덱스에 올려야, 체크포인트 뒤에 생긴 파일까지 지워진다.
+        self.stage(workspace)?;
+        let mut cmd = self.git(workspace);
+        cmd.args(["read-tree", "--reset", "-u", &full]);
+        output(cmd).context("작업 폴더를 되돌리지 못했습니다")?;
+        Ok(())
+    }
+
+    /// 앞서 남긴 체크포인트의 트리와 지금 작업 폴더의 차이(파일 목록, diff)
+    pub fn diff_from_tree(&self, workspace: &Path, tree: &str) -> Result<String> {
+        if tree.len() < 12 || !tree.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("체크포인트 식별자가 아닙니다");
+        }
+        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.stage(workspace)?;
+        let mut cmd = self.git(workspace);
+        cmd.args(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", tree, &now]);
+        output(cmd)
+    }
+
+    /// 아직 커밋하지 않은 변경 파일 수. 목록에 표시할 때 쓴다(diff 는 만들지 않는다).
+    pub fn uncommitted(&self, workspace: &Path) -> Result<usize> {
+        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.stage(workspace)?;
+        Ok(self.changed_since(workspace, "HEAD")?.len())
     }
 
     /// 아직 커밋하지 않은 변경과 그 diff
@@ -509,6 +570,24 @@ impl RepoLink {
             }
         }
         Ok(Committed { branch: self.branch.clone(), commit, files, secrets: secrets.len() })
+    }
+}
+
+/// `rel`(작업 폴더 기준, `/` 로 끝나는 폴더) 아래에서 빌드 캐시 폴더를 찾는다. 캐시 폴더 안으로는 들어가지 않는다.
+fn find_cache_dirs(workspace: &Path, rel: &str, found: &mut Vec<String>) {
+    let dir = workspace.join(rel);
+    if crate::checkpoint::is_cache_dir(&dir) {
+        found.push(rel.to_string());
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // 링크는 따라가지 않는다. `.git` 은 볼 필요가 없다.
+        if kind.is_dir() && name != ".git" {
+            find_cache_dirs(workspace, &format!("{rel}{name}/"), found);
+        }
     }
 }
 

@@ -1,0 +1,3 @@
+name = "Tauri 데스크톱 앱"
+description = "Rust 와 Tauri 2(리눅스 webkit2gtk 포함), Node.js 24 와 React 19·Vite·Vitest·TanStack Query 를 미리 받아 둔 이미지. 네트워크 없이 Rust 쪽 검사·테스트와 프론트 테스트·빌드가 된다. 설치 파일(msi, dmg, AppImage)은 만들지 않는다."
+tag = "nexusforge/tauri:1"

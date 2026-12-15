@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
 use crate::attachments::Kind;
-use crate::hooks::{kill_tree, own_group, read_capped, shell, TreeGuard};
+use crate::hooks::{kill_tree, own_group, read_capped_with, shell, TreeGuard};
 
 /// 엔진 답에서 남겨 둘 최대 크기(바이트). 정상적인 답은 이보다 훨씬 작다.
 const ENGINE_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
@@ -22,6 +22,63 @@ pub enum OutputKind {
     #[default]
     Text,
     Json,
+    /// 한 줄에 JSON 하나씩 내보내는 출력. 마지막 `result` 줄이 답이고, 그 앞의 줄은 진행 상황을 보여 주는 데만 쓴다.
+    #[serde(rename = "stream-json")]
+    Stream,
+}
+
+/// 엔진 호출이 실패한 종류. 통계와 엔진 점검이 원인을 나눠 보여 주는 데 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ErrorKind {
+    /// 제한 시간 안에 답하지 않았다
+    Timeout,
+    /// 로그인이 안 돼 있거나 만료됐다
+    Login,
+    /// 사용량 한도나 요금제 제한
+    Limit,
+    /// CLI 를 실행하지 못했다
+    Spawn,
+    /// 답의 형식이 약속과 다르다
+    Output,
+    Other,
+}
+
+/// 종류를 붙인 엔진 오류
+#[derive(Debug)]
+struct EngineError {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+fn failure(kind: ErrorKind, message: impl Into<String>) -> anyhow::Error {
+    EngineError { kind, message: message.into() }.into()
+}
+
+/// 엔진 오류의 종류. 이 모듈이 낸 오류가 아니면 `Other`.
+pub fn error_kind(error: &anyhow::Error) -> ErrorKind {
+    error.downcast_ref::<EngineError>().map(|e| e.kind).unwrap_or(ErrorKind::Other)
+}
+
+/// CLI 가 낸 글에서 실패 원인을 추린다.
+fn classify_failure(text: &str) -> ErrorKind {
+    let lower = text.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if has(&["rate limit", "usage limit", "limit reached", "hit your limit", "quota", "too many requests", "429", "credit balance"]) {
+        ErrorKind::Limit
+    } else if has(&["log in", "login", "logged in", "unauthorized", "401", "authenticat", "invalid api key", "oauth"]) {
+        ErrorKind::Login
+    } else {
+        ErrorKind::Other
+    }
 }
 
 fn default_timeout() -> u64 {
@@ -95,7 +152,7 @@ impl EngineSpec {
                     .find(|c| c.id == id)
                     .ok_or_else(|| anyhow!("'{}' 엔진에서 고를 수 없는 모델입니다: {id}", self.id))?
                     .clone();
-                if !id.chars().all(|c| c.is_ascii_alphanumeric() || "._-[]:".contains(c)) {
+                if !is_model_id(id) {
                     bail!("모델 id 에 쓸 수 없는 문자가 있습니다: {id}");
                 }
                 self.name = format!("{} · {}", self.name, choice.name);
@@ -174,6 +231,137 @@ pub fn is_available(spec: &EngineSpec) -> bool {
     std::env::split_paths(&paths).any(|dir| exts.iter().any(|ext| dir.join(format!("{program}{ext}")).is_file()))
 }
 
+/// 엔진 점검 결과. 설치 → 버전 → 실제 호출 순으로 본다.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineCheck {
+    /// CLI 가 PATH 에 있는지
+    pub installed: bool,
+    /// `<CLI> --version` 의 첫 줄
+    pub version: Option<String>,
+    /// 짧은 시험 호출이 답을 돌려줬는지. 구독 로그인이 돼 있어야 성공한다.
+    pub ok: bool,
+    pub duration_ms: u64,
+    pub error_kind: Option<ErrorKind>,
+    pub error: Option<String>,
+}
+
+/// 시험 호출을 기다리는 최대 시간
+const CHECK_TIMEOUT_MS: u64 = 90_000;
+
+/// 이 엔진을 지금 쓸 수 있는지 확인한다. 실제로 한 번 호출하므로 구독 사용량을 조금 쓴다.
+pub async fn check(spec: &EngineSpec, cwd: &Path) -> EngineCheck {
+    let mut result = EngineCheck { installed: is_available(spec), version: None, ok: false, duration_ms: 0, error_kind: None, error: None };
+    if !result.installed {
+        result.error_kind = Some(ErrorKind::Spawn);
+        result.error = Some("CLI 를 PATH 에서 찾을 수 없습니다".into());
+        return result;
+    }
+    // 프로그램 이름은 `engines.toml` 의 명령에서 온다. 화면이 보낸 글은 명령에 넣지 않는다.
+    let program = spec.command.split_whitespace().next().unwrap_or_default();
+    let version = crate::hooks::run_shell(&format!("{program} --version"), cwd, 15_000).await;
+    if version.exit_code == Some(0) {
+        result.version = version.output.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(120).collect());
+    }
+    let mut spec = spec.clone();
+    spec.timeout_ms = spec.timeout_ms.min(CHECK_TIMEOUT_MS);
+    let started = std::time::Instant::now();
+    let answer = CliModel { spec, cwd: cwd.to_path_buf() }.complete("Reply with exactly this word and nothing else: OK").await;
+    result.duration_ms = started.elapsed().as_millis() as u64;
+    match answer {
+        Ok(text) if !text.trim().is_empty() => result.ok = true,
+        Ok(_) => {
+            result.error_kind = Some(ErrorKind::Output);
+            result.error = Some("엔진이 빈 답을 돌려줬습니다".into());
+        }
+        Err(e) => {
+            result.error_kind = Some(error_kind(&e));
+            result.error = Some(format!("{e:#}"));
+        }
+    }
+    result
+}
+
+/// 모델 id 에 쓸 수 있는 글자만 있는지. 이 값은 엔진을 부르는 셸 명령에 들어간다.
+fn is_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 100 && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-[]:".contains(c))
+}
+
+/// `engines.toml` 을 고치는 동안 잡는 잠금
+static ENGINES_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `engines.toml` 의 엔진 하나에서 `[[engine.model]]` 목록을 고친다. 주석과 나머지 내용은 그대로 둔다.
+fn edit_models(root: &Path, engine: &str, change: impl FnOnce(&mut toml_edit::ArrayOfTables) -> Result<()>) -> Result<()> {
+    let _guard = ENGINES_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let path = root.join("engines.toml");
+    let text = std::fs::read_to_string(&path).context("engines.toml 을 읽을 수 없습니다")?;
+    let mut doc: toml_edit::DocumentMut = text.parse().context("engines.toml 형식 오류")?;
+    let table = doc
+        .get_mut("engine")
+        .and_then(|e| e.as_array_of_tables_mut())
+        .and_then(|list| list.iter_mut().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(engine)))
+        .ok_or_else(|| anyhow!("엔진 '{engine}' 이(가) engines.toml 에 없습니다"))?;
+    if table.get("model_arg").is_none() {
+        bail!("이 엔진은 모델을 고르는 옵션(model_arg)이 없어 모델을 추가할 수 없습니다");
+    }
+    let models = table
+        .entry("model")
+        .or_insert(toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()))
+        .as_array_of_tables_mut()
+        .ok_or_else(|| anyhow!("engines.toml 의 model 항목 형식이 올바르지 않습니다"))?;
+    change(models)?;
+    let next = doc.to_string();
+    // 저장하기 전에 다시 읽어 본다. 읽을 수 없는 파일을 남기면 모든 엔진을 쓸 수 없게 된다.
+    parse_engines(&next).context("고친 engines.toml 을 읽을 수 없어 저장하지 않았습니다")?;
+    crate::fsutil::write_atomic(&path, next.as_bytes())
+}
+
+/// 엔진에 고를 수 있는 모델을 추가한다. 명령은 바꿀 수 없고 모델 항목만 더한다.
+pub fn add_model(root: &Path, engine: &str, model: &ModelChoice) -> Result<()> {
+    let id = model.id.trim();
+    let name = model.name.trim();
+    if !is_model_id(id) {
+        bail!("모델 id 에는 영문, 숫자, . _ - [ ] : 만 쓸 수 있습니다");
+    }
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        bail!("모델 이름은 한 줄, 1~80자로 적으세요");
+    }
+    let description = model.description.as_deref().map(str::trim).filter(|d| !d.is_empty());
+    if description.is_some_and(|d| d.chars().count() > 200 || d.chars().any(char::is_control)) {
+        bail!("설명은 한 줄, 200자 이하로 적으세요");
+    }
+    edit_models(root, engine, |models| {
+        if models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some(id)) {
+            bail!("이미 있는 모델입니다: {id}");
+        }
+        let mut table = toml_edit::Table::new();
+        table["id"] = toml_edit::value(id);
+        table["name"] = toml_edit::value(name);
+        if let Some(text) = description {
+            table["description"] = toml_edit::value(text);
+        }
+        table.decor_mut().set_prefix("\n");
+        // 같은 엔진의 마지막 모델 바로 뒤에 놓는다. 위치를 적지 않으면 파일 끝(다음 엔진 뒤)에 붙어 다른 엔진의 모델이 된다.
+        if let Some(position) = models.iter().filter_map(|m| m.position()).max() {
+            table.set_position(Some(position));
+        }
+        models.push(table);
+        Ok(())
+    })
+}
+
+/// 엔진의 모델 목록에서 하나를 뺀다.
+pub fn remove_model(root: &Path, engine: &str, id: &str) -> Result<()> {
+    edit_models(root, engine, |models| {
+        let index = models
+            .iter()
+            .position(|m| m.get("id").and_then(|v| v.as_str()) == Some(id))
+            .ok_or_else(|| anyhow!("목록에 없는 모델입니다: {id}"))?;
+        models.remove(index);
+        Ok(())
+    })
+}
+
 /// 대화 루프가 쓰는 모델 인터페이스. 테스트에서는 대본 모델로 바꿔 끼운다.
 #[async_trait]
 pub trait ChatModel: Send + Sync {
@@ -191,6 +379,12 @@ pub trait ChatModel: Send + Sync {
             return self.complete(prompt).await;
         }
         bail!("이 엔진은 이미지나 문서를 받을 수 없습니다. 글 파일만 넘길 수 있습니다")
+    }
+
+    /// `complete_with` 와 같고, 답을 받는 동안 새로 받은 바이트 수를 `on_bytes` 로 알려 준다.
+    async fn complete_observed(&self, prompt: &str, media: &[MediaInput], on_bytes: &(dyn Fn(u64) + Send + Sync)) -> Result<String> {
+        let _ = on_bytes;
+        self.complete_with(prompt, media).await
     }
 }
 
@@ -224,7 +418,7 @@ fn error_detail(text: &str) -> String {
 
 impl CliModel {
     /// 명령을 실행해 `input` 을 표준 입력으로 주고 표준 출력을 돌려준다. 실패와 시간 초과는 오류로 돌려준다.
-    async fn run(&self, command: &str, input: Vec<u8>) -> Result<String> {
+    async fn run(&self, command: &str, input: Vec<u8>, on_bytes: &(dyn Fn(u64) + Send + Sync)) -> Result<String> {
         let hint = self.spec.login_hint.clone().unwrap_or_default();
         let mut child = own_group(&mut shell(command))
             .current_dir(&self.cwd)
@@ -233,7 +427,7 @@ impl CliModel {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| anyhow!("'{}' 을(를) 실행하지 못했습니다: {e}. {hint}", self.spec.id))?;
+            .map_err(|e| failure(ErrorKind::Spawn, format!("'{}' 을(를) 실행하지 못했습니다: {e}. {hint}", self.spec.id)))?;
         let pid = child.id();
         // 중단 요청으로 이 호출을 버리면 셸 아래의 CLI 까지 끝낸다. 셸만 죽으면 CLI 가 남아 구독 사용량을 쓴다.
         let guard = TreeGuard::new(pid);
@@ -247,7 +441,12 @@ impl CliModel {
                 drop(stdin);
             };
             let (_, out, err, status) =
-                tokio::join!(write, read_capped(stdout, ENGINE_OUTPUT_LIMIT), read_capped(stderr, ENGINE_OUTPUT_LIMIT), child.wait());
+                tokio::join!(
+                    write,
+                    read_capped_with(stdout, ENGINE_OUTPUT_LIMIT, on_bytes),
+                    read_capped_with(stderr, ENGINE_OUTPUT_LIMIT, on_bytes),
+                    child.wait()
+                );
             (status, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
         };
         let (status, out, err) = match tokio::time::timeout(Duration::from_millis(self.spec.timeout_ms), work).await {
@@ -258,16 +457,45 @@ impl CliModel {
             Err(_) => {
                 kill_tree(pid).await;
                 guard.finished();
-                bail!("엔진이 {}초 안에 답하지 않아 중단했습니다", self.spec.timeout_ms / 1000);
+                return Err(failure(ErrorKind::Timeout, format!("엔진이 {}초 안에 답하지 않아 중단했습니다", self.spec.timeout_ms / 1000)));
             }
         };
         let ok = status.map(|s| s.success()).unwrap_or(false);
         if !ok {
-            let detail = error_detail(if err.trim().is_empty() { &out } else { &err });
-            bail!("엔진 호출이 실패했습니다.\n{detail}\n{hint}");
+            // 줄 단위 JSON 출력이면 마지막 `result` 줄에 사람이 읽을 이유가 있다.
+            let told = last_result(&out).and_then(|v| v.get("result").and_then(|r| r.as_str()).map(str::to_string)).filter(|t| !t.trim().is_empty());
+            let detail = match told {
+                Some(text) => tail(&text, 600),
+                None => error_detail(if err.trim().is_empty() { &out } else { &err }),
+            };
+            return Err(failure(classify_failure(&detail), format!("엔진 호출이 실패했습니다.\n{detail}\n{hint}")));
         }
         Ok(out)
     }
+}
+
+/// 줄 단위 JSON 출력의 마지막 `result` 줄
+fn last_result(out: &str) -> Option<serde_json::Value> {
+    out.lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))
+}
+
+/// 줄 단위 JSON 출력에서 답을 꺼낸다.
+fn stream_answer(out: &str, hint: &str) -> Result<String> {
+    let result = last_result(out)
+        .ok_or_else(|| failure(ErrorKind::Output, format!("엔진 출력에서 답을 찾지 못했습니다: {}", tail(out, 300))))?;
+    if result.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+        // 종류는 사람이 읽는 이유에서만 판단한다. JSON 전체에는 id 나 사용량 숫자(`429`, `401`)가 섞여 있다.
+        let reason = result.get("result").and_then(|v| v.as_str()).unwrap_or_default();
+        return Err(failure(classify_failure(reason), format!("엔진이 오류를 돌려줬습니다: {}\n{hint}", tail(&result.to_string(), 400))));
+    }
+    result
+        .get("result")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| failure(ErrorKind::Output, "엔진 출력에 답이 없습니다"))
 }
 
 #[async_trait]
@@ -277,24 +505,7 @@ impl ChatModel for CliModel {
     }
 
     async fn complete(&self, prompt: &str) -> Result<String> {
-        let hint = self.spec.login_hint.clone().unwrap_or_default();
-        let out = self.run(&self.spec.command, prompt.as_bytes().to_vec()).await?;
-        match self.spec.output {
-            OutputKind::Text => Ok(out.trim().to_string()),
-            OutputKind::Json => {
-                let value: serde_json::Value =
-                    serde_json::from_str(out.trim()).map_err(|_| anyhow!("엔진 출력이 JSON 이 아닙니다: {}", tail(&out, 300)))?;
-                if value.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
-                    bail!("엔진이 오류를 돌려줬습니다: {}\n{hint}", tail(&value.to_string(), 400));
-                }
-                let field = self.spec.json_field.as_deref().unwrap_or("result");
-                value
-                    .get(field)
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .ok_or_else(|| anyhow!("엔진 출력에 '{field}' 필드가 없습니다"))
-            }
-        }
+        self.complete_observed(prompt, &[], &|_| {}).await
     }
 
     fn media_kinds(&self) -> Vec<Kind> {
@@ -302,31 +513,41 @@ impl ChatModel for CliModel {
     }
 
     async fn complete_with(&self, prompt: &str, media: &[MediaInput]) -> Result<String> {
-        if media.is_empty() {
-            return self.complete(prompt).await;
-        }
+        self.complete_observed(prompt, media, &|_| {}).await
+    }
+
+    async fn complete_observed(&self, prompt: &str, media: &[MediaInput], on_bytes: &(dyn Fn(u64) + Send + Sync)) -> Result<String> {
         let hint = self.spec.login_hint.clone().unwrap_or_default();
-        let Some(spec) = &self.spec.attachments else { bail!("이 엔진은 이미지나 문서를 받을 수 없습니다. 글 파일만 넘길 수 있습니다") };
-        if let Some(bad) = media.iter().find(|m| !spec.kinds.contains(&m.kind)) {
-            bail!("{} 은(는) {} 을(를) 받을 수 없습니다", self.spec.name, bad.kind.label());
+        if !media.is_empty() {
+            let Some(spec) = &self.spec.attachments else {
+                bail!("이 엔진은 이미지나 문서를 받을 수 없습니다. 글 파일만 넘길 수 있습니다")
+            };
+            if let Some(bad) = media.iter().find(|m| !spec.kinds.contains(&m.kind)) {
+                bail!("{} 은(는) {} 을(를) 받을 수 없습니다", self.spec.name, bad.kind.label());
+            }
+            let MediaMode::Messages = spec.mode;
+            let out = self.run(&spec.command, messages_input(prompt, media), on_bytes).await?;
+            return stream_answer(&out, &hint);
         }
-        let MediaMode::Messages = spec.mode;
-        let out = self.run(&spec.command, messages_input(prompt, media)).await?;
-        // 출력은 한 줄에 JSON 하나씩이다. 마지막 `result` 줄이 답이다.
-        let result = out
-            .lines()
-            .rev()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
-            .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))
-            .ok_or_else(|| anyhow!("엔진 출력에서 답을 찾지 못했습니다: {}", tail(&out, 300)))?;
-        if result.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
-            bail!("엔진이 오류를 돌려줬습니다: {}\n{hint}", tail(&result.to_string(), 400));
+        let out = self.run(&self.spec.command, prompt.as_bytes().to_vec(), on_bytes).await?;
+        match self.spec.output {
+            OutputKind::Text => Ok(out.trim().to_string()),
+            OutputKind::Stream => stream_answer(&out, &hint),
+            OutputKind::Json => {
+                let value: serde_json::Value = serde_json::from_str(out.trim())
+                    .map_err(|_| failure(ErrorKind::Output, format!("엔진 출력이 JSON 이 아닙니다: {}", tail(&out, 300))))?;
+                if value.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                    let reason = value.get(self.spec.json_field.as_deref().unwrap_or("result")).and_then(|v| v.as_str()).unwrap_or_default();
+                    return Err(failure(classify_failure(reason), format!("엔진이 오류를 돌려줬습니다: {}\n{hint}", tail(&value.to_string(), 400))));
+                }
+                let field = self.spec.json_field.as_deref().unwrap_or("result");
+                value
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| failure(ErrorKind::Output, format!("엔진 출력에 '{field}' 필드가 없습니다")))
+            }
         }
-        result
-            .get("result")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .ok_or_else(|| anyhow!("엔진 출력에 답이 없습니다"))
     }
 }
 
@@ -523,6 +744,65 @@ name = "X"
         let media = engines[0].attachments.as_ref().unwrap();
         assert_eq!((media.mode, media.command.as_str(), media.kinds.as_slice()), (MediaMode::Messages, "a --json", &[Kind::Image, Kind::Pdf][..]));
         assert!(engines[1].attachments.is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_output_reports_bytes_and_returns_the_last_result() {
+        let command = "node -e \"process.stdin.resume().on('end',()=>{console.log(JSON.stringify({type:'stream_event',x:'a'.repeat(50)}));console.log(JSON.stringify({type:'result',result:' 답 ',is_error:false}))})\"";
+        let seen = std::sync::atomic::AtomicU64::new(0);
+        let out = spec(command, OutputKind::Stream)
+            .complete_observed("x", &[], &|n| {
+                seen.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert_eq!(out, "답");
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst) > 80);
+    }
+
+    #[tokio::test]
+    async fn failures_carry_their_kind() {
+        let kind = |e: anyhow::Error| error_kind(&e);
+        let login = spec("node -e \"console.error('not logged in');process.exit(2)\"", OutputKind::Text).complete("x").await.unwrap_err();
+        assert_eq!(kind(login), ErrorKind::Login);
+        let limit = "node -e \"console.log(JSON.stringify({type:'result',is_error:true,result:'You hit your limit'}));process.exit(1)\"";
+        let limit = spec(limit, OutputKind::Stream).complete("x").await.unwrap_err();
+        assert!(limit.to_string().contains("hit your limit") && !limit.to_string().contains("is_error"), "{limit}");
+        assert_eq!(kind(limit), ErrorKind::Limit);
+        assert_eq!(kind(spec(ECHO, OutputKind::Stream).complete("plain").await.unwrap_err()), ErrorKind::Output);
+        let mut slow = spec("node -e \"setTimeout(()=>{},20000)\"", OutputKind::Text);
+        slow.spec.timeout_ms = 300;
+        assert_eq!(kind(slow.complete("x").await.unwrap_err()), ErrorKind::Timeout);
+    }
+
+    #[test]
+    fn models_are_added_to_and_removed_from_the_right_engine_without_touching_the_rest() {
+        let dir = std::env::temp_dir().join(format!("nexus-models-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines.toml")).unwrap();
+        std::fs::write(dir.join("engines.toml"), &project).unwrap();
+        let models = |id: &str| -> Vec<String> {
+            load_engines(&dir).unwrap().into_iter().find(|e| e.id == id).unwrap().models.into_iter().map(|m| m.id).collect()
+        };
+        let (claude, codex) = (models("claude"), models("codex"));
+        let choice = |id: &str| ModelChoice { id: id.into(), name: "새 모델".into(), description: Some("시험용".into()) };
+        add_model(&dir, "claude", &choice("claude-next-9")).unwrap();
+        assert_eq!(models("claude"), [claude.clone(), vec!["claude-next-9".into()]].concat());
+        assert_eq!(models("codex"), codex, "다른 엔진의 목록은 그대로다");
+        let text = std::fs::read_to_string(dir.join("engines.toml")).unwrap();
+        for line in project.lines() {
+            assert!(text.contains(line.trim_end()), "주석과 설정이 남아야 한다: {line}");
+        }
+        // 셸에 들어가는 값이라 옵션이나 셸 문자로 읽힐 id 는 받지 않는다.
+        for bad in ["a; calc", "--yolo", "a b", "", "a\"b"] {
+            assert!(add_model(&dir, "claude", &choice(bad)).is_err(), "{bad}");
+        }
+        assert!(add_model(&dir, "claude", &choice("claude-next-9")).is_err(), "겹치는 id");
+        assert!(add_model(&dir, "none", &choice("x")).is_err());
+        remove_model(&dir, "claude", "claude-next-9").unwrap();
+        assert_eq!(models("claude"), claude);
+        assert!(remove_model(&dir, "claude", "claude-next-9").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,29 @@
+openapi: 3.0.3
+info:
+  title: Todo
+  version: 1.0.0
+paths:
+  /todos:
+    get:
+      operationId: listTodos
+      responses:
+        '200':
+          description: 할 일 목록
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Todo'
+components:
+  schemas:
+    Todo:
+      type: object
+      required: [id, title, done]
+      properties:
+        id:
+          type: integer
+        title:
+          type: string
+        done:
+          type: boolean

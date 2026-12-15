@@ -1,14 +1,15 @@
 ---
-name: Java (Spring Boot)
-description: Spring Boot 와 Gradle. 컴파일과 테스트 통과가 기준.
+name: Java (Spring Boot · Gradle)
+description: Spring Boot 4 와 Gradle. 컴파일과 테스트, JaCoCo 줄 커버리지 70%.
 harness: spring-boot
 ---
 
 ## Design stack
-- 언어: Java 21. 프레임워크: Spring Boot. 빌드: Gradle Wrapper(`gradlew`).
-- 테스트: JUnit 5 와 AssertJ. 완료 전에 `gradlew test`.
-- 검증: 파일을 쓸 때마다 `gradlew compileJava`.
-- 전제: 의존성이 Gradle 캐시에 이미 있어야 한다. 샌드박스 안에서는 내려받을 수 없다.
+- 언어: Java 21. 프레임워크: Spring Boot 4.1.3. 빌드: Gradle(`gradle` 명령. 래퍼 `gradlew` 는 샌드박스에서 쓸 수 없다).
+- 빌드 스크립트: `build.gradle.kts`(또는 `build.gradle`). 플러그인은 `org.springframework.boot` 4.1.3 과 `io.spring.dependency-management` 1.1.7, 저장소는 `mavenCentral()` 만.
+- 테스트: JUnit 5 와 AssertJ. 완료 전에 `gradle test jacocoTestReport` 로 줄 커버리지 70% 이상.
+- 검증: 파일을 쓸 때마다 `gradle compileJava compileTestJava`.
+- 의존성: 샌드박스 이미지에 받아 둔 스타터만 쓴다(webmvc, validation, data-jpa, actuator, h2, test). 시험 DB 는 H2.
 - 운영 프로필 설정 파일(`application-prod.*`)은 하네스가 보호한다. 읽거나 고치지 않는다.
 
 ## Coding convention
@@ -22,4 +23,4 @@ harness: spring-boot
 - 예외는 의미 있는 사용자 정의 예외로 던지고, HTTP 응답으로 바꾸는 일은 `@RestControllerAdvice` 한 곳에서 한다.
 - `null` 을 돌려주지 않는다. 없을 수 있으면 `Optional` 을 쓴다.
 - 설정과 비밀값은 환경 변수나 외부 설정으로 받는다. 코드와 저장소에 적지 않는다.
-- 테스트: 도메인은 스프링 없이 단위 테스트, API 는 `@WebMvcTest` 로 대표 흐름(성공, 검증 실패, 없음)을 검증한다.
+- 테스트: 도메인은 스프링 없이 단위 테스트, API 는 대표 흐름(성공, 검증 실패, 없음)을 검증한다.

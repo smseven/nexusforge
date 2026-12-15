@@ -3,7 +3,7 @@
 //! 격리된 작업공간 안에서만 수행한다.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -13,16 +13,18 @@ use serde::Deserialize;
 use crate::config::HarnessConfig;
 use crate::attachments::{Attachment, Kind, Store};
 use crate::engine::{Run, STOPPED_BY_USER};
-use crate::engines::{ChatModel, MediaInput};
+use crate::engines::{error_kind, ChatModel, MediaInput};
 use crate::guardrails;
 use crate::hooks;
-use crate::memory::MemoryStore;
+use crate::memory::{MemoryStore, Scope};
 use crate::model::*;
 use crate::reference::{self, DocKind, Prepared, MEDIA_BYTES_PER_CALL, MEDIA_PER_CALL};
 use crate::skills::SkillRegistry;
 
-/// 한 번의 지시에서 엔진과 주고받는 최대 횟수
-const MAX_ITERATIONS: u32 = 12;
+/// 한 번의 지시에서 엔진과 주고받는 최대 횟수. SOP 는 단계의 `max_iterations` 로 바꿀 수 있다.
+pub const MAX_ITERATIONS: u32 = 12;
+/// 엔진이 답하는 동안 받은 양을 화면에 알리는 간격
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 /// SOP 모드에서 형식이 틀린 답을 연달아 몇 번까지 다시 받을지.
 const MAX_MALFORMED_REPLIES: u32 = 2;
 /// 프롬프트에 싣는 대화 기록의 최대 길이(문자)
@@ -63,7 +65,12 @@ pub enum Action {
     /// 스킬 본문을 불러온다(목록에는 이름과 설명만 실려 있다).
     Skill { name: String },
     /// 다음 대화에서도 쓸 결정 사항·프로젝트 사실을 장기 메모리에 남긴다.
-    Remember { text: String },
+    Remember {
+        text: String,
+        /// "repo"(이 저장소에서만) 또는 "global"(모든 프로젝트). 적지 않으면 저장소를 연결한 실행은 저장소, 아니면 전역이다.
+        #[serde(default)]
+        scope: Option<Scope>,
+    },
     /// 사용자가 붙인 긴 글 파일의 뒷부분을 읽는다(첨부는 작업 폴더 밖에 있어 `read` 로는 읽을 수 없다).
     Attachment {
         name: String,
@@ -87,7 +94,7 @@ pub struct Reply {
 }
 
 /// `start` 의 `{` 에서 시작해 짝이 맞는 `}` 까지를 잘라 낸다.
-fn balanced(text: &str, start: usize) -> Option<&str> {
+pub(crate) fn balanced(text: &str, start: usize) -> Option<&str> {
     let (mut depth, mut in_str, mut escaped) = (0usize, false, false);
     for (i, ch) in text[start..].char_indices() {
         if in_str {
@@ -256,12 +263,23 @@ fn join_or(items: &[String], empty: &str) -> String {
     }
 }
 
+fn restored_note(step_id: &str) -> String {
+    format!(
+        "HARNESS: The user rolled the workspace back to the checkpoint saved at '{step_id}'. File changes made after that checkpoint are gone, even if the conversation above mentions them. Read a file again before you rely on or change it."
+    )
+}
+
 pub struct ChatSession {
     pub run: Arc<Run>,
     model: Arc<dyn ChatModel>,
     config: HarnessConfig,
     skills: SkillRegistry,
+    /// 모든 프로젝트에 쓰는 메모
     memory: MemoryStore,
+    /// 연결한 저장소에서만 쓰는 메모. 저장소를 연결하지 않았으면 없다.
+    repo_memory: Option<MemoryStore>,
+    /// 지시(SOP 는 단계) 하나에서 엔진과 주고받는 최대 횟수
+    max_iterations: u32,
     /// 이 대화에서 불러온 스킬 이름. 본문은 프롬프트에 계속 실린다.
     loaded_skills: Mutex<Vec<String>>,
     human: String,
@@ -286,6 +304,18 @@ pub struct ChatSession {
     /// 이번 지시(SOP 는 단계)에서 에이전트가 요청한 참조 PDF·이미지. 끝날 때까지 엔진 호출마다 함께 넘긴다.
     requested_media: Mutex<Vec<String>>,
 }
+
+/// SOP 목표에 붙인 자료. 모든 단계의 에이전트가 함께 본다.
+fn goal_attachments(events: &[RunEvent]) -> Vec<Attachment> {
+    events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::RunStarted { attachments, .. } => Some(attachments.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// 프롬프트에 싣는 글 첨부의 한도(문자): 파일 하나, 전체
 const ATTACHED_TEXT_EACH: usize = 12_000;
 const ATTACHED_TEXT_TOTAL: usize = 30_000;
@@ -302,7 +332,9 @@ impl ChatSession {
     ) -> Result<(), String> {
         let role = sop.role(&step.role).ok_or("SOP 역할이 없습니다")?;
         let harness = sop.roles.iter().find(|r| r.kind == RoleKind::Harness).ok_or("하네스 역할이 없습니다")?;
-        let mut context: Vec<String> = run.events().iter().filter_map(|event| match &event.body {
+        // 체크포인트로 되돌린 구간에서 한 말과 실패는 지금 작업 폴더와 맞지 않으므로 전하지 않는다.
+        let history = run.effective_events();
+        let mut context: Vec<String> = history.iter().filter_map(|event| match &event.body {
             EventBody::AgentMessage { role, text, .. } => Some(format!("{role}: {text}")),
             EventBody::ApprovalResolved { approved, reason, .. } => Some(match (approved, reason) {
                 (true, _) => "Human approval: approved".to_string(),
@@ -316,20 +348,26 @@ impl ChatSession {
             EventBody::RunFailed { reason } => Some(format!(
                 "An earlier attempt failed: {reason}. The run was resumed from the unfinished step; fix the cause instead of repeating the same attempt."
             )),
+            EventBody::CheckpointRestored { step_id, .. } => Some(format!(
+                "The user rolled the workspace back to the checkpoint of step '{step_id}'. Anything done after it is gone: read the files before relying on them."
+            )),
             EventBody::RunStopped { step_id, .. } => Some(format!(
                 "Run stopped (by the user, or because the server shut down) during step '{step_id}' and later resumed. Files from that interrupted attempt may be incomplete: read and check them before relying on them."
             )),
             _ => None,
         }).collect();
         // 이미 끝냈던 단계를 다시 하는 것이면(뒤의 게이트에서 반려·미달) 그 사실을 알린다.
-        if run.events().iter().any(|e| matches!(&e.body, EventBody::StepCompleted { step_id, .. } if step_id == &step.id)) {
+        if history.iter().any(|e| matches!(&e.body, EventBody::StepCompleted { step_id, .. } if step_id == &step.id)) {
             context.push(
                 "You already completed this step once, but a later gate rejected the result (see the rejection or the unmet exit criteria above). Redo this step now: read your earlier artifacts and change them so that the stated reason is resolved. Do not just repeat the earlier output.".to_string(),
             );
         }
         let data = run.dir().parent().and_then(Path::parent).ok_or("데이터 경로가 없습니다")?;
         let session = Self {
-            memory: MemoryStore::new(data), run: run.clone(), model, config, skills,
+            memory: MemoryStore::new(data),
+            repo_memory: run.repo().map(|link| MemoryStore::for_repo(data, &link.source)),
+            max_iterations: step.max_iterations.unwrap_or(MAX_ITERATIONS),
+            run: run.clone(), model, config, skills,
             loaded_skills: Mutex::new(step.skills.clone()),
             human: String::new(), agent: role.id.clone(), harness: harness.id.clone(),
             transcript: Mutex::new(Vec::new()), busy: AtomicBool::new(true),
@@ -338,7 +376,7 @@ impl ChatSession {
             // SOP 에서는 목표(PRD) 자체가 대화 기록의 고정 항목으로 실린다.
             brief: Mutex::new(None),
             done_log: Mutex::new(Vec::new()),
-            attached: Mutex::new(Vec::new()),
+            attached: Mutex::new(goal_attachments(&history)),
             reference: Mutex::new(None),
             requested_media: Mutex::new(Vec::new()),
         };
@@ -389,6 +427,8 @@ impl ChatSession {
                 .ok_or_else(|| anyhow!("대화형 SOP 에 {kind:?} 역할이 없습니다"))
         };
         Ok(Arc::new(Self {
+            repo_memory: run.repo().map(|link| MemoryStore::for_repo(data_root, &link.source)),
+            max_iterations: MAX_ITERATIONS,
             run,
             model,
             config,
@@ -452,8 +492,14 @@ impl ChatSession {
         }
 
         let mut turns = 0u32;
+        let continued = events.iter().any(|e| matches!(e.body, EventBody::ChatContinued { .. }));
         for event in run.events() {
             match event.body {
+                EventBody::RunStarted { attachments, .. } => session.attached.lock().unwrap().extend(attachments),
+                EventBody::ChatContinued { .. } => session.remember(
+                    "HARNESS: The messages above are from a team of agents that built this workspace step by step. That run is finished. From here on the user talks to you directly and asks for follow-up changes. The files are in the workspace: read what you need before you change it, and keep the existing structure and tests.".into(),
+                ),
+                EventBody::CheckpointRestored { step_id, .. } => session.remember(restored_note(&step_id)),
                 EventBody::ChatUser { text, attachments, .. } => {
                     turns += 1;
                     if attachments.is_empty() {
@@ -478,6 +524,9 @@ impl ChatSession {
             }
         }
         session.turns.store(turns, Ordering::SeqCst);
+        if turns == 0 && continued {
+            return Ok(session);
+        }
         if turns > 0 {
             session.remember(
                 "HARNESS: This conversation was restored from its log after the server restarted. Only what the user and you said is kept above; the detailed results of earlier actions (file contents, command output) are gone. The workspace files are as you left them: read a file again before you rely on or change it.".into(),
@@ -490,6 +539,11 @@ impl ChatSession {
     pub fn set_brief(&self, text: &str) {
         let text = text.trim();
         *self.brief.lock().unwrap() = (!text.is_empty()).then(|| text.to_string());
+    }
+
+    /// 작업 폴더를 체크포인트로 되돌린 사실을 에이전트에게 알린다. 다음 지시부터 프롬프트에 실린다.
+    pub fn note_restored(&self, step_id: &str) {
+        self.remember(restored_note(step_id));
     }
 
     pub fn engine_name(&self) -> &str {
@@ -731,7 +785,15 @@ impl ChatSession {
             .filter_map(|name| self.skills.get(name))
             .map(|s| format!("### {}\n{}", s.meta.name, s.body))
             .collect();
-        let memory: Vec<String> = self.memory.for_prompt().iter().map(|m| format!("- {m}")).collect();
+        let mut memory: Vec<String> = self.memory.for_prompt().iter().map(|m| format!("- {m}")).collect();
+        if let Some(store) = &self.repo_memory {
+            // 이 저장소의 메모를 뒤에 둔다. 겹치면 저장소의 것이 우선이라고 알린다.
+            let notes = store.for_prompt();
+            if !notes.is_empty() {
+                memory.push("Only for this repository (these win over the notes above when they conflict):".into());
+                memory.extend(notes.iter().map(|m| format!("- {m}")));
+            }
+        }
         let coverage = cfg
             .exit_criteria
             .min_test_coverage
@@ -759,7 +821,8 @@ Action types:
 - {{"type":"write","path":"relative/path","content":"full file content"}}  create or overwrite a file.
 - {{"type":"run","command":"..."}}  run one shell command in the workspace.
 - {{"type":"skill","name":"..."}}  load the full text of a skill from the catalog below.
-- {{"type":"remember","text":"..."}}  save one durable fact to long-term memory (kept for future conversations).
+- {{"type":"remember","text":"...","scope":"{memory_scope}"}}  save one durable fact to long-term memory (kept for future
+  conversations). {memory_hint}
 - {{"type":"attachment","name":"file name","from":<line number>}}  read more of a long text file the user attached
   (only when "Files the user attached" below shows it was cut off).
 - {{"type":"reference","path":"path as listed","from":<line number>}}  read a document from the user's reference
@@ -801,6 +864,12 @@ Rules:
 {transcript}
 
 Now reply with the next JSON object."#,
+            memory_scope = if self.repo_memory.is_some() { "repo" } else { "global" },
+            memory_hint = if self.repo_memory.is_some() {
+                "\"repo\" keeps it for this repository only (default); use \"global\" only for preferences that hold in every project."
+            } else {
+                "It applies to every project, so save only what holds everywhere."
+            },
             allowed = join_or(&cfg.sandbox.allowed_commands, "(no restriction)"),
             blocked = join_or(&cfg.guardrails.blocked_commands, "(none)"),
             paths = join_or(&cfg.guardrails.blocked_paths, "(none)"),
@@ -808,8 +877,17 @@ Now reply with the next JSON object."#,
             pre_exit = join_or(&cfg.hooks.pre_exit, "(none)"),
             runtime = match cfg.sandbox.runtime {
                 crate::config::Runtime::Docker => format!(
-                    "a Docker container ({}), network: {}. The workspace is mounted at /workspace. No package installs or downloads are possible when the network is none.",
-                    cfg.sandbox.image, cfg.sandbox.network
+                    "a Docker container ({}), network: {}. The workspace is mounted at /workspace. No package installs or downloads are possible when the network is none.{}",
+                    cfg.sandbox.image,
+                    cfg.sandbox.network,
+                    if cfg.sandbox.packages.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n- Packages already in the image (work offline; use these exact versions, anything else cannot be downloaded):\n  {}",
+                            cfg.sandbox.packages.join("\n  ")
+                        )
+                    }
                 ),
                 crate::config::Runtime::Host => "the host machine, inside the workspace folder".to_string(),
             },
@@ -968,10 +1046,7 @@ Now reply with the next JSON object."#,
             run.emit(EventBody::TurnFailed { step_id: sid.clone(), role: agent.clone(), reason });
         }
 
-        if let Ok((hash, files)) = run.checkpoint_hash() {
-            let _ = run.snapshot(&sid);
-            run.emit(EventBody::CheckpointSaved { step_id: sid.clone(), role: harness, hash, files });
-        }
+        let _ = run.save_checkpoint(&sid, &harness, false);
         run.emit(EventBody::Handoff {
             step_id: sid.clone(),
             from: agent.clone(),
@@ -996,7 +1071,7 @@ Now reply with the next JSON object."#,
         // SOP 모드에서 형식이 틀린 답을 몇 번 연달아 받았는지. 한도 안에서는 사유를 알려 다시 답하게 한다.
         let mut malformed = 0u32;
 
-        for _ in 0..MAX_ITERATIONS {
+        for iteration in 1..=self.max_iterations {
             // 중단 알림은 깃발을 확인하기 전에 걸어 둔다. 확인과 대기 사이에 온 요청을 놓치지 않는다.
             let cancelled = self.cancel_signal.notified();
             tokio::pin!(cancelled);
@@ -1009,16 +1084,35 @@ Now reply with the next JSON object."#,
             let media = self.media_inputs();
             let prompt = self.build_prompt(&media);
             let started = Instant::now();
+            let prompt_chars = prompt.chars().count();
+            run.emit(EventBody::EngineStarted {
+                step_id: sid.to_string(),
+                role: agent.clone(),
+                engine: self.model.name().to_string(),
+                iteration,
+                max_iterations: self.max_iterations,
+                prompt_chars,
+            });
+            let bytes = AtomicU64::new(0);
+            let last_sent = Mutex::new(Instant::now());
+            let on_bytes = |n: u64| {
+                let total = bytes.fetch_add(n, Ordering::Relaxed) + n;
+                let mut last = last_sent.lock().unwrap();
+                if last.elapsed() >= PROGRESS_EVERY {
+                    *last = Instant::now();
+                    run.send_progress(Progress { step_id: sid.to_string(), iteration, bytes: total });
+                }
+            };
             // SOP 중단 요청은 엔진 응답을 기다리지 않는다. future 를 버리면 CLI 프로세스도 종료된다(kill_on_drop).
             let answer = if self.sop_mode {
                 tokio::select! {
-                    answer = self.model.complete_with(&prompt, &media) => answer,
+                    answer = self.model.complete_observed(&prompt, &media, &on_bytes) => answer,
                     _ = run.stopped() => return Err(STOPPED_BY_USER.into()),
                 }
             } else {
                 // 대화의 중단 요청도 엔진 응답을 기다리지 않는다.
                 tokio::select! {
-                    answer = self.model.complete_with(&prompt, &media) => answer,
+                    answer = self.model.complete_observed(&prompt, &media, &on_bytes) => answer,
                     _ = &mut cancelled => return Err(STOPPED_BY_USER.into()),
                 }
             };
@@ -1028,6 +1122,10 @@ Now reply with the next JSON object."#,
                 engine: self.model.name().to_string(),
                 duration_ms: started.elapsed().as_millis() as u64,
                 ok: answer.is_ok(),
+                iteration,
+                prompt_chars,
+                bytes: bytes.load(Ordering::Relaxed),
+                error: answer.as_ref().err().map(error_kind),
             });
             let answer = answer.map_err(|e| format!("{e:#}"))?;
             // 답이 온 사이에 중단을 요청했으면 그 답의 행동(파일 쓰기, 명령)은 실행하지 않는다.
@@ -1364,13 +1462,20 @@ If the reply would be long, write fewer files now and set \"done\": false."
                             }
                         }
                     }
-                    Action::Remember { text } => match self.memory.add(&text, &run.id) {
-                        Ok(entry) => {
-                            results.push("remember -> saved".to_string());
-                            run.emit(EventBody::MemorySaved { step_id: sid.to_string(), role: agent.clone(), text: entry.text });
+                    Action::Remember { text, scope } => {
+                        // 저장소를 연결하지 않았으면 전역뿐이다.
+                        let (store, scope) = match (&self.repo_memory, scope) {
+                            (Some(store), None | Some(Scope::Repo)) => (store, Scope::Repo),
+                            _ => (&self.memory, Scope::Global),
+                        };
+                        match store.add(&text, &run.id) {
+                            Ok(entry) => {
+                                results.push("remember -> saved".to_string());
+                                run.emit(EventBody::MemorySaved { step_id: sid.to_string(), role: agent.clone(), text: entry.text, scope });
+                            }
+                            Err(e) => results.push(format!("remember -> REJECTED: {e}")),
                         }
-                        Err(e) => results.push(format!("remember -> REJECTED: {e}")),
-                    },
+                    }
                     Action::Run { command } => {
                         if let Some(v) = guardrails::check_command(cfg, &command) {
                             results.push(format!("run `{command}` -> BLOCKED ({}): {}", v.rule, v.detail));
@@ -1495,7 +1600,12 @@ If the reply would be long, write fewer files now and set \"done\": false."
                 return Ok(());
             }
         }
-        Err(format!("엔진과 {MAX_ITERATIONS}번 주고받았지만 끝나지 않아 멈췄습니다. 지시를 더 작게 나눠 보세요."))
+        let limit = self.max_iterations;
+        Err(if self.sop_mode {
+            format!("엔진과 {limit}번 주고받았지만 이 단계가 끝나지 않아 멈췄습니다. 재개하면 이어서 다시 합니다. 자주 멈추는 단계면 SOP 파일에서 그 단계의 max_iterations 를 늘리세요.")
+        } else {
+            format!("엔진과 {limit}번 주고받았지만 끝나지 않아 멈췄습니다. 지시를 더 작게 나눠 보세요.")
+        })
     }
 }
 

@@ -49,6 +49,10 @@ pub fn detect_stacks(dir: &Path) -> Vec<String> {
         return Vec::new();
     }
     let mut stacks = Vec::new();
+    // Tauri 앱은 프론트(package.json)와 Rust(src-tauri)를 함께 가진다. 둘을 따로 감지하지 않고 Tauri 하나로 본다.
+    if has(&dir.join("src-tauri"), "tauri.conf.json") {
+        return vec!["tauri".to_string()];
+    }
     if has(dir, "package.json") {
         stacks.push(if has(dir, "tsconfig.json") { "typescript" } else { "javascript" });
     }
@@ -60,6 +64,9 @@ pub fn detect_stacks(dir: &Path) -> Vec<String> {
     }
     if ["pyproject.toml", "requirements.txt", "setup.py"].iter().any(|f| has(dir, f)) {
         stacks.push("python");
+    }
+    if has(dir, "go.mod") {
+        stacks.push("go");
     }
     stacks.into_iter().map(String::from).collect()
 }
@@ -90,6 +97,7 @@ pub fn generate(req: &GenerateRequest, presets: &[HarnessTemplate]) -> Result<Ge
         let other = &preset.config;
         cfg.sandbox.timeout_ms = cfg.sandbox.timeout_ms.max(other.sandbox.timeout_ms);
         merge_unique(&mut cfg.sandbox.allowed_commands, &other.sandbox.allowed_commands);
+        cfg.sandbox.memory_mb = cfg.sandbox.memory_mb.max(other.sandbox.memory_mb);
         merge_unique(&mut cfg.guardrails.blocked_commands, &other.guardrails.blocked_commands);
         merge_unique(&mut cfg.guardrails.blocked_paths, &other.guardrails.blocked_paths);
         cfg.guardrails.scan_secrets |= other.guardrails.scan_secrets;
@@ -272,6 +280,14 @@ pre_exit = ["{id} test"]
         std::fs::write(dir.join("tsconfig.json"), "{}").unwrap();
         std::fs::write(dir.join("Cargo.toml"), "").unwrap();
         assert_eq!(detect_stacks(&dir), ["typescript", "rust"]);
+        std::fs::write(dir.join("go.mod"), "module x\n").unwrap();
+        assert_eq!(detect_stacks(&dir), ["typescript", "rust", "go"]);
+        // Tauri 앱은 프론트와 Rust 를 함께 가지므로 Tauri 하나로 본다.
+        std::fs::create_dir_all(dir.join("src-tauri")).unwrap();
+        std::fs::write(dir.join("src-tauri/tauri.conf.json"), "{}").unwrap();
+        assert_eq!(detect_stacks(&dir), ["tauri"]);
+        std::fs::remove_dir_all(dir.join("src-tauri")).unwrap();
+        std::fs::remove_file(dir.join("go.mod")).unwrap();
 
         let text = "[sandbox]\ntimeout_ms = 1\n";
         save(&dir, text, false).unwrap();

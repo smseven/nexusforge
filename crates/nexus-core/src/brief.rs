@@ -26,7 +26,8 @@ impl BriefKind {
 }
 
 /// 템플릿이 채우는 항목. 없는 항목은 빈 문자열이다.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BriefSections {
     pub prd: String,
     pub stack: String,

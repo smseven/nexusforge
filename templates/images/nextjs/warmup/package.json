@@ -1,0 +1,8 @@
+{
+  "name": "warmup",
+  "private": true,
+  "scripts": {
+    "build": "next build",
+    "test": "vitest run"
+  }
+}

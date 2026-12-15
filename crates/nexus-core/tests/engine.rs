@@ -161,12 +161,27 @@ async fn circuit_breaker_opens_after_max_retries() {
 fn every_preset_parses_and_node_preset_matches_project_default() {
     let presets = nexus_core::templates::load_templates(&root()).unwrap();
     let ids: Vec<&str> = presets.iter().map(|t| t.id.as_str()).collect();
-    assert_eq!(ids, ["expo-react-native", "node", "python-fastapi", "rust", "spring-boot", "typescript-nextjs"]);
+    assert_eq!(ids, ["expo-react-native", "go", "node", "python-fastapi", "rust", "spring-boot", "tauri", "typescript-nextjs"]);
     for t in &presets {
         assert!(t.stack.is_some(), "{}", t.id);
         assert!(!t.config.guardrails.blocked_commands.is_empty(), "{}", t.id);
         assert!(!t.config.hooks.post_edit.is_empty(), "{}", t.id);
         assert!(regex::Regex::new(&t.config.exit_criteria.coverage_regex).is_ok(), "{}", t.id);
+    }
+    // 샌드박스 이미지 프리셋의 커버리지 정규식은 그 이미지의 도구가 실제로 내는 줄(시제품 실행에서 옮긴 것)을 읽는다.
+    let samples = [
+        ("rust", "TOTAL                              30                 2    93.33%           7                 0   100.00%          20                 1    95.00%           0                 0         -", 95.0),
+        ("go", "total:\t\t\t\t(statements)\t85.7%", 85.7),
+        ("spring-boot", "LINE COVERAGE: 60.00% (3/5 lines)", 60.0),
+        ("typescript-nextjs", "All files      |   70.58 |       80 |   71.42 |   76.92 |", 70.58),
+        ("tauri", "All files |     100 |      100 |     100 |     100 |", 100.0),
+    ];
+    for (id, line, expected) in samples {
+        let preset = presets.iter().find(|t| t.id == id).unwrap();
+        let output = format!("running tests\n{line}\ndone\n");
+        assert_eq!(nexus_core::hooks::extract_coverage(&preset.config, &output), Some(expected), "{id}");
+        assert!(preset.config.exit_criteria.min_test_coverage.is_some(), "{id} 는 커버리지 기준이 있어야 한다");
+        assert!(!preset.config.sandbox.packages.is_empty(), "{id} 는 받아 둔 패키지를 알려야 한다");
     }
     let node = serde_json::to_value(&presets.iter().find(|t| t.id == "node").unwrap().config).unwrap();
     let project = serde_json::to_value(HarnessConfig::load(&root()).unwrap()).unwrap();

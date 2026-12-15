@@ -7,6 +7,9 @@ use anyhow::{bail, Context, Result};
 
 use crate::model::{Gate, RoleKind, Sop};
 
+/// 단계에 적을 수 있는 `max_iterations` 의 상한. 오타 하나로 구독 사용량을 다 쓰지 않게 한다.
+const MAX_ITERATIONS_LIMIT: u32 = 60;
+
 pub fn parse_sop(text: &str) -> Result<Sop> {
     let sop: Sop = serde_yaml_ng::from_str(text.trim_start_matches('\u{feff}'))?;
     validate(&sop)?;
@@ -42,6 +45,9 @@ pub fn validate(sop: &Sop) -> Result<()> {
                 bail!("단계 '{}': exit 게이트는 harness 역할만 맡을 수 있습니다", step.id)
             }
             _ => {}
+        }
+        if step.max_iterations.is_some_and(|n| !(1..=MAX_ITERATIONS_LIMIT).contains(&n)) {
+            bail!("단계 '{}': max_iterations 는 1 에서 {MAX_ITERATIONS_LIMIT} 사이여야 합니다", step.id);
         }
         for h in &step.handoff {
             if kind_of(&h.to).is_none() {

@@ -1,0 +1,31 @@
+#!/bin/sh
+# NexusForge 샌드박스 이미지의 시작 스크립트.
+# 명령을 그대로 실행한 뒤, 작업 폴더 바로 아래의 빌드 캐시 폴더에 CACHEDIR.TAG 를 남긴다.
+# 하네스는 이 표시가 있는 폴더를 작업 결과(파일 목록, 체크포인트, 저장소 변경)로 보지 않는다.
+# 캐시 폴더 이름은 이미지의 NEXUS_CACHE_DIRS 환경 변수(공백으로 구분)에 적는다.
+
+tag() {
+  if [ -d "$1" ] && [ ! -e "$1/CACHEDIR.TAG" ]; then
+    printf 'Signature: 8a477f597d28d172789f06886806bc55\n# NexusForge 샌드박스의 빌드 캐시입니다. 작업 결과가 아닙니다.\n' > "$1/CACHEDIR.TAG" 2>/dev/null
+  fi
+  return 0
+}
+
+# 도구의 캐시(GOCACHE, GRADLE_USER_HOME 등)를 두는 곳. 컨테이너는 명령마다 새로 뜨므로 작업 폴더 안에 둬야 남는다.
+# .cache/tmp 는 실행 파일을 만들어 바로 실행하는 도구(go test 등)의 임시 폴더다. /tmp 는 실행이 금지돼 있다(noexec).
+if [ -d /workspace ] && [ -w /workspace ]; then
+  mkdir -p /workspace/.cache/tmp 2>/dev/null && tag /workspace/.cache
+  # 명령 전에 만들어 둘 캐시 폴더(NEXUS_MAKE_DIRS). 예: 패키지는 이미지의 /node_modules 에 있지만, 도구가
+  # 가장 가까운 node_modules 에 임시 파일을 쓰므로(Vite 설정 번들 등) 작업 폴더에 빈 node_modules 를 둔다.
+  for dir in $NEXUS_MAKE_DIRS; do
+    mkdir -p "/workspace/$dir" 2>/dev/null && tag "/workspace/$dir"
+  done
+fi
+
+"$@"
+status=$?
+
+for dir in $NEXUS_CACHE_DIRS; do
+  tag "/workspace/$dir"
+done
+exit $status

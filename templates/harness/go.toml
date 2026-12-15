@@ -1,0 +1,44 @@
+[template]
+name = "Go"
+stack = "go"
+description = "go vet 통과, go test 와 문장 커버리지 80%. 받아 둔 모듈로 go mod tidy 가 된다. 이미지(nexusforge/go:1)는 Studio 에서 만든다."
+
+[sandbox]
+runtime = "docker"
+image = "nexusforge/go:1"
+network = "none"
+memory_mb = 2048
+cpus = 2.0
+# 첫 명령은 표준 라이브러리까지 컴파일해 30초 안팎 걸린다. 빌드 캐시는 .cache 에 남는다.
+timeout_ms = 300000
+allowed_commands = ["go build", "go test", "go vet", "go run", "go mod tidy", "go get", "go list", "gofmt", "git status", "git diff"]
+packages = [
+  "github.com/gin-gonic/gin v1.12.0",
+  "github.com/go-chi/chi/v5 v5.5.0",
+  "github.com/google/go-cmp v0.7.0",
+  "github.com/google/uuid v1.6.0",
+  "github.com/jackc/pgx/v5 v5.13.0",
+  "github.com/spf13/cobra v1.10.2",
+  "github.com/stretchr/testify v1.12.1",
+  "golang.org/x/sync v0.25.0",
+  "gopkg.in/yaml.v3 v3.0.1",
+  "modernc.org/sqlite v1.64.0 (pure Go, CGO_ENABLED=0)",
+]
+
+[guardrails]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "DROP TABLE", "go install"]
+blocked_paths = [".env", ".git"]
+scan_secrets = true
+
+[hooks]
+# 커버리지 프로필은 명령 사이에 남도록 작업 폴더의 .cache 에 둔다(빌드 캐시로 표시돼 결과에 섞이지 않는다).
+pre_exit = ["go test -coverprofile=.cache/cover.out ./... && go tool cover -func=.cache/cover.out"]
+
+[hooks.post_edit]
+go = ["go vet ./..."]
+
+[exit_criteria]
+require_hooks_pass = true
+min_test_coverage = 80.0
+coverage_regex = 'total:\s+\(statements\)\s+([\d.]+)%'
+max_self_heal_retries = 3

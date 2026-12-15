@@ -1,28 +1,56 @@
 [template]
 name = "Rust"
 stack = "rust"
-description = "cargo check 와 clippy 경고 0, cargo test 통과. 커버리지 기준은 cargo-llvm-cov 를 붙인 뒤 켠다."
+description = "cargo check 와 clippy 경고 0, cargo llvm-cov 로 테스트와 줄 커버리지 80%. 이미지(nexusforge/rust:1)는 Studio 에서 만든다."
 
 [sandbox]
 runtime = "docker"
-image = "rust:1-slim"
+image = "nexusforge/rust:1"
 network = "none"
-memory_mb = 1024
-cpus = 2.0
-timeout_ms = 120000
-allowed_commands = ["cargo check", "cargo clippy", "cargo test", "cargo fmt", "git status", "git diff"]
+memory_mb = 4096
+cpus = 4.0
+# 첫 명령은 받아 둔 크레이트까지 컴파일해 1분 안팎 걸린다. 이후는 target/ 이 남아 빠르다.
+timeout_ms = 600000
+allowed_commands = ["cargo check", "cargo clippy", "cargo test", "cargo fmt", "cargo build", "cargo run", "cargo llvm-cov", "cargo tree", "git status", "git diff"]
+packages = [
+  "anyhow 1",
+  "async-trait 0.1",
+  "axum 0.8 (macros)",
+  "chrono 0.4 (serde)",
+  "clap 4 (derive)",
+  "futures 0.3",
+  "http-body-util 0.1",
+  "hyper 1 (full)",
+  "itertools 0.15",
+  "rand 0.10",
+  "regex 1",
+  "rusqlite 0.43 (bundled)",
+  "serde 1 (derive)",
+  "serde_json 1",
+  "tempfile 3",
+  "thiserror 2",
+  "tokio 1 (full)",
+  "tower 0.5 (util)",
+  "tower-http 0.7 (cors, trace, fs)",
+  "tracing 0.1",
+  "tracing-subscriber 0.3 (env-filter, json)",
+  "uuid 1 (v4, serde)",
+]
 
 [guardrails]
-blocked_commands = ["git push -f", "git push --force", "rm -rf", "cargo publish"]
+blocked_commands = ["git push -f", "git push --force", "rm -rf", "cargo publish", "cargo install"]
 blocked_paths = [".env", ".git"]
 scan_secrets = true
 
 [hooks]
-pre_exit = ["cargo test"]
+pre_exit = ["cargo llvm-cov --summary-only"]
 
 [hooks.post_edit]
-rust = ["cargo check --message-format=short", "cargo clippy -- -D warnings"]
+rust = ["cargo check --message-format=short", "cargo clippy --message-format=short -- -D warnings"]
 
 [exit_criteria]
 require_hooks_pass = true
+min_test_coverage = 80.0
+# cargo llvm-cov 의 TOTAL 줄: 영역, 놓친 영역, 비율, 함수, 놓친 함수, 비율, 줄, 놓친 줄, 줄 커버리지(%)
+coverage_regex = 'TOTAL\s+\d+\s+\d+\s+[\d.]+%\s+\d+\s+\d+\s+[\d.]+%\s+\d+\s+\d+\s+([\d.]+)%'
 max_self_heal_retries = 3

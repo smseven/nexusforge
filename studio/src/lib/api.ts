@@ -1,5 +1,11 @@
 import type {
+  ApprovalReview,
   Bootstrap,
+  BriefFile,
+  BriefField,
+  CallProgress,
+  Dashboard,
+  EngineCheck,
   Committed,
   FolderListing,
   Generated,
@@ -19,6 +25,13 @@ import type {
 // 정적 빌드에서는 같은 출처(Rust 서버)를, next dev 에서는 .env.development 의 주소를 쓴다.
 const BASE = process.env.NEXT_PUBLIC_API ?? '';
 
+/** 409 와 함께 돌아온 본문의 표시(예: `exists`)를 읽을 수 있게 붙여 둔다. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly body: Record<string, unknown>) {
+    super(message);
+  }
+}
+
 async function request<T>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(BASE + path, {
     method: body === undefined ? 'GET' : 'POST',
@@ -27,15 +40,45 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error ?? `요청이 실패했습니다 (${res.status})`);
+    throw new ApiError((data as { error?: string }).error ?? `요청이 실패했습니다 (${res.status})`, res.status, data as Record<string, unknown>);
   }
   return data as T;
 }
 
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
-  startRun: (sopId: string, goal: string, harnessToml?: string, engine?: string, repoPath?: string, referencePath?: string, model?: string) =>
-    request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine, repoPath, referencePath, model }),
+  startRun: (
+    sopId: string,
+    goal: string,
+    harnessToml?: string,
+    engine?: string,
+    repoPath?: string,
+    referencePath?: string,
+    model?: string,
+    attachments: { name: string; data: string }[] = [],
+  ) => request<{ runId: string }>('/api/runs', { sopId, goal, harnessToml, engine, repoPath, referencePath, model, attachments }),
+  /** 작업 폴더를 체크포인트(`checkpoint.saved` 의 번호)로 되돌린다. */
+  restore: (runId: string, seq: number) => request<{ ok: boolean }>(`/api/runs/${runId}/restore`, { seq }),
+  /** 완료한 SOP 실행을 같은 작업 폴더에서 대화로 이어 간다. */
+  continueAsChat: (runId: string, engine: string, model?: string) =>
+    request<{ sessionId: string; workspace: string }>(`/api/runs/${runId}/chat`, { engine, model }),
+  review: (runId: string) => request<{ review: ApprovalReview | null }>(`/api/runs/${runId}/review`),
+  archiveUrl: (runId: string) => `${BASE}/api/runs/${runId}/archive`,
+  exportTo: (runId: string, path: string) => request<{ path: string }>(`/api/runs/${runId}/export`, { path }),
+  openWith: (runId: string, opener: 'folder' | 'editor') => request<{ ok: boolean }>(`/api/runs/${runId}/open`, { with: opener }),
+  pin: (runId: string, pinned: boolean) => request<{ pinned: boolean }>(`/api/runs/${runId}/pin`, { pinned }),
+  uncommitted: () => request<{ counts: Record<string, number> }>('/api/runs/uncommitted'),
+  stats: () => request<Dashboard>('/api/stats'),
+  checkEngine: (engine: string, model?: string) => request<EngineCheck>(`/api/engines/${engine}/check`, { model }),
+  addModel: (engine: string, model: { id: string; name: string; description?: string }) =>
+    request<{ ok: boolean }>(`/api/engines/${engine}/models`, model),
+  removeModel: (engine: string, id: string) => request<{ ok: boolean }>(`/api/engines/${engine}/models/delete`, { id }),
+  draftBrief: (engine: string, model: string | undefined, idea: string, fields: Record<BriefField, string>) =>
+    request<{ summary: string; fields: Record<BriefField, string> }>('/api/brief/draft', { engine, model, idea, fields }),
+  numberRequirements: (prd: string) => request<{ prd: string; added: number; total: number }>('/api/brief/number', { prd }),
+  loadBriefFile: (path: string) => request<{ brief: BriefFile | null; file: string }>('/api/brief/load', { path }),
+  saveBriefFile: (path: string, brief: BriefFile, overwrite = false) =>
+    request<{ path: string }>('/api/brief/save', { path, brief, overwrite }),
   /** 참조 문서 폴더를 시작하기 전에 확인한다. `engine` 을 주면 그 엔진이 PDF·이미지를 받는지까지 따진다. */
   checkReference: (path: string, engine?: string) => request<ReferenceCheck>('/api/reference/check', { path, engine }),
   /** 지난 실행 목록(최근 것부터) */
@@ -86,8 +129,17 @@ export const api = {
     request<{ path: string; content: string; truncated: boolean }>(
       `/api/runs/${runId}/file?path=${encodeURIComponent(path)}`,
     ),
-  memory: () => request<{ entries: MemoryEntry[] }>('/api/memory'),
-  forget: (id: string) => request<{ ok: boolean }>(`/api/memory/${id}/delete`, {}),
+  /** 전역 메모와, 실행(또는 저장소 경로)을 주면 그 저장소의 메모 */
+  memory: (target: { run?: string | null; repo?: string | null } = {}) => {
+    const query = new URLSearchParams();
+    if (target.run) query.set('run', target.run);
+    else if (target.repo) query.set('repo', target.repo);
+    return request<{ entries: MemoryEntry[]; repo: string | null }>(`/api/memory?${query}`);
+  },
+  forget: (id: string, scope: MemoryEntry['scope'], target: { run?: string | null; repo?: string | null } = {}) =>
+    request<{ ok: boolean }>(`/api/memory/${id}/delete`, { scope, ...target }),
+  moveMemory: (id: string, scope: MemoryEntry['scope'], target: { run?: string | null; repo?: string | null }) =>
+    request<{ scope: MemoryEntry['scope'] }>(`/api/memory/${id}/move`, { scope, ...target }),
   insights: () => request<{ stats: InsightStats; proposals: Proposal[] }>('/api/insights'),
   propose: (engine: string) =>
     request<{ created: number; dropped: string[]; proposals: Proposal[] }>('/api/insights/propose', { engine }),
@@ -95,6 +147,8 @@ export const api = {
     request<{ proposal: Proposal; proposals: Proposal[] }>(`/api/insights/proposals/${id}`, { approve }),
   sandboxStatus: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/status', { harnessToml }),
   sandboxPull: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/pull', { harnessToml }),
+  /** 하네스의 이미지를 templates/images 의 정의로 만들기 시작한다. 진행은 sandboxStatus 의 build 로 본다. */
+  sandboxBuild: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/build', { harnessToml }),
   /** 이 PC 의 폴더를 둘러본다. `path` 가 없으면 홈 폴더에서 시작한다. */
   folders: (path?: string) => request<FolderListing>('/api/folders', { path }),
   /** 연결하려는 저장소를 시작 전에 확인한다. 저장소가 아니면 이유와 함께 실패한다. */
@@ -124,8 +178,10 @@ export function subscribe(
   onEvent: (e: RunEvent) => void,
   onError: () => void,
   keepOpen = false,
+  onProgress?: (p: CallProgress) => void,
 ): () => void {
   const source = new EventSource(`${BASE}/api/runs/${runId}/events`);
+  if (onProgress) source.addEventListener('progress', (m) => onProgress(JSON.parse((m as MessageEvent).data) as CallProgress));
   let lastSeq = 0;
   let giveUp: ReturnType<typeof setTimeout> | null = null;
   const settle = () => {

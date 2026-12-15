@@ -1,8 +1,14 @@
 //! 실행 샌드박스. 에이전트의 명령과 검증 훅은 모두 여기를 거쳐 실행된다.
 //! `runtime = "docker"` 면 작업공간만 마운트한 컨테이너 안에서, `"host"` 면 호스트 프로세스로 실행한다.
+//!
+//! 컨테이너는 작업공간마다 하나를 띄워 두고 다시 쓴다(`sandbox.reuse_container`). 격리 옵션은 명령마다 새로 띄울 때와 같고,
+//! 명령이 끝날 때마다 남은 프로세스를 끝내고 임시 폴더를 비워 다음 명령에 아무것도 넘어가지 않게 한다.
+//! 검증이 끝난 뒤에 파일을 바꾸는 백그라운드 프로세스를 남길 수 없어야 하네스의 판정을 믿을 수 있다.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -30,12 +36,19 @@ pub fn workspace_prefix<'a>(cfg: &HarnessConfig, workspace: &'a Path) -> &'a Pat
     }
 }
 
-/// 컨테이너 실행 인자. 작업공간 외에는 아무것도 마운트하지 않고, 권한과 자원을 최소로 준다.
+/// 명령 하나만 실행하고 사라지는 컨테이너의 인자
 fn docker_args(cfg: &HarnessConfig, name: &str, workspace: &Path, command: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into(), "--rm".into()];
+    args.extend(isolation_args(cfg, name, workspace));
+    args.extend(["sh".to_string(), "-c".to_string(), command.to_string()]);
+    args
+}
+
+/// 컨테이너의 격리 인자와 이미지. 작업공간 외에는 아무것도 마운트하지 않고, 권한과 자원을 최소로 준다.
+/// 명령마다 띄우는 컨테이너와 다시 쓰는 컨테이너가 같은 인자를 쓴다.
+fn isolation_args(cfg: &HarnessConfig, name: &str, workspace: &Path) -> Vec<String> {
     let sb = &cfg.sandbox;
     let mut args: Vec<String> = [
-        "run",
-        "--rm",
         "--pull",
         "never",
         "--name",
@@ -66,8 +79,160 @@ fn docker_args(cfg: &HarnessConfig, name: &str, workspace: &Path, command: &str)
     .collect();
     args.push(format!("{}:{}", workspace.to_string_lossy(), CONTAINER_WORKSPACE));
     args.push(sb.image.clone());
-    args.extend(["sh".to_string(), "-c".to_string(), command.to_string()]);
     args
+}
+
+/// 다시 쓰는 컨테이너가 명령 없이 버티는 최소 시간(분). 서버가 정리하지 못하고 꺼져도 컨테이너가 스스로 사라진다.
+const IDLE_MINUTES: u64 = 10;
+/// 컨테이너를 띄우거나 정리하는 명령을 기다리는 시간
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 띄워 둔 컨테이너 하나
+struct Warm {
+    name: String,
+    /// 띄울 때의 격리 인자(이름 제외). 하네스가 바뀌면 다시 쓰지 않는다.
+    shape: Vec<String>,
+}
+
+/// 작업공간 → 쉬고 있는 컨테이너. 명령을 실행하는 동안에는 꺼내 두므로, 두 명령이 한 컨테이너를 함께 쓰지 않는다.
+static WARM: LazyLock<Mutex<HashMap<PathBuf, Warm>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn warm_pool() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Warm>> {
+    WARM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 정해진 인자로 docker 를 부르고 (종료 코드, 출력)을 돌려준다. 시간을 넘기면 None.
+async fn docker_control(args: &[&str]) -> Option<(Option<i32>, String)> {
+    let run = docker().args(args).stdin(Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(CONTROL_TIMEOUT, run).await.ok()?.ok()?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    Some((out.status.code(), text))
+}
+
+async fn discard(name: &str) {
+    let _ = docker_control(&["rm", "-f", name]).await;
+}
+
+/// 작업공간의 컨테이너를 정리한다. 실행이 끝났거나 지울 때 부른다. 없으면 아무것도 하지 않는다.
+pub async fn release(workspace: &Path) {
+    let warm = warm_pool().remove(workspace);
+    if let Some(warm) = warm {
+        discard(&warm.name).await;
+    }
+}
+
+/// 쉬고 있는 컨테이너를 모두 정리한다. 서버를 끄거나 이미지를 다시 만든 뒤에 부른다.
+pub async fn release_all() {
+    let all: Vec<Warm> = warm_pool().drain().map(|(_, warm)| warm).collect();
+    for warm in all {
+        discard(&warm.name).await;
+    }
+}
+
+/// 컨테이너의 첫 프로세스. 마지막 명령 뒤 `minutes` 분이 지나면 스스로 끝난다.
+fn idle_script(minutes: u64) -> String {
+    format!("touch /tmp/.nexus-alive; while [ -n \"$(find /tmp/.nexus-alive -mmin -{minutes} 2>/dev/null)\" ]; do sleep 15; done")
+}
+
+async fn start_warm(cfg: &HarnessConfig, workspace: &Path) -> Result<Warm, CommandOutput> {
+    let started = Instant::now();
+    let name = format!("nexus-warm-{}", uuid::Uuid::new_v4().simple());
+    // 가장 긴 명령이 도는 동안에도 사라지지 않게 제한 시간보다 길게 버틴다.
+    let idle = IDLE_MINUTES.max(cfg.sandbox.timeout_ms / 60_000 + 2);
+    let mut args: Vec<String> = vec!["run".into(), "-d".into(), "--rm".into()];
+    args.extend(isolation_args(cfg, &name, workspace));
+    args.extend(["sh".to_string(), "-c".to_string(), idle_script(idle)]);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let guard = ContainerGuard::new(name.clone());
+    let mut last = String::from("Docker 가 응답하지 않습니다");
+    for attempt in 0..3 {
+        match docker_control(&refs).await {
+            Some((Some(0), _)) => {
+                guard.finished();
+                return Ok(Warm { name, shape: shape_of(cfg, workspace) });
+            }
+            Some((_, text)) => last = text,
+            None => break,
+        }
+        // Docker Desktop 이 바쁠 때 있는 이미지를 "없다"고 하는 일이 있어, 그 경우만 다시 시도한다.
+        if attempt == 2 || !last.to_lowercase().contains("no such image") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+    Err(CommandOutput {
+        exit_code: Some(125),
+        output: format!("샌드박스 컨테이너를 시작하지 못했습니다.\n{}", last.trim()),
+        duration_ms: started.elapsed().as_millis() as u64,
+        timed_out: false,
+    })
+}
+
+fn shape_of(cfg: &HarnessConfig, workspace: &Path) -> Vec<String> {
+    isolation_args(cfg, "", workspace)
+}
+
+/// 명령이 남긴 프로세스를 모두 끝내고 임시 폴더를 비운다. `kill -9 -1` 은 첫 프로세스와 자신을 빼고 모두에게 간다.
+/// 생존 표시는 지우지 않는다. `sleep` 이 끝난 첫 프로세스가 바로 표시를 확인하므로, 잠깐이라도 없으면 컨테이너가 스스로 끝난다.
+const RESET: &str = "touch /tmp/.nexus-alive && { kill -9 -1 2>/dev/null; find /tmp /dev/shm -mindepth 1 ! -path /tmp/.nexus-alive -delete; }";
+
+/// 이미지에 시작 스크립트(`nexus-entry`: 빌드 캐시 폴더 표시)가 있으면 그것을 거친다. `docker exec` 는 시작 스크립트를 부르지 않는다.
+const ENTRY: &str = "if [ -x /usr/local/bin/nexus-entry ]; then exec /usr/local/bin/nexus-entry sh -c \"$1\"; else exec sh -c \"$1\"; fi";
+
+async fn run_warm(cfg: &HarnessConfig, command: &str, workspace: &Path) -> CommandOutput {
+    let mut retried = false;
+    loop {
+        let idle = warm_pool().remove(workspace);
+        let warm = match idle {
+            Some(warm) if warm.shape == shape_of(cfg, workspace) => warm,
+            other => {
+                if let Some(old) = other {
+                    discard(&old.name).await;
+                }
+                match start_warm(cfg, workspace).await {
+                    Ok(warm) => warm,
+                    Err(failed) => return failed,
+                }
+            }
+        };
+        // 중단으로 이 future 가 버려지면 컨테이너째 끝낸다. `docker exec` 만 죽이면 안의 명령은 계속 돈다.
+        let guard = ContainerGuard::new(warm.name.clone());
+        let args = ["exec", "-w", CONTAINER_WORKSPACE, &warm.name, "sh", "-c", ENTRY, "sh", command].map(String::from);
+        let (out, finished) = run_client(&args, cfg.sandbox.timeout_ms).await;
+        if !finished {
+            discard(&warm.name).await;
+            guard.finished();
+            return out;
+        }
+        let reset = docker_control(&["exec", &warm.name, "sh", "-c", RESET]).await;
+        guard.finished();
+        if reset.as_ref().is_some_and(|(code, _)| *code == Some(0)) {
+            let replaced = warm_pool().insert(workspace.to_path_buf(), warm);
+            if let Some(extra) = replaced {
+                discard(&extra.name).await;
+            }
+            return out;
+        }
+        // 남은 프로세스를 정리하지 못한 컨테이너는 다시 쓰지 않는다.
+        discard(&warm.name).await;
+        // 쉬는 동안 사라진 컨테이너였으면 명령은 시작되지도 않았다. 새로 띄워 한 번만 다시 한다.
+        if !never_started(&out) {
+            return out;
+        }
+        if retried {
+            // 띄워 두는 방식이 맞지 않는 이미지다(바로 끝나 버림). 명령마다 새로 띄운다.
+            return run_docker(cfg, command, workspace).await;
+        }
+        retried = true;
+    }
+}
+
+/// `docker exec` 가 명령을 시작하기 전에 컨테이너가 없다고 답했는지
+fn never_started(out: &CommandOutput) -> bool {
+    let text = out.output.trim();
+    out.exit_code == Some(1)
+        && text.lines().count() == 1
+        && (text.contains("No such container") || (text.contains("container") && text.contains("is not running")))
 }
 
 async fn run_docker(cfg: &HarnessConfig, command: &str, workspace: &Path) -> CommandOutput {
@@ -111,12 +276,12 @@ impl Drop for ContainerGuard {
     }
 }
 
-async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -> CommandOutput {
+/// docker 클라이언트를 제한 시간 안에 실행한다. (결과, 시간 안에 끝났는지)
+async fn run_client(args: &[String], timeout_ms: u64) -> (CommandOutput, bool) {
     let started = Instant::now();
     let elapsed = |s: Instant| s.elapsed().as_millis() as u64;
-    let name = format!("nexus-{}", uuid::Uuid::new_v4().simple());
     let spawned = docker()
-        .args(docker_args(cfg, &name, workspace, command))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -125,15 +290,10 @@ async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
-            return CommandOutput {
-                exit_code: None,
-                output: format!("Docker 를 실행하지 못했습니다: {e}"),
-                duration_ms: elapsed(started),
-                timed_out: false,
-            }
+            let output = format!("Docker 를 실행하지 못했습니다: {e}");
+            return (CommandOutput { exit_code: None, output, duration_ms: elapsed(started), timed_out: false }, true);
         }
     };
-    let guard = ContainerGuard::new(name.clone());
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
     let work = async {
@@ -142,26 +302,27 @@ async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -
         out.extend_from_slice(&err);
         (status.ok().and_then(|s| s.code()), String::from_utf8_lossy(&out).into_owned())
     };
-    match tokio::time::timeout(Duration::from_millis(cfg.sandbox.timeout_ms), work).await {
-        Ok((exit_code, mut output)) => {
-            guard.finished();
-            // 125: 컨테이너를 시작조차 못 한 경우(데몬 꺼짐, 이미지 없음 등)
-            if exit_code == Some(125) {
-                output = format!("샌드박스 컨테이너를 시작하지 못했습니다.\n{}", output.trim());
-            }
-            CommandOutput { exit_code, output, duration_ms: elapsed(started), timed_out: false }
-        }
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), work).await {
+        Ok((exit_code, output)) => (CommandOutput { exit_code, output, duration_ms: elapsed(started), timed_out: false }, true),
         Err(_) => {
-            let _ = docker().args(["kill", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
-            guard.finished();
-            CommandOutput {
-                exit_code: None,
-                output: format!("제한 시간 {}ms 를 넘겨 컨테이너를 종료했습니다", cfg.sandbox.timeout_ms),
-                duration_ms: elapsed(started),
-                timed_out: true,
-            }
+            let output = format!("제한 시간 {timeout_ms}ms 를 넘겨 컨테이너를 종료했습니다");
+            (CommandOutput { exit_code: None, output, duration_ms: elapsed(started), timed_out: true }, false)
         }
     }
+}
+
+async fn run_docker_once(cfg: &HarnessConfig, command: &str, workspace: &Path) -> CommandOutput {
+    let name = format!("nexus-{}", uuid::Uuid::new_v4().simple());
+    let guard = ContainerGuard::new(name.clone());
+    let (mut out, finished) = run_client(&docker_args(cfg, &name, workspace, command), cfg.sandbox.timeout_ms).await;
+    if !finished {
+        let _ = docker().args(["kill", &name]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+    } else if out.exit_code == Some(125) {
+        // 125: 컨테이너를 시작조차 못 한 경우(데몬 꺼짐, 이미지 없음 등)
+        out.output = format!("샌드박스 컨테이너를 시작하지 못했습니다.\n{}", out.output.trim());
+    }
+    guard.finished();
+    out
 }
 
 /// `docker run` 에 그대로 넘기는 설정 값이 옵션으로 읽히지 않는지 확인한다.
@@ -188,7 +349,11 @@ pub async fn exec(cfg: &HarnessConfig, command: &str, workspace: &Path) -> Comma
             if let Err(why) = check_docker_values(cfg) {
                 return CommandOutput { exit_code: None, output: why, duration_ms: 0, timed_out: false };
             }
-            run_docker(cfg, command, workspace).await
+            if cfg.sandbox.reuse_container {
+                run_warm(cfg, command, workspace).await
+            } else {
+                run_docker(cfg, command, workspace).await
+            }
         }
         Runtime::Host => run_shell(command, workspace, cfg.sandbox.timeout_ms).await,
     }
@@ -317,6 +482,30 @@ mod tests {
         assert!(joined.contains("-v D:/ws:/workspace node:24-alpine sh -c node --test"));
         // 명령은 셸 문자열 하나로 전달된다(인자로 쪼개지지 않는다).
         assert_eq!(args.last().unwrap(), "node --test");
+    }
+
+    #[test]
+    fn a_reused_container_gets_the_same_isolation_as_a_one_shot_one() {
+        let cfg = HarnessConfig::parse("[sandbox]\nruntime = 'docker'\nmemory_mb = 512\n").unwrap();
+        let shared = isolation_args(&cfg, "n", Path::new("D:/ws"));
+        let once = docker_args(&cfg, "n", Path::new("D:/ws"), "node -v");
+        assert_eq!(once[2..2 + shared.len()], shared[..]);
+        let mut other = cfg.clone();
+        other.sandbox.network = "bridge".into();
+        assert_ne!(shape_of(&cfg, Path::new("D:/ws")), shape_of(&other, Path::new("D:/ws")), "하네스가 바뀌면 다시 쓰지 않는다");
+        // 기본값은 설정에 적지 않는다: 앞서 남긴 스냅샷의 해시가 그대로다.
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("reuse_container"));
+        let off = HarnessConfig::parse("[sandbox]\nreuse_container = false\n").unwrap();
+        assert!(!off.sandbox.reuse_container && serde_json::to_string(&off).unwrap().contains("reuse_container"));
+    }
+
+    #[test]
+    fn only_a_missing_container_counts_as_never_started() {
+        let out = |code: i32, text: &str| CommandOutput { exit_code: Some(code), output: text.into(), duration_ms: 0, timed_out: false };
+        assert!(never_started(&out(1, "Error response from daemon: No such container: nexus-warm-x\n")));
+        assert!(never_started(&out(1, "Error response from daemon: container abc is not running\n")));
+        assert!(!never_started(&out(1, "tests failed\nNo such container\n")));
+        assert!(!never_started(&out(0, "No such container")));
     }
 
     #[test]

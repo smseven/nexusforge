@@ -5,36 +5,48 @@ import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
 import type { MemoryEntry } from '@/lib/types';
 
-/** 장기 메모리 목록. `version` 이 바뀌면 다시 읽는다. 사람이 항목을 지울 수 있다. */
-export function Memory({ version }: { version: number }) {
+const SCOPE_LABEL = { global: '모든 프로젝트', repo: '이 저장소' } as const;
+
+/**
+ * 장기 메모리 목록. `version` 이 바뀌면 다시 읽는다. 사람이 항목을 지우거나 범위(모든 프로젝트 ↔ 이 저장소)를 옮길 수 있다.
+ * 저장소를 연결한 대화(`runId`)나 적어 둔 저장소 경로(`repoPath`)가 있으면 그 저장소의 메모도 함께 보여 준다.
+ */
+export function Memory({ version, runId, repoPath }: { version: number; runId: string | null; repoPath: string }) {
   const [entries, setEntries] = useState<MemoryEntry[] | null>(null);
+  const [repo, setRepo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const target = runId ? { run: runId } : { repo: repoPath.trim() || null };
 
   const load = () =>
     api
-      .memory()
+      .memory(target)
       .then((r) => {
         setEntries(r.entries);
+        setRepo(r.repo);
         setError(null);
       })
       .catch((e: Error) => setError(e.message));
 
   useEffect(() => {
     load();
-  }, [version]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [version, runId, repoPath]);
 
-  const forget = (id: string) =>
-    api
-      .forget(id)
-      .then(load)
-      .catch((e: Error) => setError(e.message));
+  const act = (work: Promise<unknown>) => work.then(load).catch((e: Error) => setError(e.message));
+
+  const groups: MemoryEntry['scope'][] = repo ? ['repo', 'global'] : ['global'];
 
   return (
     <div className="panel-scroll">
       <p className="panel-note">
-        에이전트가 다음 대화에서도 지켜야 할 결정 사항과 프로젝트 규칙을 여기에 남깁니다. 모든 새 대화의 시작에 함께 전달되며,
-        틀렸거나 더는 필요 없는 항목은 지울 수 있습니다.
+        에이전트가 다음 대화에서도 지켜야 할 결정 사항과 프로젝트 규칙을 남깁니다. 기존 저장소를 연결한 대화에서는 그 저장소에서만 쓰는 메모로 남겨,
+        다른 프로젝트의 규칙과 섞이지 않습니다. 틀렸거나 더는 필요 없는 항목은 지우고, 범위가 맞지 않으면 옮기세요.
       </p>
+      {repo && (
+        <p className="panel-note">
+          저장소: <code>{repo}</code>
+        </p>
+      )}
       {error && <p className="msg-bad">{error}</p>}
       {entries && entries.length === 0 && (
         <div className="empty">
@@ -42,20 +54,39 @@ export function Memory({ version }: { version: number }) {
           <span>대화에서 "앞으로는 이렇게 해줘"처럼 계속 지킬 규칙을 말하면 에이전트가 기억해 둡니다.</span>
         </div>
       )}
-      {entries
-        ?.slice()
-        .reverse()
-        .map((m) => (
-          <div key={m.id} className="memory">
-            <div>
-              <p>{m.text}</p>
-              <small>{new Date(m.ts).toLocaleString('ko-KR')}</small>
-            </div>
-            <button className="btn btn-ghost" onClick={() => forget(m.id)} aria-label={`메모 지우기: ${m.text}`}>
-              지우기
-            </button>
-          </div>
-        ))}
+      {entries &&
+        entries.length > 0 &&
+        groups.map((scope) => {
+          const list = entries.filter((m) => m.scope === scope).reverse();
+          return (
+            <section key={scope}>
+              <h4>
+                {SCOPE_LABEL[scope]} <small>{list.length}개</small>
+              </h4>
+              {list.length === 0 && <p className="panel-note">없습니다.</p>}
+              {list.map((m) => (
+                <div key={m.id} className="memory">
+                  <div>
+                    <p>{m.text}</p>
+                    <small>{new Date(m.ts).toLocaleString('ko-KR')}</small>
+                  </div>
+                  {repo && (
+                    <button
+                      className="btn btn-ghost"
+                      onClick={() => act(api.moveMemory(m.id, m.scope, target))}
+                      title={scope === 'repo' ? '모든 프로젝트에서 쓰도록 옮깁니다.' : '이 저장소에서만 쓰도록 옮깁니다.'}
+                    >
+                      {scope === 'repo' ? '전역으로' : '이 저장소로'}
+                    </button>
+                  )}
+                  <button className="btn btn-ghost" onClick={() => act(api.forget(m.id, m.scope, target))} aria-label={`메모 지우기: ${m.text}`}>
+                    지우기
+                  </button>
+                </div>
+              ))}
+            </section>
+          );
+        })}
     </div>
   );
 }

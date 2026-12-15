@@ -1,0 +1,3 @@
+name = "React · Next.js"
+description = "Node.js 24 와 Next.js 16, React 19, TypeScript 6, Vitest 5(jsdom, Testing Library, 커버리지), Biome 을 미리 설치해 둔 이미지. 작업 폴더에 node_modules 가 없어도 네트워크 없이 타입 검사, 테스트, 빌드가 된다."
+tag = "nexusforge/nextjs:1"

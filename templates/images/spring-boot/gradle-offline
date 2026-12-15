@@ -1,0 +1,3 @@
+#!/bin/sh
+# 샌드박스의 gradle. 네트워크가 없으므로 항상 오프라인으로, 데몬 없이 실행하고 JaCoCo 를 붙인다.
+exec "$GRADLE_HOME/bin/gradle" --offline --no-daemon --console=plain -I /opt/nexus/nexus.init.gradle "$@"

@@ -32,6 +32,26 @@ pub struct RunSummary {
     /// 결과 브랜치에 올린 커밋 수
     pub commits: usize,
     pub workspace: String,
+    /// 사람이 고정한 실행. 목록의 맨 위에 두고, 고정을 풀기 전에는 지우지 않는다.
+    pub pinned: bool,
+}
+
+/// 실행을 고정했다는 표시 파일(실행 기록 폴더 안)
+const PIN: &str = "pinned";
+
+pub fn is_pinned(run_dir: &Path) -> bool {
+    run_dir.join(PIN).is_file()
+}
+
+pub fn set_pinned(run_dir: &Path, pinned: bool) -> std::io::Result<()> {
+    let path = run_dir.join(PIN);
+    if pinned {
+        std::fs::write(path, b"")
+    } else if path.exists() {
+        std::fs::remove_file(path)
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +79,7 @@ pub fn summarize(id: &str, run_dir: &Path) -> Option<RunSummary> {
     let (mut sop_id, mut goal, mut provider, mut first_ask) = (None, None, None, None);
     let (mut turns, mut commits, mut repo) = (0usize, 0usize, None);
     let mut status = "idle";
+    let mut continued = false;
     for e in &events {
         match e.get("type").and_then(Value::as_str).unwrap_or("") {
             "run.started" => {
@@ -71,6 +92,14 @@ pub fn summarize(id: &str, run_dir: &Path) -> Option<RunSummary> {
             "run.completed" => status = "completed",
             "run.failed" => status = "failed",
             "run.stopped" => status = "stopped",
+            // 되돌린 SOP 실행은 멈춤이다. 그 체크포인트 다음 단계부터 재개할 수 있다.
+            "checkpoint.restored" if sop_id.is_some() => status = "stopped",
+            // 완료한 SOP 를 대화로 이어 갔다. 이제부터는 대화다(제목은 SOP 의 목표를 그대로 쓴다).
+            "chat.continued" => {
+                continued = true;
+                sop_id = None;
+                status = "idle";
+            }
             "chat.user" => {
                 turns += 1;
                 first_ask = first_ask.or_else(|| str_of(e, "text"));
@@ -88,7 +117,7 @@ pub fn summarize(id: &str, run_dir: &Path) -> Option<RunSummary> {
     }
     let kind = if sop_id.is_some() {
         "sop"
-    } else if turns > 0 {
+    } else if turns > 0 || continued {
         "chat"
     } else {
         return None;
@@ -108,6 +137,7 @@ pub fn summarize(id: &str, run_dir: &Path) -> Option<RunSummary> {
         turns,
         repo,
         commits,
+        pinned: is_pinned(run_dir),
         workspace: run_dir.join("workspace").to_string_lossy().into_owned(),
     })
 }
@@ -123,6 +153,11 @@ pub fn list(data_root: &Path, limit: usize) -> Vec<RunSummary> {
         })
         .collect();
     runs.sort_by(|a, b| b.started_ts.cmp(&a.started_ts).then_with(|| b.id.cmp(&a.id)));
-    runs.truncate(limit);
+    // 고정한 실행은 오래됐어도 목록에서 빠지지 않는다.
+    let mut seen = 0;
+    runs.retain(|run| {
+        seen += 1;
+        run.pinned || seen <= limit
+    });
     runs
 }

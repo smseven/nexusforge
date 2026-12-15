@@ -3,12 +3,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api, subscribe } from '@/lib/api';
-import { deriveRun, edgeId } from '@/lib/runState';
-import type { Bootstrap, EngineInfo, HarnessConfig, RepoLink, RunConfig, RunEvent, RunSummary, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
+import { loadNotifyPref, saveNotifyPref, useAttention } from '@/lib/attention';
+import { chatPart, deriveRun, edgeId } from '@/lib/runState';
+import type { Bootstrap, CallProgress, EngineInfo, HarnessConfig, RepoLink, RunConfig, RunEvent, RunSummary, SandboxStatus, SkillMeta, Sop } from '@/lib/types';
 import { clipLine } from '@/lib/ui';
 
+import { ApprovalCard } from './ApprovalCard';
+import { encodeFiles, PendingFiles, useAttachments } from './Attachments';
+import { CallStatus } from './CallStatus';
 import { Changes } from './Changes';
 import { Chat, type PendingFile } from './Chat';
+import { Dashboard } from './Dashboard';
+import { EngineManager } from './EngineManager';
 import { ElapsedTime } from './ElapsedTime';
 import { Files } from './Files';
 import { FolderPicker } from './FolderPicker';
@@ -84,7 +90,17 @@ function HarnessSummary({ config, source }: { config: HarnessConfig; source: str
             <dt>네트워크</dt>
             <dd>{config.sandbox.network === 'none' ? '차단' : config.sandbox.network}</dd>
             <dt>자원</dt>
-            <dd>메모리 {config.sandbox.memory_mb}MB · CPU {config.sandbox.cpus}</dd>
+            <dd>메모리 {config.sandbox.memory_mb}MB · CPU {config.sandbox.cpus} · 명령당 {Math.round(config.sandbox.timeout_ms / 1000)}초</dd>
+            {config.sandbox.packages && config.sandbox.packages.length > 0 && (
+              <>
+                <dt>미리 받아 둔 패키지</dt>
+                <dd className="packages">
+                  {config.sandbox.packages.map((p) => (
+                    <code key={p} className="rule">{p}</code>
+                  ))}
+                </dd>
+              </>
+            )}
             <dt>보이는 범위</dt>
             <dd>작업 폴더만 마운트, 그 밖은 읽기 전용</dd>
           </>
@@ -190,6 +206,22 @@ export function Studio() {
   const [pendingLeave, setPendingLeave] = useState<{ label: string; count: number; go: () => void } | null>(null);
   const [checkingSandbox, setCheckingSandbox] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [enginesOpen, setEnginesOpen] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  // 승인 카드에서 열어 달라고 한 산출물. 산출물 탭이 이것을 연다.
+  const [exported, setExported] = useState<string | null>(null);
+  // 내보낸 경로 알림은 잠시 뒤에 스스로 닫는다. 입력 칸을 가리지 않게 한다.
+  useEffect(() => {
+    if (!exported) return;
+    const timer = setTimeout(() => setExported(null), 10_000);
+    return () => clearTimeout(timer);
+  }, [exported]);
+  const [fileRequest, setFileRequest] = useState<{ path: string; n: number } | null>(null);
+  // 답을 기다리는 엔진 호출이 지금까지 받은 양(기록에 남지 않고 화면에만 온다)
+  const [progress, setProgress] = useState<CallProgress | null>(null);
+  const [notify, setNotify] = useState(false);
+  useEffect(() => setNotify(loadNotifyPref()), []);
   const [folderOpen, setFolderOpen] = useState(false);
   // 지난 실행을 읽기 전용으로 연 상태. 서버가 기억하지 못하고 실행 설정 스냅샷으로 되살릴 수도 없어, 이어서 지시하거나 재개할 수 없다.
   const [chatArchived, setChatArchived] = useState(false);
@@ -212,6 +244,10 @@ export function Studio() {
   const [chatEvents, setChatEvents] = useState<RunEvent[]>([]);
   const [sending, setSending] = useState(false);
   const [sopEngine, setSopEngine] = useState('');
+  // SOP 목표에 붙일 자료. 모든 단계의 에이전트가 함께 본다.
+  const sopEngineInfo = boot?.engines.find((e) => e.id === sopEngine) ?? null;
+  const sopFiles = useAttachments(sopEngineInfo?.attachments ?? [], sopEngineInfo?.name ?? 'AI 엔진');
+  const sopPicker = useRef<HTMLInputElement>(null);
   // 중단을 요청했지만 엔진이 아직 안전한 지점에 닿지 않은 상태
   const [stopRequested, setStopRequested] = useState(false);
   const chatStream = useRef<(() => void) | null>(null);
@@ -285,6 +321,9 @@ export function Studio() {
           pulse(event);
         },
         () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
+        // 대화는 끝나지 않는다. 대화로 이어 간 실행에는 SOP 때의 `run.completed` 가 있어도 닫지 않는다.
+        true,
+        setProgress,
       );
     }
     setMode(saved.mode);
@@ -400,6 +439,26 @@ export function Studio() {
       setApplied({ toml: generated.toml, label: `${names} · 저장소 감지`, config: generated.config, fromRepo: check.path });
     } catch (e) {
       setError(`하네스 프리셋을 적용하지 못했습니다: ${(e as Error).message}`);
+    }
+  };
+
+  // 이미지를 만드는 동안에는 2초마다 진행을 다시 묻는다. 끝나면 멈춘다.
+  const building = sandbox?.build?.state === 'running';
+  useEffect(() => {
+    if (!building) return;
+    const timer = setInterval(() => {
+      api.sandboxStatus(appliedToml).then(setSandbox).catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [building, appliedToml]);
+
+  /** 하네스의 이미지를 정의(templates/images)로 만든다. 몇 분 걸리고, 빌드할 때만 네트워크를 쓴다. */
+  const buildImage = async () => {
+    setError(null);
+    try {
+      setSandbox(await api.sandboxBuild(appliedToml));
+    } catch (e) {
+      setError(`이미지를 만들지 못했습니다: ${(e as Error).message}`);
     }
   };
 
@@ -535,6 +594,7 @@ export function Studio() {
         setError('서버와의 연결이 끊겼습니다. 실행 기록은 여기까지입니다.');
       },
       keepOpen,
+      setProgress,
     );
   };
 
@@ -616,9 +676,12 @@ export function Studio() {
     try {
       const repo = repoPath.trim() || undefined;
       const reference = sopEngine ? referencePath.trim() || undefined : undefined;
-      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo, reference, (sopEngine && sopModel) || undefined);
+      const attachments = sopEngine ? await encodeFiles(sopFiles.files) : [];
+      const { runId } = await api.startRun(sop.id, goal, applied?.toml, sopEngine || undefined, repo, reference, (sopEngine && sopModel) || undefined, attachments);
+      sopFiles.clear();
       setRunId(runId);
-      attachSopStream(runId, repo !== undefined);
+      // 끝난 뒤에도 연결을 둔다: 되돌리기, 대화로 이어 가기, 커밋 이벤트가 이어서 온다.
+      attachSopStream(runId, true);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -657,6 +720,9 @@ export function Studio() {
           pulse(event);
         },
         () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
+        // 대화는 끝나지 않는다. 대화로 이어 간 실행에는 SOP 때의 `run.completed` 가 있어도 닫지 않는다.
+        true,
+        setProgress,
       );
       setMode('chat');
       setTab('chat');
@@ -689,14 +755,47 @@ export function Studio() {
     setTab('timeline');
   };
 
-  /** 파일 내용을 base64(data URL)로 읽는다. 서버가 머리를 떼고 내용으로 형식을 판정한다. */
-  const readFile = (file: File) =>
-    new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(new Error(`${file.name} 을(를) 읽지 못했습니다`));
-      reader.readAsDataURL(file);
-    });
+  /** 완료한 SOP 실행을 같은 작업 폴더에서 대화로 이어 간다. 엔진은 대화 모드에서 고른 엔진이다. */
+  const continueAsChat = async () => {
+    if (!runId) return;
+    setError(null);
+    try {
+      const created = await api.continueAsChat(runId, engineId, modelId || undefined);
+      chatStream.current?.();
+      setChatEvents([]);
+      setChatArchived(false);
+      setChat({ id: created.sessionId, workspace: created.workspace, harness: '' });
+      chatStream.current = subscribe(
+        created.sessionId,
+        (event) => {
+          setChatEvents((list) => (list.some((x) => x.seq === event.seq) ? list : [...list, event]));
+          pulse(event);
+        },
+        () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
+        // 대화는 끝나지 않는다. 대화로 이어 간 실행에는 SOP 때의 `run.completed` 가 있어도 닫지 않는다.
+        true,
+        setProgress,
+      );
+      // 이 실행은 이제 대화다. SOP 화면은 비운다.
+      resetSop();
+      setMode('chat');
+      setTab('chat');
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  /** 작업 폴더를 체크포인트로 되돌린다. 확인은 타임라인의 버튼이 받는다. */
+  const restoreTo = async (seq: number) => {
+    const id = mode === 'chat' ? chat?.id : runId;
+    if (!id) return;
+    setError(null);
+    try {
+      await api.restore(id, seq);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
 
   const sendChat = async (text: string, files: PendingFile[] = []): Promise<boolean> => {
     setError(null);
@@ -721,9 +820,11 @@ export function Studio() {
             pulse(event);
           },
           () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
+          true,
+          setProgress,
         );
       }
-      const attachments = await Promise.all(files.map(async (f) => ({ name: f.name, data: await readFile(f.file) })));
+      const attachments = await encodeFiles(files);
       await api.sendMessage(session.id, text, attachments);
       return true;
     } catch (e) {
@@ -748,6 +849,33 @@ export function Studio() {
     },
     [runId, run?.approval, rejectReason],
   );
+
+  // 알림의 본문: 무엇에 대한 알림인지(SOP 는 목표, 대화는 마지막 지시의 첫 줄)
+  const sopSubject = goal.split('\n')[0];
+  const streams = useMemo(() => {
+    const ask = [...chatEvents].reverse().find((e) => e.type === 'chat.user');
+    const chatSubject = ask?.type === 'chat.user' ? ask.text.split('\n')[0] : '대화형 개발';
+    return [
+      { chat: true, events: chatEvents, subject: chatSubject },
+      { chat: false, events: sopEvents, subject: sopSubject },
+    ];
+  }, [chatEvents, sopEvents, sopSubject]);
+  useAttention(streams, run?.approval != null && !sopArchived && mode === 'sop', notify && !boot?.desktop);
+
+  const toggleNotify = async () => {
+    if (notify) {
+      setNotify(false);
+      saveNotifyPref(false);
+      return;
+    }
+    const permission = 'Notification' in window ? await Notification.requestPermission() : 'denied';
+    if (permission !== 'granted') {
+      setError('브라우저가 알림을 허용하지 않았습니다. 주소창의 사이트 설정에서 알림을 허용한 뒤 다시 켜세요. 탭 제목의 [승인 대기] 표시는 알림 없이도 보입니다.');
+      return;
+    }
+    setNotify(true);
+    saveNotifyPref(true);
+  };
 
   if (bootError) {
     return (
@@ -816,10 +944,26 @@ export function Studio() {
         : sandbox.runtime === 'docker'
           ? `Docker 샌드박스 · ${sandbox.image} · 네트워크 ${sandbox.network === 'none' ? '차단' : sandbox.network}`
           : '호스트 실행 · 격리 없음'}
-      {sandbox.problem === 'image' && (
+      {sandbox.problem === 'image' && !sandbox.definition && (
         <button onClick={pullImage} disabled={pulling}>
           {pulling ? '받는 중…' : '이미지 받기'}
         </button>
+      )}
+      {sandbox.definition && (sandbox.problem === 'image' || sandbox.outdated || building) && (
+        <button
+          onClick={buildImage}
+          disabled={building}
+          title={`${sandbox.definition.description}\n정의: templates/images/${sandbox.definition.id}. 빌드할 때만 네트워크로 도구와 패키지를 받고, 몇 분 걸린다.`}
+        >
+          {building ? '만드는 중…' : sandbox.outdated ? '정의가 바뀜 · 다시 만들기' : '이미지 만들기'}
+        </button>
+      )}
+      {sandbox.build && sandbox.build.state !== 'done' && (sandbox.build.state === 'running' || !sandbox.ready) && (
+        <span className={`build-log${sandbox.build.state === 'failed' ? ' is-bad' : ''}`} title={sandbox.build.log.slice(-20).join('\n')}>
+          {sandbox.build.state === 'failed'
+            ? (sandbox.build.error ?? '이미지를 만들지 못했습니다')
+            : (sandbox.build.log[sandbox.build.log.length - 1] ?? '시작하는 중…')}
+        </span>
       )}
       {!sandbox.ready && (
         <button onClick={recheckSandbox} disabled={checkingSandbox} title="Docker 를 켰거나 이미지를 받았으면 눌러서 다시 확인합니다.">
@@ -1002,6 +1146,22 @@ export function Studio() {
           개선 제안
         </button>
 
+        <button className="btn" onClick={() => setStatsOpen(true)} title="첫 검증 통과율, 자가 수정 성공률, 단계별 소요, 엔진 호출 통계를 봅니다.">
+          통계
+        </button>
+        <button className="btn" onClick={() => setEnginesOpen(true)} title="엔진 CLI 설치·로그인을 점검하고, 고를 수 있는 모델을 추가합니다.">
+          엔진 점검
+        </button>
+        {!boot.desktop && (
+          <button
+            className={`btn${notify ? ' is-applied' : ''}`}
+            onClick={() => void toggleNotify()}
+            aria-pressed={notify}
+            title={notify ? '다른 창을 보는 동안 승인 대기·완료·실패를 브라우저 알림으로 알립니다. 눌러서 끕니다.' : '다른 창을 보는 동안 승인 대기·완료·실패를 브라우저 알림으로 알립니다.'}
+          >
+            {notify ? '알림 켜짐' : '알림 켜기'}
+          </button>
+        )}
         <ThemeToggle />
         </div>
         </div>
@@ -1104,6 +1264,26 @@ export function Studio() {
             />
             {repoInput}
             {referenceInput}
+            <input
+              ref={sopPicker}
+              type="file"
+              multiple
+              hidden
+              aria-label="목표에 붙일 자료 파일"
+              onChange={(e) => {
+                void sopFiles.attach([...(e.target.files ?? [])]);
+                e.target.value = '';
+              }}
+            />
+            <button
+              className={`btn${sopFiles.files.length > 0 ? ' is-applied' : ''}`}
+              onClick={() => sopPicker.current?.click()}
+              disabled={running || !sopEngine}
+              title={sopEngine ? '화면 시안(이미지), 기획서(PDF), 글 파일을 목표에 붙입니다. 모든 단계의 에이전트가 함께 봅니다.' : '시뮬레이션 에이전트는 자료를 보지 않습니다. AI 엔진을 고르세요.'}
+              aria-label="목표에 자료 붙이기"
+            >
+              자료{sopFiles.files.length > 0 ? ` ${sopFiles.files.length}` : ''}
+            </button>
           </>
         )}
 
@@ -1148,10 +1328,17 @@ export function Studio() {
         )}
         </div>
         </div>
+        {!isChat && (sopFiles.files.length > 0 || sopFiles.error) && (
+          <div className="topbar-row sop-files">
+            <PendingFiles files={sopFiles.files} onRemove={sopFiles.remove} disabled={running} />
+            {sopFiles.error && <p className="composer-error" role="alert">{sopFiles.error}</p>}
+          </div>
+        )}
       </header>
 
       <div className="stepper">
         <ElapsedTime events={events} interactive={isChat} frozen={archived} />
+        {!archived && <CallStatus call={run.call} progress={progress} />}
         {archived && (
           <span className="badge-archived" role="status" title="실행 설정이 남아 있지 않아(또는 그 엔진을 쓸 수 없어) 이어 갈 수 없는 지난 실행입니다. 기록과 파일을 볼 수 있고 저장소 변경은 커밋할 수 있지만, 이어서 실행하거나 지시할 수는 없습니다.">
             지난 실행 · 읽기 전용
@@ -1254,7 +1441,21 @@ export function Studio() {
               )}
             </div>
           )}
-          {!pendingLeave && !isChat && run.status === 'completed' && <div className="banner banner-ok">완료 조건을 충족해 실행을 마쳤습니다</div>}
+          {!pendingLeave && !isChat && run.status === 'completed' && (
+            <div className="banner banner-ok">
+              <span>완료 조건을 충족해 실행을 마쳤습니다</span>
+              {!sopArchived && runId && (
+                <button
+                  className="btn"
+                  onClick={() => void continueAsChat()}
+                  disabled={!engine?.available}
+                  title={`같은 작업 폴더${run.repo ? '와 결과 브랜치' : ''}에서 ${engine?.name ?? 'AI 엔진'}과 대화로 세부 수정을 이어 갑니다. 이 실행은 대화가 되고, SOP 로 되돌릴 수는 없습니다.`}
+                >
+                  이 작업 폴더에서 대화 이어가기
+                </button>
+              )}
+            </div>
+          )}
           {!pendingLeave && !isChat && !error && !sopArchived && run.status === 'stopped' && (
             <div className="banner banner-warn">
               실행을 멈췄습니다{run.stoppedAt ? ` · 재개하면 '${sop.steps.find((s) => s.id === run.stoppedAt)?.title ?? run.stoppedAt}' 단계부터 다시 합니다` : ''}
@@ -1275,7 +1476,7 @@ export function Studio() {
           {tab === 'chat' && isChat && (
             <Chat
               sop={sop}
-              events={chatEvents}
+              events={chatPart(chatEvents)}
               busy={chatBusy}
               engineName={engine?.name ?? 'AI 엔진'}
               blocked={chatBlocked}
@@ -1285,7 +1486,7 @@ export function Studio() {
               onStop={() => chat && api.stopChat(chat.id).catch((e: Error) => setError(e.message))}
             />
           )}
-          {tab === 'files' && <Files runId={activeRunId} version={fileVersion} />}
+          {tab === 'files' && <Files runId={activeRunId} version={fileVersion} request={fileRequest} onExport={() => setExportOpen(true)} />}
           {tab === 'changes' && run.repo && activeRunId && (
             <Changes
               key={activeRunId}
@@ -1309,30 +1510,25 @@ export function Studio() {
                   </button>
                 </div>
               )}
-              {run.approval && (
-                <div className="approval">
-                  <b>승인이 필요합니다</b>
-                  <span>{run.approval.summary}</span>
-                  <textarea
-                    className="approval-reason"
-                    value={rejectReason}
-                    onChange={(e) => setRejectReason(e.target.value)}
-                    maxLength={2000}
-                    rows={2}
-                    placeholder="반려 사유 (선택) · 재개하면 앞 단계를 이 사유대로 다시 합니다"
-                    aria-label="반려 사유"
-                  />
-                  <div>
-                    <button className="btn btn-primary" onClick={() => approve(true)}>
-                      승인
-                    </button>
-                    <button className="btn" onClick={() => approve(false)}>
-                      반려
-                    </button>
-                  </div>
-                </div>
+              {run.approval && runId && (
+                <ApprovalCard
+                  runId={runId}
+                  approval={run.approval}
+                  reason={rejectReason}
+                  onReason={setRejectReason}
+                  onApprove={(ok) => approve(ok)}
+                  onOpen={(path) => {
+                    setFileRequest((r) => ({ path, n: (r?.n ?? 0) + 1 }));
+                    setTab('files');
+                  }}
+                />
               )}
-              <Timeline sop={sop} events={events} filterRole={selected} />
+              <Timeline
+                sop={sop}
+                events={events}
+                filterRole={selected}
+                restorer={activeRunId ? { busy: isChat ? chatBusy : running, restore: restoreTo } : undefined}
+              />
             </>
           )}
           {tab === 'harness' && (
@@ -1348,7 +1544,7 @@ export function Studio() {
             />
           )}
           {tab === 'skills' && <SkillList skills={boot.skills} used={usedSkills} loaded={run.loadedSkills} />}
-          {tab === 'memory' && isChat && <Memory version={memoryVersion} />}
+          {tab === 'memory' && isChat && <Memory version={memoryVersion} runId={chat?.id ?? null} repoPath={repoPath} />}
         </aside>
       </main>
 
@@ -1384,6 +1580,36 @@ export function Studio() {
           onClose={() => setReferenceFolderOpen(false)}
         />
       )}
+      {enginesOpen && <EngineManager engines={boot.engines} onChanged={reloadBoot} onClose={() => setEnginesOpen(false)} />}
+      {statsOpen && <Dashboard onClose={() => setStatsOpen(false)} />}
+      {exportOpen && activeRunId && (
+        <FolderPicker
+          title="내보낼 폴더 고르기"
+          initial=""
+          wantRepo={false}
+          onPick={(path) => {
+            setExportOpen(false);
+            api
+              .exportTo(activeRunId, path)
+              .then((r) => {
+                setError(null);
+                setExported(r.path);
+              })
+              .catch((e: Error) => setError(e.message));
+          }}
+          onClose={() => setExportOpen(false)}
+        />
+      )}
+      {exported && (
+        <div className="toast" role="status">
+          <span>
+            내보냈습니다: <code>{exported}</code>
+          </span>
+          <button className="banner-close" onClick={() => setExported(null)} aria-label="알림 닫기">
+            ×
+          </button>
+        </div>
+      )}
       {historyOpen && (
         <History sops={boot.sops} currentId={activeRunId} openIds={[chat?.id, runId].filter((id): id is string => !!id)} onOpen={openRun} onClose={() => setHistoryOpen(false)} />
       )}
@@ -1391,6 +1617,9 @@ export function Studio() {
         <ProjectBrief
           templates={boot.briefTemplates}
           presets={boot.harnessPresets}
+          engines={boot.engines}
+          defaultEngine={isChat ? engineId : sopEngine || engineId}
+          folder={repoPath}
           initial={brief ?? loadDraft()}
           restored={brief === null && loadDraft() !== null}
           onApply={applyBrief}

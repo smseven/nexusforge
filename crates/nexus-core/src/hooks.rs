@@ -98,7 +98,16 @@ impl Drop for TreeGuard {
 pub const OUTPUT_LIMIT: usize = 1024 * 1024;
 
 /// 끝까지 읽되 `limit` 바이트만 남긴다. 쏟아지는 출력이 서버 메모리를 다 쓰지 않게 한다.
-pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
+pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: R, limit: usize) -> Vec<u8> {
+    read_capped_with(reader, limit, &|_| {}).await
+}
+
+/// `read_capped` 와 같고, 읽을 때마다 읽은 바이트 수를 `on_bytes` 로 알려 준다.
+pub(crate) async fn read_capped_with<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    on_bytes: &(dyn Fn(u64) + Send + Sync),
+) -> Vec<u8> {
     let (head_max, tail_max) = (limit / 4, limit - limit / 4);
     let mut head: Vec<u8> = Vec::new();
     let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
@@ -109,6 +118,7 @@ pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, 
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+        on_bytes(n as u64);
         let mut chunk = &buffer[..n];
         if head.len() < head_max {
             let take = chunk.len().min(head_max - head.len());
@@ -187,6 +197,7 @@ pub fn language_of(path: &str) -> Option<&'static str> {
         "py" => "python",
         "rs" => "rust",
         "java" | "kt" => "java",
+        "go" => "go",
         _ => return None,
     })
 }

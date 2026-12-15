@@ -1,0 +1,9 @@
+{
+  "name": "warmup",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "test": "vitest run"
+  }
+}
