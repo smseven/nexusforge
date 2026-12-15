@@ -469,7 +469,8 @@ export type RunEventBody =
   | { type: 'rework.started'; stepId: string; role: string; from: string; round: number }
   | { type: 'instructions.loaded'; stepId: string; role: string; files: InstructionFile[] }
   | { type: 'skill.read'; stepId: string; role: string; skill: string; file: string }
-  | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string; secrets?: number; by?: Actor };
+  | { type: 'repo.committed'; branch: string; commit: string; files: number; message: string; secrets?: number; by?: Actor }
+  | { type: 'repo.pushed'; remote: string; branch: string; commit: string; by?: Actor };
 
 export type RunEvent = RunEventBody & { seq: number; ts: number; runId: string };
 

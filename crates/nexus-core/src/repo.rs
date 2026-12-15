@@ -3,13 +3,17 @@
 //! - 가져오기: 원본 저장소의 현재 커밋을 분리된(detached) worktree 로 꺼낸다. 원본 작업 트리와
 //!   현재 브랜치는 건드리지 않는다.
 //! - 돌려보내기: 사람이 변경 내용을 확인하고 요청했을 때만 worktree 에서 커밋하고, 원본 저장소의
-//!   `nexus/<실행 id>` 브랜치가 그 커밋을 가리키게 한다. push 와 병합은 사람이 한다.
+//!   `nexus/<실행 id>` 브랜치가 그 커밋을 가리키게 한다. 병합은 사람이 한다.
+//! - 올리기: 원격 팀원이 변경을 확인하고 요청했을 때만 결과 브랜치 하나를 정해 둔 remote 로 올린다
+//!   (`push_result`). 다른 브랜치, 태그, 강제 push 는 하지 않는다. PR 은 팀원이 직접 연다.
 //!
 //! 여기서 실행하는 git 은 하네스 자신의 동작이다. 인자는 모두 고정돼 있고 셸을 거치지 않으며,
 //! 에이전트가 고친 스크립트가 호스트에서 실행되지 않도록 저장소의 git 훅을 끈다.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -103,6 +107,158 @@ pub struct Committed {
     pub files: usize,
     /// 사람이 확인하고 넘어간 시크릿 경고 수. 경고가 없었으면 0.
     pub secrets: usize,
+}
+
+/// 커밋의 작성자(author). 원격 팀원이 올릴 때 그 팀원으로 적는다. 커밋한 사람(committer)은 저장소 설정 그대로다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Author {
+    pub name: String,
+    pub email: String,
+}
+
+impl Author {
+    /// git 의 `이름 <이메일>` 형식을 깨뜨릴 수 있는 값은 받지 않는다.
+    fn validate(&self) -> Result<()> {
+        for (what, value) in [("이름", &self.name), ("이메일", &self.email)] {
+            if value.trim().is_empty() {
+                bail!("커밋 작성자의 {what}이 비어 있습니다");
+            }
+            if value.contains(['<', '>', '\n', '\r', '\0']) {
+                bail!("커밋 작성자의 {what}에 쓸 수 없는 글자(<, >, 줄바꿈)가 있습니다");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 결과 브랜치를 올린 결과
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pushed {
+    pub remote: String,
+    pub branch: String,
+    /// 올린 결과 브랜치의 커밋
+    pub commit: String,
+    /// GitHub·GitLab 이면 기준 브랜치와 비교하는 페이지 주소. 자격 증명은 들어 있지 않다.
+    pub compare_url: Option<String>,
+}
+
+/// `push_result` 의 시간 제한
+const PUSH_LIMIT: Duration = Duration::from_secs(60);
+
+/// remote 이름. 인자로 넘기므로 옵션이나 주소·경로로 읽힐 수 있는 값은 받지 않는다.
+fn check_remote(remote: &str) -> Result<()> {
+    let ok = !remote.is_empty()
+        && !remote.starts_with('-')
+        && !remote.chars().all(|c| c == '.')
+        && remote.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !ok {
+        bail!("remote 이름으로 쓸 수 없는 값입니다: {remote:?}");
+    }
+    Ok(())
+}
+
+/// 주소에 든 `user:password@` 를 지운다. 오류 메시지에 자격 증명이 실리지 않게 한다.
+fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail.find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>')).unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(user_end) => out.push_str(&authority[user_end + 1..]),
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// URL 에 넣는 브랜치 이름. 경로에 그대로 둘 수 있는 글자 밖은 퍼센트 인코딩한다.
+fn url_part(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// remote 주소가 GitHub·GitLab 형식이면 `base_branch` 와 `branch` 를 비교하는 페이지 주소를 만든다.
+/// `https://host/owner/repo(.git)`, `git@host:owner/repo(.git)`, `ssh://git@host/owner/repo` 를 받는다.
+/// 주소의 자격 증명(`user:password@`)은 버린다. 그 밖의 호스트나 형식이면 없다.
+pub fn compare_url(remote_url: &str, base_branch: &str, branch: &str) -> Option<String> {
+    if base_branch.is_empty() || branch.is_empty() {
+        return None;
+    }
+    let url = remote_url.trim();
+    let (host, path) = if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+        let (authority, path) = rest.split_once('/')?;
+        // 웹 주소이므로 포트는 남긴다.
+        (authority.rsplit('@').next()?.to_string(), path)
+    } else if let Some(rest) = url.strip_prefix("ssh://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit('@').next()?;
+        // ssh 포트는 웹 주소와 상관없다.
+        (host.split(':').next()?.to_string(), path)
+    } else if !url.contains("://") {
+        // scp 형식: [user@]host:owner/repo
+        let (authority, path) = url.split_once(':')?;
+        if path.starts_with('/') || authority.contains('/') {
+            return None;
+        }
+        (authority.rsplit('@').next()?.to_string(), path)
+    } else {
+        return None;
+    };
+    let host = host.to_ascii_lowercase();
+    let name = host.split(':').next()?;
+    let valid_host = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    if !valid_host || !(name == "github.com" || name.contains("gitlab")) {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').collect();
+    let valid_path = segments.len() >= 2
+        && segments.iter().all(|s| !s.is_empty() && *s != "." && *s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')));
+    if !valid_path {
+        return None;
+    }
+    Some(format!("https://{host}/{path}/compare/{}...{}", url_part(base_branch), url_part(branch)))
+}
+
+/// 명령을 실행하고 `limit` 이 지나면 끝낸다. 끝나면 (성공 여부, 표준 오류), 시간이 넘으면 `None`.
+fn run_limited(mut cmd: Command, limit: Duration) -> Result<Option<(bool, String)>> {
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("git 을 실행하지 못했습니다. git 이 설치돼 있는지 확인하세요")?;
+    let mut stderr = child.stderr.take().context("git 의 출력을 받지 못했습니다")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        let _ = tx.send(String::from_utf8_lossy(&text).into_owned());
+    });
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            // git 이 띄운 도우미가 출력을 쥐고 남아 있어도 오래 기다리지 않는다.
+            let text = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+            return Ok(Some((status.success(), text)));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// 문맥 없는(`-U0`) diff 에서 새로 들어온 줄만 시크릿 스캔한다. 원래 있던 줄은 보지 않는다.
@@ -497,6 +653,15 @@ impl RepoLink {
     /// 사람의 요청으로만 호출한다.
     /// 커밋할 변경에 시크릿으로 보이는 값이 있으면, 사람이 확인했다고 표시했을 때(`secrets_reviewed`)만 커밋한다.
     pub fn commit(&self, workspace: &Path, message: &str, expected_tree: &str, secrets_reviewed: bool) -> Result<Committed> {
+        self.commit_as(workspace, message, expected_tree, secrets_reviewed, None)
+    }
+
+    /// `commit` 과 같고, `author` 가 있으면 커밋의 작성자를 그 사람으로 적는다(원격 팀원이 올릴 때).
+    /// 커밋한 사람(committer)은 저장소 설정 그대로다.
+    pub fn commit_as(&self, workspace: &Path, message: &str, expected_tree: &str, secrets_reviewed: bool, author: Option<&Author>) -> Result<Committed> {
+        if let Some(author) = author {
+            author.validate()?;
+        }
         let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let message = message.trim();
         if message.is_empty() {
@@ -536,6 +701,10 @@ impl RepoLink {
             // 확인한 트리 그대로 커밋 객체를 만들고, HEAD 가 그대로일 때만 옮긴다.
             let mut cmd = self.git(workspace);
             cmd.args(["commit-tree", &tree, "-p", &before, "-m", message]);
+            // commit-tree 는 `--author` 를 받지 않는다. 작성자는 git 이 정한 환경 변수로 값 하나씩 넘긴다.
+            if let Some(author) = author {
+                cmd.env("GIT_AUTHOR_NAME", author.name.trim()).env("GIT_AUTHOR_EMAIL", author.email.trim());
+            }
             let created = line(cmd).context("커밋하지 못했습니다")?;
             let mut cmd = self.git(workspace);
             cmd.args(["update-ref", "-m", "nexusforge: commit", "HEAD", &created, &before]);
@@ -570,6 +739,91 @@ impl RepoLink {
             }
         }
         Ok(Committed { branch: self.branch.clone(), commit, files, secrets: secrets.len() })
+    }
+
+    /// 결과 브랜치의 참조 이름. `nexus/<실행 id>` 가 아니면 올리지 않는다.
+    fn result_ref(&self) -> Result<String> {
+        let id = self.branch.strip_prefix("nexus/").unwrap_or("");
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            bail!("결과 브랜치(nexus/<실행 id>)가 아니어서 올리지 않습니다: {}", self.branch);
+        }
+        Ok(format!("refs/heads/{}", self.branch))
+    }
+
+    /// 원본 저장소에서 실행하는 git(결과 브랜치는 원본 저장소에 있다)
+    fn source_git(&self) -> Command {
+        git(Path::new(&self.source), Some(&self.hooks_off))
+    }
+
+    /// 원본 저장소에서 `name` 이 가리키는 커밋. 없으면 `None`.
+    fn source_rev(&self, name: &str) -> Option<String> {
+        let mut cmd = self.source_git();
+        cmd.args(["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")]);
+        line(cmd).ok().filter(|c| !c.is_empty())
+    }
+
+    /// 결과 브랜치를 `remote` 의 같은 이름 브랜치로 올린다. 사람의 요청으로만 호출한다.
+    /// 강제로 덮어쓰지 않고(앞으로만 나아간다), 다른 브랜치나 태그는 보내지 않는다. 60초 안에 끝나지 않으면 멈춘다.
+    /// 실패해도 커밋은 결과 브랜치에 그대로 남는다.
+    pub fn push_result(&self, remote: &str) -> Result<Pushed> {
+        self.push_result_within(remote, PUSH_LIMIT)
+    }
+
+    /// `push_result` 의 시간 제한을 정해 부른다. 시간 제한을 시험하는 데만 쓴다.
+    #[doc(hidden)]
+    pub fn push_result_within(&self, remote: &str, limit: Duration) -> Result<Pushed> {
+        check_remote(remote)?;
+        let branch_ref = self.result_ref()?;
+        let mut cmd = self.source_git();
+        cmd.args(["remote", "get-url", "--"]).arg(remote);
+        let url = line(cmd).map_err(|_| anyhow!("원격 저장소 '{remote}' 이(가) 원본 저장소에 설정돼 있지 않습니다"))?;
+        let shown = redact(&url);
+        let commit = self.source_rev(&branch_ref).ok_or_else(|| anyhow!("아직 결과 브랜치 '{}' 에 커밋한 것이 없습니다", self.branch))?;
+
+        let mut cmd = self.source_git();
+        // 자격 증명을 묻는 창이나 프롬프트를 띄우지 않는다. 자격 증명이 없으면 기다리지 않고 실패한다.
+        cmd.env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        // 답이 없는 HTTP 원격이면 git 이 띄운 도우미도 스스로 끝나게 한다(시간 제한에 걸려 git 을 끝낸 뒤).
+        let low_speed = limit.as_secs() + 5;
+        cmd.args(["-c", "http.lowSpeedLimit=1", "-c"]).arg(format!("http.lowSpeedTime={low_speed}"));
+        cmd.args(["-c", "credential.interactive=never"]);
+        cmd.args(["push", "--no-verify", "--no-follow-tags", "--no-signed", "--recurse-submodules=no", "--"]);
+        cmd.arg(remote).arg(format!("{branch_ref}:{branch_ref}"));
+        let Some((ok, stderr)) = run_limited(cmd, limit)? else {
+            bail!("원격 저장소 '{remote}'({shown}) 로 올리는 데 시간 제한({}초)을 넘겨 멈췄습니다. 커밋은 결과 브랜치에 남아 있습니다", limit.as_secs());
+        };
+        if !ok {
+            let reason: Vec<String> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).map(redact).collect();
+            bail!("원격 저장소 '{remote}'({shown}) 로 올리지 못했습니다. 커밋은 결과 브랜치에 남아 있습니다: {}", reason.join(" / "));
+        }
+
+        // 올린 커밋을 원격 추적 브랜치에 적어 둔다(`unpushed` 가 네트워크 없이 비교한다).
+        // fetch 설정이 없는 remote 라도 같은 자리를 쓰게 직접 적는다.
+        let mut cmd = self.source_git();
+        cmd.args(["update-ref", "-m", "nexusforge: push", &format!("refs/remotes/{remote}/{}", self.branch), &commit]);
+        output(cmd).context("올린 커밋을 원격 추적 브랜치에 적지 못했습니다")?;
+
+        let compare = self.base_branch.as_deref().and_then(|base| compare_url(&url, base, &self.branch));
+        Ok(Pushed { remote: remote.to_string(), branch: self.branch.clone(), commit, compare_url: compare })
+    }
+
+    /// 결과 브랜치에 `remote` 로 아직 올리지 않은 커밋이 있는지. 네트워크에 닿지 않고,
+    /// 마지막으로 올렸을 때 적어 둔 원격 추적 브랜치(`refs/remotes/<remote>/<branch>`)와 비교한다.
+    pub fn unpushed(&self, remote: &str) -> Result<bool> {
+        check_remote(remote)?;
+        let branch_ref = self.result_ref()?;
+        let Some(tip) = self.source_rev(&branch_ref) else { return Ok(false) };
+        let Some(pushed) = self.source_rev(&format!("refs/remotes/{remote}/{}", self.branch)) else { return Ok(true) };
+        if tip == pushed {
+            return Ok(false);
+        }
+        let mut cmd = self.source_git();
+        cmd.args(["merge-base", "--is-ancestor", &tip, &pushed]);
+        Ok(!succeeds(cmd))
     }
 }
 
@@ -628,6 +882,51 @@ mod tests {
         let bare = ["diff --git src/a.js src/a.js", "--- src/a.js", "+++ src/a.js", "@@ -0,0 +1 @@", "+AKIAABCDEFGHIJKLMNOP"].join("\n");
         let found: Vec<String> = scan_added_lines(&bare).iter().map(|f| format!("{}:{} {}", f.path, f.line, f.kind)).collect();
         assert_eq!(found, ["src/a.js:1 aws_access_key"]);
+    }
+
+    #[test]
+    fn compare_urls() {
+        let expected = Some("https://github.com/o/r/compare/main...nexus/0123456789ab".to_string());
+        for url in ["https://github.com/o/r.git", "https://github.com/o/r", "git@github.com:o/r.git", "ssh://git@github.com/o/r", "ssh://git@github.com:22/o/r.git/"] {
+            assert_eq!(compare_url(url, "main", "nexus/0123456789ab"), expected, "{url}");
+        }
+        // 주소의 자격 증명은 버린다.
+        let url = compare_url("https://user:tok@github.com/o/r.git", "main", "nexus/1").unwrap();
+        assert_eq!(url, "https://github.com/o/r/compare/main...nexus/1");
+        assert!(!url.contains("tok") && !url.contains("user"));
+        // GitLab(자체 호스팅 포함)과 하위 그룹
+        assert_eq!(
+            compare_url("git@gitlab.example.com:group/sub/r.git", "dev", "nexus/1").as_deref(),
+            Some("https://gitlab.example.com/group/sub/r/compare/dev...nexus/1")
+        );
+        assert_eq!(
+            compare_url("https://gitlab.example.com:8443/g/r.git", "main", "nexus/1").as_deref(),
+            Some("https://gitlab.example.com:8443/g/r/compare/main...nexus/1")
+        );
+        // 브랜치 이름의 특수 문자는 인코딩한다.
+        assert_eq!(compare_url("https://github.com/o/r", "feat#1", "nexus/1").as_deref(), Some("https://github.com/o/r/compare/feat%231...nexus/1"));
+        // 그 밖의 호스트·형식, 기준 브랜치가 없을 때는 만들지 않는다.
+        for url in ["https://example.com/o/r.git", "file:///c/repo", "C:/repos/origin", "/srv/git/r.git", "https://github.com/o", "https://github.com/o/r?x=1", "https://evil.com/github.com/o/r"] {
+            assert_eq!(compare_url(url, "main", "nexus/1"), None, "{url}");
+        }
+        assert_eq!(compare_url("https://github.com/o/r.git", "", "nexus/1"), None);
+    }
+
+    #[test]
+    fn redacts_credentials_in_urls() {
+        assert_eq!(redact("fatal: unable to access 'https://user:tok@github.com/o/r.git/': x"), "fatal: unable to access 'https://github.com/o/r.git/': x");
+        assert_eq!(redact("http://a@b@host:1/x and ssh://git@h/x"), "http://host:1/x and ssh://h/x");
+        assert_eq!(redact("no url here"), "no url here");
+    }
+
+    #[test]
+    fn remote_names_are_plain_words() {
+        for ok in ["origin", "team-remote", "up_stream.2"] {
+            assert!(check_remote(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-f", "--force", ".", "..", "a/b", "a:b", "a b", "+x", "https://h/x"] {
+            assert!(check_remote(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

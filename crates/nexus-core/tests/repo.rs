@@ -250,6 +250,184 @@ async fn agent_edits_the_checkout_and_only_a_human_commit_reaches_the_branch() {
     assert_eq!(git(&source, &["log", "-1", "--format=%s", &link.branch]), "elsewhere");
 }
 
+const RUN_ID: &str = "0123456789ab";
+
+/// `source_repo` 에 빈(bare) 저장소를 `origin` 으로 붙이고 `main` 을 올려 둔 뒤, 실행 하나를 연결한다.
+/// 원본에는 push 할 때 흔적을 남기는 훅도 둔다.
+/// (원본, origin, 연결, 작업 폴더)
+fn linked(name: &str) -> (PathBuf, PathBuf, repo::RepoLink, PathBuf) {
+    let source = source_repo(name);
+    let marker = source.join("hook-ran").to_string_lossy().replace('\\', "/");
+    write(&source, ".git/hooks/pre-push", &format!("#!/bin/sh\necho ran >> \"{marker}\"\n"));
+    let origin = temp(&format!("{name}-origin"));
+    git(&origin, &["init", "-q", "--bare"]);
+    let origin_url = origin.to_string_lossy().replace('\\', "/");
+    git(&source, &["remote", "add", "origin", &origin_url]);
+    git(&source, &["push", "-q", "--no-verify", "origin", "main"]);
+    let run_dir = temp(&format!("{name}-run"));
+    let link = repo::attach(&source, &run_dir, RUN_ID).unwrap();
+    (source, origin, link, run_dir.join("workspace"))
+}
+
+/// 작업 폴더에 파일을 쓰고, 확인한 그대로 커밋한다.
+fn commit_file(link: &repo::RepoLink, workspace: &Path, rel: &str, message: &str) -> String {
+    write(workspace, rel, &format!("export const v = {:?};\n", rel));
+    let changes = link.changes(workspace).unwrap();
+    link.commit(workspace, message, &changes.tree, false).unwrap().commit
+}
+
+#[test]
+fn commit_as_sets_the_author() {
+    let (source, _origin, link, workspace) = linked("author");
+    write(&workspace, "src/sub.mjs", "export const sub = (a, b) => a - b;\n");
+    let changes = link.changes(&workspace).unwrap();
+    let author = repo::Author { name: "홍길동".into(), email: "hong@example.com".into() };
+    let done = link.commit_as(&workspace, "sub 추가", &changes.tree, false, Some(&author)).unwrap();
+    assert_eq!(git(&source, &["log", "-1", "--format=%an <%ae>", &link.branch]), "홍길동 <hong@example.com>");
+    // 커밋한 사람(committer)은 지금처럼 저장소 설정을 쓴다.
+    assert_eq!(git(&source, &["log", "-1", "--format=%cn <%ce>", &link.branch]), "Tester <tester@example.invalid>");
+    assert_eq!(git(&source, &["rev-parse", &link.branch]), done.commit);
+
+    // 작성자를 주지 않으면(로컬 커밋) 지금처럼 저장소 설정을 쓴다.
+    let local = commit_file(&link, &workspace, "src/mul.mjs", "mul 추가");
+    assert_eq!(git(&source, &["log", "-1", "--format=%an <%ae>", &local]), "Tester <tester@example.invalid>");
+}
+
+#[test]
+fn author_with_angle_brackets_is_refused() {
+    let (source, _origin, link, workspace) = linked("bad-author");
+    write(&workspace, "src/sub.mjs", "export const sub = (a, b) => a - b;\n");
+    let changes = link.changes(&workspace).unwrap();
+    let bad = [
+        ("Eve <evil@example.com>", "eve@example.com"),
+        ("Eve", "eve@example.com> <x"),
+        ("Eve\nCommitter: x", "eve@example.com"),
+        ("Eve", "eve@example.com\r"),
+        ("", "eve@example.com"),
+        ("Eve", "  "),
+    ];
+    for (name, email) in bad {
+        let author = repo::Author { name: name.into(), email: email.into() };
+        let err = link.commit_as(&workspace, "sub 추가", &changes.tree, false, Some(&author)).unwrap_err().to_string();
+        assert!(err.contains("작성자"), "{name:?} {email:?}: {err}");
+    }
+    // 거절하면 아무것도 커밋하지 않는다.
+    assert_eq!(git(&source, &["branch", "--list", "nexus/*"]), "");
+    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), link.base);
+}
+
+#[test]
+fn push_sends_only_the_result_branch() {
+    let (source, origin, link, workspace) = linked("push");
+    let head = git(&source, &["rev-parse", "HEAD"]);
+    git(&source, &["tag", "local-only"]);
+    let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+
+    let pushed = link.push_result("origin").unwrap();
+    assert_eq!((pushed.remote.as_str(), pushed.branch.as_str()), ("origin", link.branch.as_str()));
+    assert_eq!(pushed.commit, commit);
+    assert_eq!(pushed.compare_url, None, "로컬 경로 remote 는 비교 주소를 만들지 않는다");
+
+    // origin 에는 원래 있던 브랜치와 결과 브랜치 하나만 있고, 태그는 가지 않았다.
+    let refs = git(&origin, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(refs.lines().collect::<Vec<_>>(), ["refs/heads/main", &format!("refs/heads/{}", link.branch)]);
+    assert_eq!(git(&origin, &["rev-parse", &link.branch]), commit);
+    assert_eq!(git(&origin, &["rev-parse", "main"]), head);
+
+    // 원본의 현재 브랜치, HEAD, 작업 트리는 그대로이고, 저장소의 훅은 실행되지 않았다.
+    assert_eq!(git(&source, &["symbolic-ref", "--short", "HEAD"]), "main");
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]), head);
+    assert!(std::fs::read_to_string(source.join("README.md")).unwrap().contains("작업 중인 메모"));
+    assert!(!source.join("src/sub.mjs").exists());
+    assert!(!source.join("hook-ran").exists(), "push 할 때 저장소의 훅을 실행하면 안 된다");
+
+    // 결과 브랜치가 아닌 브랜치를 가리키는 연결은 올리지 않는다.
+    let other = repo::RepoLink::restore(link.source.clone(), link.base.clone(), Some("main".into()), "main".into(), 0, &temp("push-other"));
+    assert!(other.push_result("origin").unwrap_err().to_string().contains("nexus/"));
+    // remote 이름이 아닌 값은 받지 않는다.
+    for remote in ["", "-o", "--force", "a b", "origin:x", "../origin", "https://example.com/x.git", ".", ".."] {
+        assert!(link.push_result(remote).is_err(), "{remote:?}");
+    }
+    assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)"]).lines().count(), 2);
+}
+
+#[test]
+fn push_again_after_more_commits_fast_forwards() {
+    let (_source, origin, link, workspace) = linked("push-again");
+    let first = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+    assert_eq!(link.push_result("origin").unwrap().commit, first);
+    let second = commit_file(&link, &workspace, "src/mul.mjs", "mul 추가");
+    let pushed = link.push_result("origin").unwrap();
+    assert_eq!(pushed.commit, second);
+    assert_eq!(git(&origin, &["rev-parse", &link.branch]), second);
+    assert_eq!(git(&origin, &["rev-parse", &format!("{}~1", link.branch)]), first);
+    // 바뀐 것이 없어도 다시 올릴 수 있다.
+    assert_eq!(link.push_result("origin").unwrap().commit, second);
+}
+
+#[test]
+fn unpushed_tracks_the_remote() {
+    let (source, _origin, link, workspace) = linked("unpushed");
+    assert!(!link.unpushed("origin").unwrap(), "커밋한 것이 없으면 올릴 것도 없다");
+    commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+    assert!(link.unpushed("origin").unwrap(), "origin 에 결과 브랜치가 아직 없다");
+    link.push_result("origin").unwrap();
+    assert!(!link.unpushed("origin").unwrap());
+    assert_eq!(git(&source, &["rev-parse", &format!("refs/remotes/origin/{}", link.branch)]), git(&source, &["rev-parse", &link.branch]));
+    commit_file(&link, &workspace, "src/mul.mjs", "mul 추가");
+    assert!(link.unpushed("origin").unwrap());
+    link.push_result("origin").unwrap();
+    assert!(!link.unpushed("origin").unwrap());
+    assert!(link.unpushed("-x").is_err());
+}
+
+#[test]
+fn push_to_a_missing_remote_fails_fast_and_keeps_the_commit() {
+    let (source, _origin, link, workspace) = linked("push-missing");
+    let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+
+    let err = link.push_result("nope").unwrap_err().to_string();
+    assert!(err.contains("nope"), "{err}");
+
+    git(&source, &["remote", "add", "far", "https://127.0.0.1:1/x.git"]);
+    git(&source, &["remote", "add", "far-auth", "https://user:tok-secret@127.0.0.1:1/x.git"]);
+    let started = std::time::Instant::now();
+    let err = link.push_result("far").unwrap_err().to_string();
+    assert!(err.contains("far"), "{err}");
+    let err = link.push_result("far-auth").unwrap_err().to_string();
+    assert!(!err.contains("tok-secret"), "오류에 자격 증명을 싣지 않는다: {err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+
+    // 커밋은 결과 브랜치에 그대로 남고, 올라갔다고 보지 않는다.
+    assert_eq!(git(&source, &["rev-parse", &link.branch]), commit);
+    assert!(link.unpushed("far").unwrap());
+}
+
+#[test]
+fn push_that_hangs_is_stopped_at_the_limit() {
+    let (source, _origin, link, workspace) = linked("push-hang");
+    let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+    // 연결은 받지만 아무 답도 하지 않는 서버
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+    git(&source, &["remote", "add", "slow", &format!("http://user:hang-secret@127.0.0.1:{port}/x.git")]);
+
+    let started = std::time::Instant::now();
+    let err = link.push_result_within("slow", std::time::Duration::from_secs(2)).unwrap_err().to_string();
+    let took = started.elapsed();
+    assert!(err.contains("시간 제한"), "{err}");
+    assert!(!err.contains("hang-secret"), "{err}");
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+    assert_eq!(git(&source, &["rev-parse", &link.branch]), commit);
+    assert!(link.unpushed("slow").unwrap());
+}
+
 #[tokio::test]
 async fn long_existing_files_are_read_in_parts_and_cannot_be_overwritten_whole() {
     let source = temp("long");

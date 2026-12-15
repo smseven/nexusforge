@@ -443,6 +443,16 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<Actor>,
     },
+    /// 사람의 요청으로 결과 브랜치 `branch` 를 원격 저장소 `remote` 로 올렸다. `commit` 은 올린 커밋이다.
+    #[serde(rename = "repo.pushed", rename_all = "camelCase")]
+    RepoPushed {
+        remote: String,
+        branch: String,
+        commit: String,
+        /// 원격으로 요청한 계정. 로컬(Studio)에서 한 일이면 없고, 싣지 않는다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Actor>,
+    },
     /// 참조 문서 폴더 `folder` 를 이 실행에 연결했다. `always` 는 매번 싣는 문서, `on_demand` 는 필요할 때 읽는
     /// 문서 수, `demoted` 는 `항상` 폴더에 있지만 한도 때문에 필요 시 참조로 옮긴 문서다. 내용은 싣지 않는다.
     #[serde(rename = "reference.attached", rename_all = "camelCase")]
@@ -535,6 +545,8 @@ mod tests {
         let text = json(committed);
         assert_eq!(text, r#"{"type":"repo.committed","branch":"nexus/1","commit":"c","files":1,"message":"m"}"#);
         assert!(!text.contains("\"by\""));
+        let pushed = EventBody::RepoPushed { remote: "origin".into(), branch: "nexus/1".into(), commit: "c".into(), by: None };
+        assert_eq!(json(pushed), r#"{"type":"repo.pushed","remote":"origin","branch":"nexus/1","commit":"c"}"#);
         // 예전 기록(키가 없는 것)도 그대로 읽힌다.
         let old: EventBody = serde_json::from_str(r#"{"type":"run.resumed","stepId":"b","role":"dev"}"#).unwrap();
         assert!(matches!(old, EventBody::RunResumed { by: None, .. }));

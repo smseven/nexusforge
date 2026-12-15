@@ -362,6 +362,16 @@ export function EventRow({ e, roleName, restorer }: { e: RunEvent; roleName: (id
           </small>
         </Row>
       );
+    case 'repo.pushed':
+      return (
+        <Row tone="ok" tag="올림">
+          <b>결과 브랜치를 올렸습니다</b>
+          <small>
+            {e.remote} · {e.branch} · {e.commit.slice(0, 12)}
+            {e.by ? ` · ${e.by.name}` : ''}
+          </small>
+        </Row>
+      );
     case 'step.skipped':
       return (
         <Row tone="dim" tag="건너뜀">
