@@ -3,6 +3,9 @@
 //! 페이지는 스크립트 없는 HTML 이고 화면에 넣는 값은 모두 [`escape`] 를 거친다. 모든 페이지
 //! 응답에 CSP 와 보안 헤더를 붙인다. 세션 쿠키 값은 SHA-256 해시로만 메모리에 둔다.
 //!
+//! 로그인 폼을 보는 방문자에게는 서버 상태가 없다. 로그인 폼의 CSRF 토큰은 로그인 쿠키에서
+//! HMAC 으로 만들고(`session` 모듈), 세션은 비밀번호를 맞힌 뒤에 새 값으로 처음 생긴다.
+//!
 //! 로그인 절차는 비밀번호 → TOTP 코드(등록된 계정) → 비밀번호 변경·TOTP 등록(남은 계정)이다.
 //! 절차를 마치기 전의 세션은 `/login/totp`, `/account`, `/logout` 에만 쓰이고 [`Session`] 이
 //! 되지 않는다. 단계가 바뀔 때마다 쿠키 값을 새로 만든다.
@@ -25,9 +28,10 @@ use axum::Router;
 use crate::accounts::{AccountView, LoginError, LoginStep, TotpSetup, MIN_PASSWORD_CHARS};
 use crate::http::{blocking, Gate};
 use crate::oauth::{AuthRequest, Checked};
-use crate::secret::same;
+use crate::secret::{random_token, same};
 use crate::session::{
-    current, established, load_account, usable, with_cookie, Entry, Established, Stage,
+    current, established, load_account, login_cookie, usable, with_cookie, with_login_cookie,
+    Entry, Established, Stage,
 };
 
 /// 모든 페이지 응답의 Content-Security-Policy.
@@ -343,18 +347,22 @@ fn login_form(gate: &Gate, csrf: &str, next: &str, id: &str, error: Option<&str>
     gate.page("로그인", &body)
 }
 
+/// 새 로그인 쿠키를 심고 그 쿠키에 묶인 CSRF 토큰으로 그린 로그인 폼. 서버에는 아무것도 두지 않는다.
+fn fresh_login_form(gate: &Gate, next: &str, error: Option<&str>) -> Response {
+    let cookie = random_token();
+    let page = login_form(gate, &gate.sessions().login_csrf(&cookie), next, "", error);
+    with_login_cookie(page, gate, Some(&cookie))
+}
+
 async fn login_get(State(gate): State<Gate>, uri: Uri, headers: HeaderMap) -> Response {
     let next = next_of(&uri);
     if established(&gate, &headers).await.is_some() {
         return see_other(&next);
     }
-    if let Some((_, entry)) = current(&gate, &headers) {
-        return login_form(&gate, &entry.csrf, &next, "", None);
+    match login_cookie(&gate, &headers) {
+        Some(cookie) => login_form(&gate, &gate.sessions().login_csrf(&cookie), &next, "", None),
+        None => fresh_login_form(&gate, &next, None),
     }
-    let entry = Entry::new(&gate, "", Stage::Anonymous);
-    let csrf = entry.csrf.clone();
-    let value = gate.sessions().start(None, entry, gate.clock().now());
-    with_cookie(login_form(&gate, &csrf, &next, "", None), &gate, Some(&value))
 }
 
 async fn login_post(State(gate): State<Gate>, request: Request) -> Response {
@@ -368,10 +376,13 @@ async fn login_post(State(gate): State<Gate>, request: Request) -> Response {
     }
     let Some(form) = read_form(request).await else { return bad_request(&gate) };
     let next = safe_next(form.get("next").map(String::as_str));
-    let Some((value, entry)) = current(&gate, &headers) else { return to_login(&next) };
-    if !csrf_ok(&entry, &form) {
-        return forbidden(&gate);
-    }
+    // 로그인 쿠키에 묶인 CSRF 토큰이 맞아야 비밀번호를 본다. 쿠키가 없거나 서버가 다시 시작해
+    // 키가 바뀌었으면 새 쿠키로 폼을 다시 그린다(비밀번호 확인도, 실패 횟수도 없다).
+    let csrf = login_cookie(&gate, &headers).map(|c| gate.sessions().login_csrf(&c));
+    let Some(csrf) = csrf.filter(|c| same(c, field(&form, "csrf"))) else {
+        let text = "로그인 화면이 오래되었습니다. 다시 로그인하세요.";
+        return fresh_login_form(&gate, &next, Some(text));
+    };
     let id = field(&form, "id").trim().to_string();
     let password = field(&form, "password").to_string();
     let accounts = gate.accounts().clone();
@@ -393,12 +404,16 @@ async fn login_post(State(gate): State<Gate>, request: Request) -> Response {
         Ok(stage) => stage,
         Err(error) => {
             let text = login_failure(error, gate.clock().now());
-            return login_form(&gate, &entry.csrf, &next, &id, Some(&text));
+            return login_form(&gate, &csrf, &next, &id, Some(&text));
         }
     };
-    let fresh = gate.sessions().start(Some(&value), Entry::new(&gate, &id, stage), gate.clock().now());
+    // 세션은 여기서 처음 생긴다. 값은 로그인 쿠키와 상관없는 새 난수이고, 로그인 쿠키는 지운다.
+    let old = current(&gate, &headers).map(|(value, _)| value);
+    let entry = Entry::new(&gate, &id, stage);
+    let fresh = gate.sessions().start(old.as_deref(), entry, gate.clock().now());
     let path = if stage == Stage::Setup { "/account" } else { "/login/totp" };
-    with_cookie(see_other(&with_next(path, &next)), &gate, Some(&fresh))
+    let response = with_cookie(see_other(&with_next(path, &next)), &gate, Some(&fresh));
+    with_login_cookie(response, &gate, None)
 }
 
 fn totp_form(gate: &Gate, csrf: &str, next: &str, error: Option<&str>) -> Response {
@@ -563,7 +578,6 @@ async fn account_get(State(gate): State<Gate>, uri: Uri, headers: HeaderMap) -> 
     let next = next_of(&uri);
     let Some((value, entry)) = current(&gate, &headers) else { return to_login(&next) };
     match entry.stage {
-        Stage::Anonymous => to_login(&next),
         Stage::Totp { .. } => see_other(&with_next("/login/totp", &next)),
         Stage::Setup | Stage::Done => match usable(&gate, &value, &entry).await {
             Some(account) => account_page(&gate, &value, &entry, &account, &next, None).await,
@@ -581,7 +595,6 @@ async fn account_post(State(gate): State<Gate>, request: Request) -> Response {
     let next = safe_next(form.get("next").map(String::as_str));
     let Some((value, entry)) = current(&gate, &headers) else { return to_login(&next) };
     match entry.stage {
-        Stage::Anonymous => return to_login(&next),
         Stage::Totp { .. } => return see_other(&with_next("/login/totp", &next)),
         Stage::Setup | Stage::Done => {}
     }
@@ -902,6 +915,112 @@ async fn stylesheet(State(gate): State<Gate>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounts::totp_code;
+    use crate::secret::{Clock, TestClock};
+    use crate::store::FileStore;
+    use crate::Config;
+    use axum::body::Body;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct Reply {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: String,
+    }
+
+    impl Reply {
+        fn cookie(&self, name: &str) -> String {
+            let prefix = format!("{name}=");
+            self.headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|v| v.strip_prefix(&prefix)?.split(';').next().map(str::to_string))
+                .unwrap_or_else(|| panic!("{name} 쿠키가 없다"))
+        }
+
+        fn csrf(&self) -> String {
+            let after = self.body.split_once(r#"name="csrf" value=""#).unwrap().1;
+            after.split_once('"').unwrap().0.to_string()
+        }
+    }
+
+    async fn send(router: &Router, request: axum::http::Request<Body>) -> Reply {
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        Reply { status, headers, body: String::from_utf8(bytes.to_vec()).unwrap() }
+    }
+
+    fn post(uri: &str, cookie: &str, form: &[(&str, &str)]) -> axum::http::Request<Body> {
+        axum::http::Request::post(uri)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(query(form)))
+            .unwrap()
+    }
+
+    fn get_req(uri: &str, cookie: Option<&str>) -> axum::http::Request<Body> {
+        let mut builder = axum::http::Request::get(uri);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn anonymous_visits_create_no_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileStore::new(dir.path()).unwrap());
+        let clock = Arc::new(TestClock::new(1_000_000_020));
+        let config = Config {
+            app_name: "Demo".into(),
+            public_url: "https://h.example".into(),
+            resource_path: "/mcp".into(),
+            roles: vec![("member".into(), Vec::new())],
+            ..Default::default()
+        };
+        let gate = Gate::open_with(config, store, clock.clone()).unwrap();
+        gate.admin().add_account("kim", "김", "kim@h.example", "member").unwrap();
+        let password = "correct horse battery";
+        gate.accounts().change_password("kim", password).unwrap();
+        let setup = gate.accounts().begin_totp("kim").unwrap();
+        let code = totp_code(&setup.secret, clock.now() / 30).unwrap();
+        gate.accounts().confirm_totp("kim", &setup.secret, &code).unwrap();
+        let router = gate.router();
+        let flood = || async {
+            for _ in 0..1000 {
+                assert_eq!(send(&router, get_req("/login", None)).await.status, StatusCode::OK);
+            }
+        };
+
+        flood().await;
+        assert_eq!(gate.sessions().len(), 0);
+
+        let page = send(&router, get_req("/login", None)).await;
+        let login = format!("__Host-authgate_login={}", page.cookie("__Host-authgate_login"));
+        let form = [("csrf", page.csrf()), ("id", "kim".into()), ("password", password.into())];
+        let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let reply = send(&router, post("/login", &login, &form)).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER);
+        let session = format!("__Host-authgate_session={}", reply.cookie("__Host-authgate_session"));
+        assert_eq!(gate.sessions().len(), 1);
+
+        flood().await;
+        assert_eq!(gate.sessions().len(), 1);
+
+        clock.advance(30);
+        let page = send(&router, get_req("/login/totp", Some(&session))).await;
+        assert_eq!(page.status, StatusCode::OK);
+        let code = totp_code(&setup.secret, clock.now() / 30).unwrap();
+        let csrf = page.csrf();
+        let form = [("csrf", csrf.as_str()), ("code", code.as_str())];
+        let reply = send(&router, post("/login/totp", &session, &form)).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER);
+        assert_eq!(reply.headers[header::LOCATION], "/account");
+    }
 
     #[test]
     fn escape_covers_html_specials() {

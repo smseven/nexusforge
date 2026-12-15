@@ -29,6 +29,7 @@ const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const STATE: &str = "s t&a=t/e é";
 const NEW_PASSWORD: &str = "correct horse battery staple";
 const COOKIE: &str = "__Host-authgate_session";
+const LOGIN_COOKIE: &str = "__Host-authgate_login";
 const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; \
                    frame-ancestors 'none'; base-uri 'none'";
 const START: u64 = 1_700_000_010;
@@ -183,29 +184,47 @@ fn leave_target(html: &str) -> String {
     unescape(after.split_once('"').unwrap().0)
 }
 
-/// 세션 쿠키 하나만 들고 다니는 브라우저.
+/// 쿠키 통을 손으로 들고 다니는 브라우저.
 #[derive(Default)]
 struct Browser {
-    cookie: Option<String>,
-    /// 마지막으로 받은 `Set-Cookie` 그대로.
+    jar: HashMap<String, String>,
+    /// 마지막으로 받은 세션 쿠키의 `Set-Cookie` 그대로.
     last_set_cookie: Option<String>,
 }
 
 impl Browser {
+    fn with_session(value: &str) -> Self {
+        let mut browser = Browser::default();
+        browser.jar.insert(COOKIE.into(), value.into());
+        browser
+    }
+
+    fn session(&self) -> Option<String> {
+        self.jar.get(COOKIE).cloned()
+    }
+
     fn build(&self, method: &str, uri: &str) -> axum::http::request::Builder {
         let mut builder = Request::builder().method(method).uri(uri).header(header::HOST, HOST);
-        if let Some(cookie) = &self.cookie {
-            builder = builder.header(header::COOKIE, format!("{COOKIE}={cookie}"));
+        if !self.jar.is_empty() {
+            let cookies: Vec<String> = self.jar.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            builder = builder.header(header::COOKIE, cookies.join("; "));
         }
         builder
     }
 
     fn keep(&mut self, reply: &Reply) {
-        let Some(set) = reply.headers.get(header::SET_COOKIE) else { return };
-        let set = set.to_str().unwrap().to_string();
-        let value = set.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
-        self.cookie = if set.contains("Max-Age=0") { None } else { Some(value) };
-        self.last_set_cookie = Some(set);
+        for set in reply.headers.get_all(header::SET_COOKIE) {
+            let set = set.to_str().unwrap().to_string();
+            let (name, value) = set.split(';').next().unwrap().split_once('=').unwrap();
+            if set.contains("Max-Age=0") {
+                self.jar.remove(name);
+            } else {
+                self.jar.insert(name.to_string(), value.to_string());
+            }
+            if name == COOKIE {
+                self.last_set_cookie = Some(set.clone());
+            }
+        }
     }
 
     async fn get(&mut self, app: &Router, uri: &str) -> Reply {
@@ -431,6 +450,7 @@ async fn full_flow() {
     let w = world();
     let mut a = authorized(&w).await;
 
+    assert!(!a.browser.jar.contains_key(LOGIN_COOKIE), "로그인 쿠키가 남았다");
     let set_cookie = a.browser.last_set_cookie.clone().unwrap();
     assert!(set_cookie.starts_with(&format!("{COOKIE}=")), "{set_cookie}");
     for part in ["Secure", "HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=28800"] {
@@ -452,7 +472,7 @@ async fn full_flow() {
     assert!(!account.body.contains("secret="), "등록된 비밀키를 다시 보였다");
 
     let files = data_files(w.dir.path());
-    let cookie = a.browser.cookie.clone().unwrap();
+    let cookie = a.browser.session().unwrap();
     for secret in [
         w.temporary.as_str(),
         NEW_PASSWORD,
@@ -466,8 +486,8 @@ async fn full_flow() {
 
     let logout = a.browser.post(&w.app, "/logout", &form_of(&account.body, &[])).await;
     assert_eq!(logout.location(), "/login");
-    assert!(a.browser.cookie.is_none());
-    let mut stale = Browser { cookie: Some(cookie), last_set_cookie: None };
+    assert!(a.browser.session().is_none());
+    let mut stale = Browser::with_session(&cookie);
     assert_eq!(stale.get(&w.app, "/private").await.location(), login_path("/private"));
 }
 
@@ -660,4 +680,187 @@ async fn disabled_account_loses_session_and_tokens() {
     let reply = b.post(&w.app, "/login", &form).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert!(reply.body.contains("아이디나 비밀번호가 맞지 않습니다"));
+}
+
+const STALE: &str = "로그인 화면이 오래되었습니다";
+
+#[tokio::test]
+async fn login_csrf_is_checked_before_credentials() {
+    let w = world();
+    let mut b = Browser::default();
+    let page = b.get(&w.app, "/login").await;
+    assert!(b.jar.contains_key(LOGIN_COOKIE));
+    assert!(b.session().is_none(), "로그인 폼만 보았는데 세션이 생겼다");
+    let mut other = Browser::default();
+    let foreign = hidden(&other.get(&w.app, "/login").await.body, "csrf");
+    let wrong = [("id", "kim"), ("password", "wrong password!!")];
+    let with_csrf = |csrf: Option<&str>| {
+        let mut form: Vec<(String, String)> =
+            form_of(&page.body, &wrong).into_iter().filter(|(k, _)| k != "csrf").collect();
+        if let Some(csrf) = csrf {
+            form.push(("csrf".into(), csrf.into()));
+        }
+        form
+    };
+
+    // 토큰이 없거나, 틀리거나, 다른 브라우저의 것이거나, 로그인 쿠키가 없으면 비밀번호를 보지 않는다.
+    let forty_three = "x".repeat(43);
+    for csrf in [None, Some(forty_three.as_str()), Some(foreign.as_str())] {
+        let reply = b.post(&w.app, "/login", &with_csrf(csrf)).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.body.contains(STALE), "{}", reply.body);
+        assert!(!reply.body.contains("아이디나 비밀번호"));
+        assert!(b.session().is_none());
+    }
+    let mut cookieless = Browser::default();
+    let reply = cookieless.post(&w.app, "/login", &form_of(&page.body, &wrong)).await;
+    assert!(reply.body.contains(STALE), "{}", reply.body);
+
+    // 실패 횟수는 그대로라 맞는 토큰으로 틀린 비밀번호를 꼭 다섯 번 내야 잠긴다.
+    let page = b.get(&w.app, "/login").await;
+    for n in 1..=5 {
+        let reply = b.post(&w.app, "/login", &form_of(&page.body, &wrong)).await;
+        if n < 5 {
+            assert!(reply.body.contains("아이디나 비밀번호가 맞지 않습니다"), "{n}: {}", reply.body);
+        } else {
+            assert!(reply.body.contains("잠겼습니다"), "{}", reply.body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_login_form_after_restart_re_renders() {
+    let w = world();
+    let mut b = Browser::default();
+    let page = b.get(&w.app, "/login").await;
+
+    let gate = open(w.dir.path(), &w.clock);
+    let app = app(&gate, true);
+    let form = form_of(&page.body, &[("id", "kim"), ("password", &w.temporary)]);
+    let reply = b.post(&app, "/login", &form).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.body.contains(STALE), "{}", reply.body);
+    assert!(reply.body.contains(r#"action="/login""#));
+    assert!(b.session().is_none());
+
+    let form = form_of(&reply.body, &[("id", "kim"), ("password", &w.temporary)]);
+    let location = b.post(&app, "/login", &form).await.location();
+    assert!(location.starts_with("/account?"), "{location}");
+}
+
+fn codes_issued(dir: &Path) -> usize {
+    let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
+    audit.matches("code_issued").count()
+}
+
+/// 로그인을 마치지 않은 세션으로는 앱의 페이지도, 동의도, 코드도 얻지 못한다.
+async fn assert_pending_is_inert(w: &World, b: &mut Browser, path: &str, client_id: &str, csrf: &str) {
+    let before = codes_issued(w.dir.path());
+    assert_eq!(b.get(&w.app, "/private").await.location(), login_path("/private"));
+    let reply = b.get(&w.app, path).await;
+    assert_eq!(reply.location(), login_path(path));
+    let form: Vec<(String, String)> = [
+        ("csrf", csrf),
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", REDIRECT),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+        ("state", STATE),
+        ("resource", RESOURCE),
+        ("decision", "allow"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let reply = b.post(&w.app, "/oauth/authorize", &form).await;
+    assert!(reply.location().starts_with("/login?"));
+    assert!(!reply.body.contains("code="));
+    assert_eq!(codes_issued(w.dir.path()), before, "로그인 중 세션으로 코드가 나갔다");
+}
+
+#[tokio::test]
+async fn pending_sessions_reach_nothing_but_login_steps() {
+    let w = world();
+    let client_id = register(&w.app, "앱").await;
+    let path = authorize_path(&client_id);
+
+    // 비밀번호만 맞힌 세션(TOTP 남음).
+    let mut b = Browser::default();
+    let (_, secret) = first_login(&w, &mut b, "/account").await;
+    let page = b.get(&w.app, "/account").await;
+    b.post(&w.app, "/logout", &form_of(&page.body, &[])).await;
+    w.clock.advance(30);
+    let page = b.get(&w.app, &login_path(&path)).await;
+    let form = form_of(&page.body, &[("id", "kim"), ("password", NEW_PASSWORD)]);
+    let location = b.post(&w.app, "/login", &form).await.location();
+    assert!(location.starts_with("/login/totp?"), "{location}");
+    let totp_page = b.get(&w.app, &location).await;
+    let csrf = hidden(&totp_page.body, "csrf");
+    assert_pending_is_inert(&w, &mut b, &path, &client_id, &csrf).await;
+    let code = totp_code(&secret, w.clock.step()).unwrap();
+    let reply = b.post(&w.app, "/login/totp", &form_of(&totp_page.body, &[("code", &code)])).await;
+    assert_eq!(reply.location(), path);
+
+    // 처음 설정 중인 세션(비밀번호는 바꿨고 TOTP 등록이 남음).
+    let temporary = w.gate.admin().add_account("lee", "이", "lee@h.example", "member").unwrap();
+    let mut c = Browser::default();
+    let page = c.get(&w.app, &login_path(&path)).await;
+    let form = form_of(&page.body, &[("id", "lee"), ("password", &temporary)]);
+    let location = c.post(&w.app, "/login", &form).await.location();
+    let page = c.get(&w.app, &location).await;
+    let form = form_of(
+        &page.body,
+        &[("new_password", NEW_PASSWORD), ("confirm_password", NEW_PASSWORD)],
+    );
+    let location = c.post(&w.app, "/account", &form).await.location();
+    let page = c.get(&w.app, &location).await;
+    assert!(page.body.contains("secret="), "TOTP 등록 화면이 아니다: {}", page.body);
+    let csrf = hidden(&page.body, "csrf");
+    assert_pending_is_inert(&w, &mut c, &path, &client_id, &csrf).await;
+}
+
+#[tokio::test]
+async fn admin_password_reset_keeps_totp_and_forces_change() {
+    let w = world();
+    let mut b = Browser::default();
+    let (_, secret) = first_login(&w, &mut b, "/account").await;
+    let page = b.get(&w.app, "/account").await;
+    b.post(&w.app, "/logout", &form_of(&page.body, &[])).await;
+    let temporary = w.gate.admin().reset_password("kim").unwrap();
+    let kim = |w: &World| w.gate.admin().accounts().unwrap().into_iter().find(|a| a.id == "kim").unwrap();
+
+    w.clock.advance(30);
+    let page = b.get(&w.app, "/login").await;
+    let form = form_of(&page.body, &[("id", "kim"), ("password", &temporary)]);
+    let location = b.post(&w.app, "/login", &form).await.location();
+    assert!(location.starts_with("/login/totp?"), "TOTP 를 묻지 않았다: {location}");
+
+    // TOTP 를 건너뛰고 바로 비밀번호를 바꾸려 하면 TOTP 로 돌려보낸다.
+    assert!(b.get(&w.app, "/account").await.location().starts_with("/login/totp?"));
+    let totp_page = b.get(&w.app, &location).await;
+    let sneak = form_of(
+        &totp_page.body,
+        &[("new_password", "sneaky new password"), ("confirm_password", "sneaky new password")],
+    );
+    assert!(b.post(&w.app, "/account", &sneak).await.location().starts_with("/login/totp?"));
+    assert!(kim(&w).must_change_password, "TOTP 없이 비밀번호가 바뀌었다");
+    assert_eq!(b.get(&w.app, "/private").await.location(), login_path("/private"));
+
+    let code = totp_code(&secret, w.clock.step()).unwrap();
+    let reply = b.post(&w.app, "/login/totp", &form_of(&totp_page.body, &[("code", &code)])).await;
+    let location = reply.location();
+    assert!(location.starts_with("/account?"), "{location}");
+    let page = b.get(&w.app, &location).await;
+    assert!(page.body.contains(r#"name="new_password""#), "{}", page.body);
+    assert!(!page.body.contains("current_password"));
+    assert!(!page.body.contains("secret="), "TOTP 등록을 다시 권했다");
+    assert_eq!(b.get(&w.app, "/private").await.location(), login_path("/private"));
+
+    let new = "brand new password 2";
+    let form = form_of(&page.body, &[("new_password", new), ("confirm_password", new)]);
+    assert_eq!(b.post(&w.app, "/account", &form).await.location(), "/account");
+    assert_eq!(b.get(&w.app, "/private").await.status, StatusCode::OK);
+    let after = kim(&w);
+    assert!(after.has_totp && !after.must_change_password);
 }
