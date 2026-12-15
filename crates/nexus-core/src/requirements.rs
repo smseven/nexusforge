@@ -215,9 +215,59 @@ pub fn all_met(items: &[RequirementItem], suite_passed: bool) -> bool {
     items.iter().all(|i| i.status == Verdict::Verified || (i.status == Verdict::Covered && suite_passed))
 }
 
+static BULLET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.+)$").unwrap());
+static AC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bAC-(\d{1,4})\b").unwrap());
+
+/// "인수 조건" 절의 맨 바깥 목록에서 ID 가 없는 항목에 `AC-n:` 을 붙인다. 이미 있는 ID 는 바꾸지 않고, 그 뒤 번호를 쓴다.
+/// (바뀐 글, 붙인 개수)를 돌려준다. 요구사항 추적(`requirements::extract`)이 읽는 형식이다.
+pub fn number_requirements(prd: &str) -> (String, usize) {
+    let mut next = AC.captures_iter(prd).filter_map(|c| c[1].parse::<usize>().ok()).max().unwrap_or(0) + 1;
+    let mut added = 0;
+    let mut inside: Option<usize> = None;
+    let mut lines: Vec<String> = Vec::new();
+    for line in prd.lines() {
+        let level = line.chars().take_while(|c| *c == '#').count();
+        if level > 0 && line[level..].starts_with(' ') {
+            let title = line.to_lowercase();
+            if title.contains("인수 조건") || title.contains("인수조건") || title.contains("acceptance") {
+                inside = Some(level);
+            } else if inside.is_some_and(|l| level <= l) {
+                inside = None;
+            }
+            lines.push(line.to_string());
+            continue;
+        }
+        let text = inside.and_then(|_| BULLET.captures(line)).map(|c| c[1].to_string());
+        match text {
+            Some(text) if extract(line).is_empty() => {
+                lines.push(format!("- AC-{next}: {text}"));
+                next += 1;
+                added += 1;
+            }
+            _ => lines.push(line.to_string()),
+        }
+    }
+    (lines.join("\n"), added)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_only_unnumbered_acceptance_bullets_and_keeps_existing_ids() {
+        let prd = "### 핵심 기능\n- 목록\n### 인수 조건 예시\n- AC-2: 있는 것\n- 새 항목\n  - 세부 설명\n1. 또 하나\n### 범위 밖\n- 결제";
+        let (text, added) = number_requirements(prd);
+        assert_eq!(added, 2);
+        assert_eq!(
+            text,
+            "### 핵심 기능\n- 목록\n### 인수 조건 예시\n- AC-2: 있는 것\n- AC-3: 새 항목\n  - 세부 설명\n- AC-4: 또 하나\n### 범위 밖\n- 결제"
+        );
+        let ids: Vec<String> = extract(&text).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["AC-2", "AC-3", "AC-4"]);
+        assert_eq!(number_requirements(&text).1, 0, "두 번 눌러도 다시 붙이지 않는다");
+    }
 
     const GOAL: &str = "장바구니 MVP\n\n## PRD\n### 인수 조건\n- AC-1: 재고보다 많이 담을 수 없다.\n- **AC-2** — 합계는 (가격 × 수량)의 합이다.\n3. AC-10. 주문 후 재고가 줄어든다\n- [ ] REQ-7) 빈 장바구니 안내\n| FR-3 | 검색 필터 |\n- AC-1: 중복 정의는 무시\n\n## Design stack\n- UTF-8 로 저장한다. ES-2022 문법, SHA-256 해시.\n- 참고: AC-2 는 서버에서 다시 계산한다.\n";
 

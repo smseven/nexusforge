@@ -272,8 +272,14 @@ pub fn parse_draft(answer: &str, input: &DraftInput, presets: &[PresetChoice]) -
             demote_headings(&drafted)
         }
     };
+    // 엔진이 인수 조건에 ID 를 빠뜨렸으면 붙인다. 사용자가 쓴 PRD 는 그대로 둔다.
+    let prd = if input.keep.iter().any(|k| k == "prd") {
+        input.prd.clone()
+    } else {
+        crate::requirements::number_requirements(&demote_headings(&reply.prd)).0
+    };
     let sections = BriefSections {
-        prd: pick("prd", reply.prd),
+        prd,
         stack: pick("stack", reply.stack),
         architecture: pick("architecture", reply.architecture),
         convention: pick("convention", reply.convention),
@@ -320,6 +326,15 @@ mod tests {
         assert_eq!(draft.harness.as_deref(), Some("node"));
         let unknown = answer.replace("\"node\"", "\"bash\"");
         assert_eq!(parse_draft(&unknown, &input, &presets()).unwrap().harness, None, "목록에 없는 프리셋은 버린다");
+    }
+
+    #[test]
+    fn draft_numbers_acceptance_criteria_the_engine_left_without_ids() {
+        let input = DraftInput { summary: "할 일 앱".into(), ..Default::default() };
+        let answer = "{\"prd\":\"## 인수 조건\\n- 추가된다\\n- AC-3: 지워진다\",\"stack\":\"x\",\"architecture\":\"x\",\"convention\":\"x\"}";
+        assert_eq!(parse_draft(answer, &input, &[]).unwrap().sections.prd, "### 인수 조건\n- AC-4: 추가된다\n- AC-3: 지워진다");
+        let kept = DraftInput { prd: "## 인수 조건\n- 내 항목".into(), keep: vec!["prd".into()], ..input };
+        assert_eq!(parse_draft(answer, &kept, &[]).unwrap().sections.prd, "## 인수 조건\n- 내 항목", "사용자가 쓴 PRD 는 번호도 붙이지 않는다");
     }
 
     #[test]

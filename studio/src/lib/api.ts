@@ -48,7 +48,7 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 
 export const api = {
   draftBriefSections: (body: { engine: string; model?: string; summary: string; prd: string; stack: string; architecture: string; convention: string; keep: string[] }) =>
-    request<{ sections: { prd: string; stack: string; architecture: string; convention: string }; harness: string | null }>('/api/brief/draft/sections', body),
+    request<{ sections: { prd: string; stack: string; architecture: string; convention: string }; harness: string | null }>('/api/brief/draft', body),
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
   startRun: (
     sopId: string,
@@ -77,8 +77,6 @@ export const api = {
   addModel: (engine: string, model: { id: string; name: string; description?: string }) =>
     request<{ ok: boolean }>(`/api/engines/${engine}/models`, model),
   removeModel: (engine: string, id: string) => request<{ ok: boolean }>(`/api/engines/${engine}/models/delete`, { id }),
-  draftBrief: (engine: string, model: string | undefined, idea: string, fields: Record<BriefField, string>) =>
-    request<{ summary: string; fields: Record<BriefField, string> }>('/api/brief/draft', { engine, model, idea, fields }),
   numberRequirements: (prd: string) => request<{ prd: string; added: number; total: number }>('/api/brief/number', { prd }),
   loadBriefFile: (path: string) => request<{ brief: BriefFile | null; file: string }>('/api/brief/load', { path }),
   saveBriefFile: (path: string, brief: BriefFile, overwrite = false) =>

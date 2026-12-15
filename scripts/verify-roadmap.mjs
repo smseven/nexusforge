@@ -179,10 +179,14 @@ try {
   await brief.getByRole('button', { name: '불러오기', exact: true }).click();
   await brief.locator('.msg-ok', { hasText: '불러왔습니다' }).waitFor();
   assert.equal(await brief.getByLabel('한 줄 요약', { exact: true }).inputValue(), '번호 확인');
-  await brief.getByLabel('아이디어').fill('동네 빵집이 하루 전에 빵 예약을 받는 웹앱. 사장님 한 명이 관리한다.');
-  await brief.getByLabel('초안을 쓸 엔진').selectOption('claude');
-  await brief.getByRole('button', { name: '초안 채우기' }).click();
-  await brief.locator('.msg-ok, .msg-bad').first().waitFor({ timeout: 240_000 });
+  // AI 초안은 직접 고친 칸을 그대로 두므로, 불러온 칸을 템플릿으로 되돌린 뒤 받는다.
+  const reset = brief.getByRole('button', { name: '템플릿으로 되돌리기' });
+  while ((await reset.count()) > 0) await reset.first().click();
+  await brief.getByLabel('한 줄 요약', { exact: true }).fill('동네 빵집이 하루 전에 빵 예약을 받는 웹앱. 사장님 한 명이 관리한다.');
+  await brief.getByLabel('초안을 쓸 AI 엔진').selectOption('claude');
+  await brief.getByRole('button', { name: 'AI 로 나머지 채우기' }).click();
+  await brief.locator('.brief-ai small').waitFor({ timeout: 300_000 });
+  assert(await brief.getByText('AI 가 초안을 썼습니다').isVisible(), await brief.locator('.brief-ai small').innerText());
   const prd = await brief.getByLabel('PRD (요구사항)', { exact: true }).inputValue();
   report.draftAcceptance = (prd.match(/AC-\d+/g) ?? []).length;
   assert(report.draftAcceptance >= 3, `초안의 인수 조건에 ID 가 붙어야 한다:\n${prd}`);

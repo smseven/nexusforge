@@ -1,12 +1,10 @@
-//! 실행 밖의 도구 API: 장기 메모리, 프로젝트 브리프(초안, 파일), 엔진 점검과 모델 목록, 실행 통계.
+//! 실행 밖의 도구 API: 장기 메모리, 프로젝트 브리프(요구사항 번호, 파일), 엔진 점검과 모델 목록, 실행 통계.
 
 use std::path::PathBuf;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use nexus_core::brief::BriefSections;
-use nexus_core::brief_draft;
 use nexus_core::brief_file::{self, BriefFile, Saved};
 use nexus_core::engines::{self, load_engines, ModelChoice};
 use nexus_core::memory::{MemoryStore, Scope};
@@ -14,7 +12,7 @@ use nexus_core::stats;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{api_error, cli_model, find_run, ApiError, Shared};
+use super::{api_error, find_run, ApiError, Shared};
 
 fn bad(e: anyhow::Error) -> ApiError {
     api_error(StatusCode::BAD_REQUEST, format!("{e:#}"))
@@ -99,33 +97,13 @@ pub(super) async fn memory_move(
 }
 
 #[derive(Deserialize)]
-pub(super) struct DraftRequest {
-    engine: String,
-    #[serde(default)]
-    model: Option<String>,
-    idea: String,
-    /// 고른 템플릿으로 채워진 지금의 칸. 초안이 이것을 바탕으로 한다.
-    #[serde(default)]
-    fields: BriefSections,
-}
-
-/// 엔진에게 브리프 초안을 받는다. 화면의 칸을 채우는 데만 쓰고 아무 데도 저장하지 않는다.
-pub(super) async fn brief_draft(State(state): State<Shared>, Json(req): Json<DraftRequest>) -> Result<Json<Value>, ApiError> {
-    let model = cli_model(&state, &req.engine, req.model.as_deref()).map_err(bad)?;
-    let draft = brief_draft::draft(model.as_ref(), &req.idea, &req.fields)
-        .await
-        .map_err(|e| api_error(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-    Ok(Json(json!({ "summary": draft.summary, "fields": draft.sections })))
-}
-
-#[derive(Deserialize)]
 pub(super) struct NumberRequest {
     prd: String,
 }
 
 /// PRD 의 인수 조건에 요구사항 ID(`AC-1:` …)를 붙인다. 엔진을 부르지 않는다.
 pub(super) async fn brief_number(Json(req): Json<NumberRequest>) -> Json<Value> {
-    let (prd, added) = brief_draft::number_requirements(&req.prd);
+    let (prd, added) = nexus_core::requirements::number_requirements(&req.prd);
     let total = nexus_core::requirements::extract(&prd).len();
     Json(json!({ "prd": prd, "added": added, "total": total }))
 }

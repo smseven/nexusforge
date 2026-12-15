@@ -138,8 +138,6 @@ export function ProjectBrief({
     }
   };
   const dialog = useDialog<HTMLDivElement>(onClose);
-  const [idea, setIdea] = useState('');
-  const [engine, setEngine] = useState(defaultEngine || (engines.find((e) => e.available)?.id ?? ''));
   const [working, setWorking] = useState<string | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [filePath, setFilePath] = useState(folder);
@@ -156,25 +154,6 @@ export function ProjectBrief({
       setWorking(null);
     }
   };
-
-  /** 엔진이 쓴 초안으로 칸을 채운다. 채운 칸은 직접 고친 칸으로 보아 템플릿을 바꿔도 덮어쓰지 않는다. */
-  const fillDraft = () =>
-    run('draft', async () => {
-      const draft = await api.draftBrief(engine, undefined, idea, value.fields);
-      setValue((v) => {
-        const fields = { ...v.fields };
-        const edited = new Set(v.edited);
-        for (const f of FIELDS) {
-          if (draft.fields[f.id]?.trim()) {
-            fields[f.id] = draft.fields[f.id];
-            edited.add(f.id);
-          }
-        }
-        edited.add('summary');
-        return { ...v, summary: draft.summary, fields, edited: [...edited] };
-      });
-      return '초안을 채웠습니다. 사실과 다른 곳과 "(가정)" 표시를 확인하고 고친 뒤 적용하세요.';
-    });
 
   const numberPrd = () =>
     run('number', async () => {
@@ -279,24 +258,6 @@ export function ProjectBrief({
         <div className="modal-body">
           <section className="gen-form">
             {restored && <p className="panel-note brief-restored">지난번에 적용한 내용을 불러왔습니다.</p>}
-            <div className="field" role="group" aria-label="AI 초안">
-              <span>AI 초안 (선택)</span>
-              <small className="field-hint">한두 줄 아이디어를 적으면 고른 템플릿을 바탕으로 엔진이 PRD 와 인수 조건(AC-1, AC-2…) 초안을 씁니다. 다듬은 뒤 적용하세요.</small>
-              <textarea value={idea} onChange={(e) => setIdea(e.target.value)} rows={3} maxLength={2000} placeholder="예: 동네 빵집이 하루 전에 빵을 예약받는 웹앱. 사장님 한 명이 관리." aria-label="아이디어" />
-              <div className="field-row">
-                <select className="select" value={engine} onChange={(e) => setEngine(e.target.value)} aria-label="초안을 쓸 엔진" disabled={working !== null}>
-                  {engines.map((e) => (
-                    <option key={e.id} value={e.id} disabled={!e.available}>
-                      {e.name}
-                      {e.available ? '' : ' (미설치)'}
-                    </option>
-                  ))}
-                </select>
-                <button type="button" className="btn" onClick={() => void fillDraft()} disabled={working !== null || !idea.trim() || !engine}>
-                  {working === 'draft' ? '쓰는 중…' : '초안 채우기'}
-                </button>
-              </div>
-            </div>
             <div className="field" role="group" aria-label="브리프 파일">
               <span>브리프 파일 (.nexus-brief.md)</span>
               <small className="field-hint">프로젝트 폴더에 저장해 두면 브라우저나 PC 가 바뀌어도 같은 브리프로 시작합니다.</small>

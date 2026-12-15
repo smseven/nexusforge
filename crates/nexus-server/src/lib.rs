@@ -1404,7 +1404,7 @@ pub fn build(cfg: AppConfig, notifier: Option<Notifier>) -> (Router, Control) {
     let control = Control(state.clone());
     let router = Router::new()
         .route("/api/bootstrap", get(bootstrap))
-        .route("/api/brief/draft/sections", post(brief_draft))
+        .route("/api/brief/draft", post(brief_draft))
         .route("/api/harness/detect", post(harness_detect))
         .route("/api/repo/inspect", post(repo_inspect))
         .route("/api/folders", post(list_folders))
@@ -1434,7 +1434,6 @@ pub fn build(cfg: AppConfig, notifier: Option<Notifier>) -> (Router, Control) {
         .route("/api/memory", get(tools::memory_list))
         .route("/api/memory/{id}/delete", post(tools::memory_delete))
         .route("/api/memory/{id}/move", post(tools::memory_move))
-        .route("/api/brief/draft", post(tools::brief_draft))
         .route("/api/brief/number", post(tools::brief_number))
         .route("/api/brief/load", post(tools::brief_load))
         .route("/api/brief/save", post(tools::brief_save))

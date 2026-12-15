@@ -111,12 +111,12 @@ Claude Code 안에서 서버를 띄워 `claude` 엔진을 쓸 때는 `CLAUDECODE
 | `GET /api/runs/{id}/preview`, `POST /api/runs/{id}/preview/start`, `POST /api/runs/{id}/preview/stop` | 미리보기: 하네스의 `[preview]` 설정(`configured`, `command`, `runtime`)과 서버 상태(`status`: `state`, `url`, `port`, `exitCode`, `message`, `log`), 개발 서버 띄우기·멈추기. 실행 설정 스냅샷의 하네스를 쓴다. 스냅샷이 없거나 `[preview] command` 가 없으면 띄우기는 400 이다. 실행을 지우면 함께 멈춘다 |
 | `POST /api/chat`, `POST /api/chat/{id}/messages`, `POST /api/chat/{id}/stop` | 대화형 개발 세션 시작(`{ engine, harnessToml?, repoPath?, brief?, referencePath? }`. `referencePath` 는 참조 문서 폴더), 지시(`{ text, attachments?: [{ name, data }] }`, `data` 는 base64. 받을 수 없는 자료가 하나라도 있으면 400 이고 턴을 시작하지 않는다), 턴 중단. `brief` 는 대화 내내 프롬프트에 실리는 프로젝트 브리프 |
 | `POST /api/sandbox/status`, `POST /api/sandbox/pull` | 샌드박스 준비 상태 확인, 이미지 받기 |
-| `POST /api/brief/draft` | 프로젝트 설정의 AI 초안. `{ engine, model?, summary, prd, stack, architecture, convention, keep }` → `{ sections, harness }`. 엔진이 한 줄 요약을 읽고 네 항목을 쓴다. `keep` 에 적은 항목(사용자가 고친 칸)은 엔진의 답과 상관없이 보낸 글을 그대로 돌려준다. `harness` 는 프리셋 목록에 있는 id 만. 아무것도 저장하지 않는다 |
+| `POST /api/brief/draft` | 프로젝트 설정의 AI 초안. `{ engine, model?, summary, prd, stack, architecture, convention, keep }` → `{ sections, harness }`. 엔진이 한 줄 요약을 읽고 네 항목을 쓰고, PRD 의 인수 조건에 ID 가 빠졌으면 하네스가 붙인다. `keep` 에 적은 항목(사용자가 고친 칸)은 엔진의 답과 상관없이 보낸 글을 그대로 돌려준다. `harness` 는 프리셋 목록에 있는 id 만. 아무것도 저장하지 않는다 |
 | `POST /api/sandbox/status`, `POST /api/sandbox/pull` | 샌드박스 준비 상태 확인, 이미지 받기. 이미지가 `templates/images` 의 정의로 만드는 것이면 그 정의(`definition`), 만든 이미지가 지금 정의와 다른지(`outdated`), 진행 중인 이미지 만들기(`build`: 상태와 로그 마지막 줄들)도 알려 준다 |
 | `POST /api/sandbox/build` | 하네스의 이미지를 `templates/images` 의 정의로 만들기 시작한다. `{ harnessToml? }`. 바로 돌아오고 진행은 `status` 의 `build` 로 본다. 정의가 없는 이미지면 400, 이미 만드는 중이면 409 |
 | `POST /api/harness/detect`, `/generate`, `/save` | 하네스 생성기 |
 | `GET /api/memory?run=\|repo=`, `POST /api/memory/{id}/delete`, `POST /api/memory/{id}/move` | 장기 메모리. 실행이나 저장소 경로를 주면 그 저장소의 메모(`scope: "repo"`)도 함께 준다. 지우기·옮기기는 `{ scope, run?, repo? }` |
-| `POST /api/brief/draft`, `/number`, `/load`, `/save` | 프로젝트 브리프: AI 초안(`{ engine, idea, fields }`), 인수 조건에 ID 붙이기(`{ prd }`), 폴더의 `.nexus-brief.md` 읽기·쓰기(`{ path, brief, overwrite? }`, 내용이 다른 파일이 있으면 409 와 `exists`) |
+| `POST /api/brief/number`, `/load`, `/save` | 프로젝트 브리프: 인수 조건에 ID 붙이기(`{ prd }`), 폴더의 `.nexus-brief.md` 읽기·쓰기(`{ path, brief, overwrite? }`, 내용이 다른 파일이 있으면 409 와 `exists`) |
 | `POST /api/engines/{id}/check`, `POST /api/engines/{id}/models`, `/models/delete` | 엔진 점검(설치, 버전, 짧은 시험 호출), `engines.toml` 에 모델 추가·삭제(`{ id, name, description? }`) |
 | `GET /api/stats` | 실행 통계: 첫 검증 통과율, 자가 수정 성공률, 단계별 소요, 엔진 호출, 승인한 개선 제안의 전후. 시뮬레이션은 따로 센다 |
 | `GET /api/insights`, `POST /api/insights/propose`, `POST /api/insights/proposals/{id}` | 개선 제안 집계·생성·승인/반려 |

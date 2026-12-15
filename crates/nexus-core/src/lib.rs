@@ -2,7 +2,6 @@
 
 pub mod attachments;
 pub mod brief;
-pub mod brief_draft;
 pub mod brief_file;
 pub mod chat;
 pub mod checkpoint;
