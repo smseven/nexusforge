@@ -14,6 +14,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
 use sha1::Sha1;
 
+use crate::oauth::{GrantView, OAuth};
 use crate::secret::{random_token, same, Clock};
 use crate::store::{Account, Ledger, Store};
 
@@ -313,16 +314,33 @@ impl Accounts {
     }
 }
 
-/// 관리자의 계정 관리. 임시 비밀번호는 돌려줄 뿐 어디에도 남기지 않는다.
+/// 관리자의 계정·연결 관리. 임시 비밀번호는 돌려줄 뿐 어디에도 남기지 않는다.
 pub struct Admin {
     accounts: Arc<Accounts>,
     roles: Vec<String>,
+    oauth: Option<Arc<OAuth>>,
 }
 
 impl Admin {
     /// `roles` 는 계정에 줄 수 있는 역할 이름이다.
     pub fn new(accounts: Arc<Accounts>, roles: Vec<String>) -> Self {
-        Self { accounts, roles }
+        Self { accounts, roles, oauth: None }
+    }
+
+    /// 토큰 묶음 관리([`Admin::grants`], [`Admin::revoke_grant`])를 `oauth` 에 맡긴다.
+    pub fn with_oauth(mut self, oauth: Arc<OAuth>) -> Self {
+        self.oauth = Some(oauth);
+        self
+    }
+
+    /// 갱신할 수 있는 토큰 묶음 목록. [`Admin::with_oauth`] 가 없으면 비어 있다.
+    pub fn grants(&self) -> Vec<GrantView> {
+        self.oauth.as_ref().map(|o| o.grants()).unwrap_or_default()
+    }
+
+    /// 고른 묶음과 같은 갱신 사슬의 묶음을 모두 지운다. 없으면 거짓.
+    pub fn revoke_grant(&self, grant_id: &str) -> bool {
+        self.oauth.as_ref().is_some_and(|o| o.revoke_grant(grant_id))
     }
 
     /// 계정을 더하고 임시 비밀번호를 돌려준다. 첫 로그인에서 바꿔야 한다.

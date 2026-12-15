@@ -1,6 +1,7 @@
 //! 어느 axum 앱에나 붙일 수 있는 계정·OAuth 2.1 인증 서버.
 
 pub mod accounts;
+pub mod http;
 pub mod oauth;
 pub mod secret;
 pub mod store;
@@ -8,6 +9,8 @@ pub mod store;
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
+
+pub use http::{client_addr, Gate, Identity};
 
 /// 앱이 인증 서버를 붙일 때 주는 설정.
 #[derive(Debug, Clone)]
@@ -78,8 +81,12 @@ impl Config {
         }
         self.public_url = url.to_string();
 
-        if !self.resource_path.starts_with('/') {
-            bail!("resource_path 는 / 로 시작해야 한다: {:?}", self.resource_path);
+        let path_char = |c: char| c.is_ascii_alphanumeric() || "/-._~".contains(c);
+        if !self.resource_path.starts_with('/') || !self.resource_path.chars().all(path_char) {
+            bail!(
+                "resource_path 는 / 로 시작하고 영문·숫자·`/-._~` 만 쓴다: {:?}",
+                self.resource_path
+            );
         }
         for (role, scopes) in &self.roles {
             for scope in scopes {
@@ -152,6 +159,10 @@ mod tests {
         let mut bad_path = config("https://h.example");
         bad_path.resource_path = "mcp".into();
         assert!(bad_path.validate().is_err());
+
+        let mut odd_path = config("https://h.example");
+        odd_path.resource_path = "/{id}".into();
+        assert!(odd_path.validate().is_err());
 
         let mut bad_role = config("https://h.example");
         bad_role.roles.push(("member".into(), vec!["demo:write".into()]));
