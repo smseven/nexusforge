@@ -678,7 +678,7 @@ impl Engine {
             }
             // 같은 병렬 묶음의 이웃 단계는 함께 돈다(검증 규칙상 모두 읽기 전용 단계다).
             let end = group_end(sop, index);
-            let state = Progress { hooks_ok, worst_attempts, max_retries };
+            let state = StepProgress { hooks_ok, worst_attempts, max_retries };
             let outcomes = if end - index == 1 {
                 vec![self.run_step(run, sop, index, goal, state).await]
             } else {
@@ -720,7 +720,7 @@ impl Engine {
     }
 
     /// 단계 하나를 처음부터 끝까지 진행한다: 건너뛰기 판정, 스킬 로드, 게이트 또는 에이전트 작업, 인수인계, 완료 표시.
-    async fn run_step(&self, run: &Arc<Run>, sop: &Sop, index: usize, goal: &str, state: Progress) -> Result<StepOutcome, String> {
+    async fn run_step(&self, run: &Arc<Run>, sop: &Sop, index: usize, goal: &str, state: StepProgress) -> Result<StepOutcome, String> {
         let step = &sop.steps[index];
         let workspace = run.workspace();
         let role = sop.role(&step.role).ok_or_else(|| format!("역할 '{}' 없음", step.role))?;
@@ -769,6 +769,7 @@ impl Engine {
                     step_id: sid.clone(),
                     role: rid.clone(),
                     summary: step.goal.clone().unwrap_or_else(|| step.title.clone()),
+                    design_previews: step.design_previews.clone(),
                 });
                 let (approved, reason) = tokio::select! {
                     answer = rx => answer.unwrap_or((false, None)),
@@ -832,9 +833,7 @@ impl Engine {
                 let (attempts, hooks_ok, _) =
                     self.agent_step(run, sop, step, role, goal, &loaded, &workspace, state.max_retries).await?;
                 outcome = StepOutcome::Done { attempts, hooks_ok };
-                let (hash, files) = run.checkpoint_hash().map_err(|e| e.to_string())?;
-                let _ = run.snapshot(&sid);
-                run.emit(EventBody::CheckpointSaved { step_id: sid.clone(), role: rid.clone(), hash, files });
+                run.save_checkpoint(&sid, &rid, false).map_err(|e| e.to_string())?;
             }
         }
 
@@ -854,7 +853,7 @@ impl Engine {
     }
 
     /// 완료 조건 검사. 충족하지 못하면 Err.
-    async fn exit_gate(&self, run: &Arc<Run>, step: &Step, rid: &str, goal: &str, workspace: &Path, state: Progress) -> Result<(), String> {
+    async fn exit_gate(&self, run: &Arc<Run>, step: &Step, rid: &str, goal: &str, workspace: &Path, state: StepProgress) -> Result<(), String> {
         let sid = step.id.clone();
         let rid = rid.to_string();
         let max_retries = state.max_retries;
@@ -1116,7 +1115,7 @@ pub const MAX_FINDINGS: usize = 30;
 
 /// 단계 사이에 이어 가는 실행 상태
 #[derive(Clone, Copy)]
-struct Progress {
+struct StepProgress {
     /// 지금까지 끝낸 단계의 수정 후 검증이 모두 통과했는지
     hooks_ok: bool,
     /// 지금까지 가장 많이 자가 수정한 횟수

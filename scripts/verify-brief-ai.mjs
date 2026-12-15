@@ -59,9 +59,16 @@ try {
   await dialog.waitFor({ state: 'hidden' });
   const goal = page.getByLabel('목표', { exact: true });
   assert.equal(await goal.inputValue(), '동네 빵집이 내일 찾아갈 빵을 미리 주문받는 웹 서비스');
+  // 목표 칸 옆의 AI 버튼: 지금 목표를 한 줄 요약으로 삼아 프로젝트 설정을 열고 곧바로 초안을 받는다.
+  await page.locator('button.goal-ai').click();
+  await dialog.waitFor();
+  assert.equal(await dialog.getByLabel('한 줄 요약').inputValue(), '동네 빵집이 내일 찾아갈 빵을 미리 주문받는 웹 서비스');
+  await dialog.getByText('AI 가 초안을 썼습니다').waitFor({ timeout: 300_000 });
+  assert.equal(await convention.inputValue(), '- 변수 이름은 영어로 짓는다', '다시 받아도 직접 고친 칸은 그대로다');
+  await page.keyboard.press('Escape');
   assert.deepEqual(errors, []);
   const acs = prd.match(/AC-\d+/g)?.length ?? 0;
-  console.log(`PASS: AI brief draft (${engine}); one line filled PRD (${prd.length} chars, ${acs} AC ids), stack and architecture, kept the hand-written convention, and the brief became the goal; no browser errors.`);
+  console.log(`PASS: AI brief draft (${engine}); one line filled PRD (${prd.length} chars, ${acs} AC ids), stack and architecture, kept the hand-written convention, and the brief became the goal; the AI button beside the goal opened settings and drafted at once; no browser errors.`);
 } finally {
   await browser?.close();
   server.kill();

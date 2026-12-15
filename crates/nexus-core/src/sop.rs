@@ -52,6 +52,20 @@ pub fn validate(sop: &Sop) -> Result<()> {
         if step.max_rounds.is_some() && step.gate != Some(Gate::Review) {
             bail!("단계 '{}': max_rounds 는 review 게이트에만 적을 수 있습니다", step.id);
         }
+        if !step.design_previews.is_empty() && step.gate != Some(Gate::Approval) {
+            bail!("단계 '{}': design_previews 는 approval 게이트에만 적을 수 있습니다", step.id);
+        }
+        for preview in &step.design_previews {
+            let path = preview.path.replace('\\', "/");
+            if preview.title.trim().is_empty()
+                || path.starts_with('/')
+                || path.contains(':')
+                || path.split('/').any(|p| p.is_empty() || p == ".." || p == ".")
+                || !path.to_ascii_lowercase().ends_with(".html")
+            {
+                bail!("단계 '{}': 시안에는 제목과 작업 폴더 안의 HTML 상대 경로가 필요합니다", step.id);
+            }
+        }
         // 승인과 완료 조건은 사람이 빼거나 조건으로 건너뛸 수 없다.
         if (step.optional || step.when.is_some()) && matches!(step.gate, Some(Gate::Approval | Gate::Exit)) {
             bail!("단계 '{}': 승인·완료 게이트는 optional 이나 when 으로 건너뛸 수 없습니다", step.id);
@@ -189,6 +203,21 @@ steps:
 
     fn sop(steps: &str) -> Result<Sop> {
         parse_sop(&format!("{BASE}{steps}"))
+    }
+
+    #[test]
+    fn design_previews_are_optional_and_only_local_html_at_approval() {
+        let old = sop("  - { id: a, role: human, title: 승인, gate: approval }\n").unwrap();
+        assert!(!serde_json::to_value(&old.steps[0]).unwrap().as_object().unwrap().contains_key("design_previews"));
+        let with_preview = sop("  - { id: a, role: human, title: 승인, gate: approval, design_previews: [{ title: 메인, path: docs/design/main.html }] }\n").unwrap();
+        assert_eq!(with_preview.steps[0].design_previews[0].path, "docs/design/main.html");
+        for path in ["../main.html", "/main.html", "C:/main.html", "https://example.com/main.html", "main.js"] {
+            assert!(sop(&format!("  - {{ id: a, role: human, title: 승인, gate: approval, design_previews: [{{ title: 메인, path: '{path}' }}] }}\n")).is_err());
+        }
+        assert!(sop("  - { id: a, role: dev, title: 구현, design_previews: [{ title: 메인, path: main.html }] }\n").is_err());
+        let old_event = serde_json::json!({"type": "approval.requested", "stepId": "a", "role": "human", "summary": "검토"});
+        let event: crate::model::EventBody = serde_json::from_value(old_event.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), old_event);
     }
 
     #[test]

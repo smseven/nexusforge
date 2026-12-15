@@ -18,6 +18,7 @@ export function ApprovalCard({
   onReason,
   onApprove,
   onOpen,
+  onReview,
 }: {
   runId: string;
   approval: { stepId: string; summary: string };
@@ -25,6 +26,7 @@ export function ApprovalCard({
   onReason: (text: string) => void;
   onApprove: (approved: boolean) => void;
   onOpen: (path: string) => void;
+  onReview?: () => void;
 }) {
   const [review, setReview] = useState<ApprovalReview | null>(null);
   const [showDiff, setShowDiff] = useState(true);
@@ -49,6 +51,7 @@ export function ApprovalCard({
     <div className="approval">
       <b>승인이 필요합니다</b>
       <span>{approval.summary}</span>
+      {onReview && <button className="btn" onClick={onReview}>시안 보기</button>}
       {review && review.files.length > 0 && (
         <div className="approval-files" aria-label="검토할 산출물">
           {[...named, ...written].map((f) => (

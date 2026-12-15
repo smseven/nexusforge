@@ -83,6 +83,13 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// 승인자가 볼 정적 HTML 시안. 내용은 이벤트에 싣지 않고 기존 파일 조회 경로로 읽는다.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesignPreview {
+    pub title: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Step {
     pub id: String,
@@ -97,6 +104,9 @@ pub struct Step {
     pub verify: Option<String>,
     #[serde(default)]
     pub gate: Option<Gate>,
+    /// 승인 화면에 표시할 시안. 경로와 이름은 SOP 파일에서 정한다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub design_previews: Vec<DesignPreview>,
     /// 이 게이트에서 반려되거나 완료 조건을 못 채웠을 때 되돌아가 다시 할 단계의 id.
     /// 적지 않으면 바로 앞의 작업 단계(게이트가 아닌 단계)로 돌아간다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,7 +299,13 @@ pub enum EventBody {
     #[serde(rename = "handoff", rename_all = "camelCase")]
     Handoff { step_id: String, from: String, to: String, artifact: String, kind: HandoffKind },
     #[serde(rename = "approval.requested", rename_all = "camelCase")]
-    ApprovalRequested { step_id: String, role: String, summary: String },
+    ApprovalRequested {
+        step_id: String,
+        role: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        design_previews: Vec<DesignPreview>,
+    },
     #[serde(rename = "approval.resolved", rename_all = "camelCase")]
     ApprovalResolved {
         step_id: String,

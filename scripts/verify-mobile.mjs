@@ -79,10 +79,11 @@ try {
   report.events = await stream(runId, async (event, events) => {
     if (event.type === 'approval.requested') {
       const paths = event.stepId === 'approve-design'
-        ? ['docs/requirements.md', 'docs/ux.md', 'docs/architecture.md']
+        ? ['docs/requirements.md', 'docs/ux.md', 'docs/architecture.md', 'docs/design/main.html', 'docs/design/sub.html']
         : ['docs/release.md', 'store/metadata.json', 'docs/privacy.md', 'docs/qa.md'];
       for (const path of paths) report.reviewed[path] = (await readFile(runId, path)).slice(0, 400);
       if (event.stepId === 'approve-design') {
+        assert.deepEqual(event.designPreviews?.map((preview) => preview.path), ['docs/design/main.html', 'docs/design/sub.html']);
         assert(!events.some((e) => e.type === 'step.started' && e.stepId === 'core'), 'no implementation before design approval');
       }
       console.log('Reviewed fixture artifacts:', paths.join(', '));

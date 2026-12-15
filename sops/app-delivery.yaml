@@ -33,13 +33,23 @@ steps:
   - id: ux
     role: designer
     title: 화면과 사용자 흐름 설계
-    goal: docs/ux.md에 화면 구성과 로딩·빈 상태·오류 상태, 접근성 및 인터랙션을 작성하고 승인용 설계를 구체적으로 요약한다.
-    handoff: [{ to: human, artifact: 요구사항 · 아키텍처 · UX 설계 }]
+    goal: >-
+      docs/ux.md에 화면 구성과 로딩·빈 상태·오류 상태, 접근성 및 인터랙션을 작성하고 승인용 설계를 구체적으로 요약한다.
+      승인자가 직접 볼 메인 화면 시안을 docs/design/main.html, 대표 서브 화면(상세·설정 등) 시안을 docs/design/sub.html에 반드시 작성한다.
+      두 시안은 PRD의 실제 문구와 예시 데이터, 지정 design stack의 시각 스타일을 반영하고 같은 디자인 규칙을 쓴다.
+      각 파일은 200 KB 이하의 독립적인 정적 HTML이며 CSS는 파일 안에 넣는다. JavaScript, 외부 폰트·이미지·CSS, 링크 이동, 폼 전송은 쓰지 않는다.
+      아이콘은 인라인 SVG나 CSS로 표현한다. 별도 서버나 패키지는 필요하지 않아야 한다. 서브 화면이 없는 앱이면 메인 화면의 대표 상세 상태를 시안으로 만든다.
+      docs/ux.md에 두 시안의 의도와 화면 간 이동 관계를 설명한다. 시안은 승인용이며 실제 앱 구현을 대신하지 않는다.
+    handoff: [{ to: human, artifact: 요구사항 · 아키텍처 · UX 설계 · 메인과 서브 시안 }]
   - id: approve
     role: human
     title: 설계 검토와 승인
-    goal: 산출물 탭의 docs/requirements.md, docs/architecture.md, docs/ux.md를 검토하세요. 승인하면 구현을 계속하고 반려하면 중단합니다.
+    goal: 설계 시안에서 메인·서브 화면을 보고 산출물 탭의 docs/requirements.md, docs/architecture.md, docs/ux.md를 검토하세요. 승인하면 구현을 계속합니다. 수정이 필요하면 사유를 적어 반려한 뒤 재개하세요.
     gate: approval
+    rework: ux
+    design_previews:
+      - { title: 메인 시안, path: docs/design/main.html }
+      - { title: 서브 시안, path: docs/design/sub.html }
     handoff: [{ to: backend, artifact: 승인된 설계 }]
   - id: backend
     role: backend
@@ -50,7 +60,7 @@ steps:
   - id: frontend
     role: frontend
     title: 화면 구현과 통합
-    goal: docs/ux.md와 API 계약을 읽고 실제 동작하는 앱 화면을 구현한다. 샘플 화면만 만들고 완료했다고 하지 않는다.
+    goal: docs/ux.md, 승인된 docs/design/main.html과 docs/design/sub.html 시안, API 계약을 읽고 실제 동작하는 앱 화면을 구현한다. 승인된 시각 스타일과 구성을 반영한다. 샘플 화면만 만들고 완료했다고 하지 않는다.
     verify: harness
     handoff: [{ to: qa, artifact: 통합 앱 }]
   - id: qa

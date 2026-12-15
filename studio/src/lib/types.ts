@@ -13,6 +13,11 @@ export interface Role {
   access?: 'read' | 'write';
 }
 
+export interface DesignPreview {
+  title: string;
+  path: string;
+}
+
 export interface Step {
   id: string;
   role: string;
@@ -21,6 +26,7 @@ export interface Step {
   skills: string[];
   verify?: string | null;
   gate?: 'approval' | 'exit' | 'review' | null;
+  design_previews?: DesignPreview[];
   /** 게이트에서 반려·미달(리뷰는 P1)이면 되돌아가 다시 할 단계 id. 없으면 바로 앞의 작업 단계 */
   rework?: string | null;
   /** 이 단계에서 엔진과 주고받는 최대 횟수. 없으면 기본값(12) */
@@ -409,7 +415,7 @@ export type RunEventBody =
   | { type: 'selfheal.retry'; stepId: string; role: string; attempt: number; max: number }
   | { type: 'circuit.open'; stepId: string; role: string; attempts: number }
   | { type: 'handoff'; stepId: string; from: string; to: string; artifact: string; kind: HandoffKind }
-  | { type: 'approval.requested'; stepId: string; role: string; summary: string }
+  | { type: 'approval.requested'; stepId: string; role: string; summary: string; designPreviews?: DesignPreview[] }
   | { type: 'approval.resolved'; stepId: string; role: string; approved: boolean; reason?: string | null }
   | { type: 'checkpoint.saved'; stepId: string; role: string; hash: string; files: number; snapshot?: string | null; safety?: boolean }
   | { type: 'checkpoint.restored'; stepId: string; role: string; hash: string; files: number; toSeq: number }

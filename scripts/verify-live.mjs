@@ -79,10 +79,12 @@ try {
     if (event.type === 'approval.requested') {
       // This decision is scoped to this known smoke fixture, never to user projects.
       const { files } = await api(`/api/runs/${runId}/files`);
-      for (const path of ['docs/requirements.md', 'docs/architecture.md', 'docs/ux.md']) {
+      assert.deepEqual(event.designPreviews?.map((preview) => preview.path), ['docs/design/main.html', 'docs/design/sub.html']);
+      for (const path of ['docs/requirements.md', 'docs/architecture.md', 'docs/ux.md', ...event.designPreviews.map((preview) => preview.path)]) {
         assert(files.some((file) => file.path === path), `Missing design artifact: ${path}`);
         const file = await api(`/api/runs/${runId}/file?path=${encodeURIComponent(path)}`);
         assert(file.content.trim().length > 30);
+        assert.equal(file.truncated, false);
         console.log('Reviewed fixture design:', path, file.content.slice(0, 300));
       }
       assert(!events.some((e) => e.type === 'step.started' && e.stepId === 'backend'));

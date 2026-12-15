@@ -1404,7 +1404,7 @@ pub fn build(cfg: AppConfig, notifier: Option<Notifier>) -> (Router, Control) {
     let control = Control(state.clone());
     let router = Router::new()
         .route("/api/bootstrap", get(bootstrap))
-        .route("/api/brief/draft", post(brief_draft))
+        .route("/api/brief/draft/sections", post(brief_draft))
         .route("/api/harness/detect", post(harness_detect))
         .route("/api/repo/inspect", post(repo_inspect))
         .route("/api/folders", post(list_folders))

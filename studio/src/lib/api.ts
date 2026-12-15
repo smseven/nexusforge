@@ -47,6 +47,8 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export const api = {
+  draftBriefSections: (body: { engine: string; model?: string; summary: string; prd: string; stack: string; architecture: string; convention: string; keep: string[] }) =>
+    request<{ sections: { prd: string; stack: string; architecture: string; convention: string }; harness: string | null }>('/api/brief/draft/sections', body),
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
   startRun: (
     sopId: string,

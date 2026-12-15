@@ -1,4 +1,4 @@
-import type { ExitItem, Finding, HandoffKind, InstructionFile, RepoLink, RunEvent, Sop } from './types';
+import type { DesignPreview, ExitItem, Finding, HandoffKind, InstructionFile, RepoLink, RunEvent, Sop } from './types';
 
 export type RoleStatus = 'idle' | 'active' | 'waiting' | 'done' | 'failed';
 export type StepStatus = 'pending' | 'active' | 'done' | 'failed' | 'skipped';
@@ -34,7 +34,7 @@ export interface RunView {
   roles: Record<string, RoleView>;
   steps: Record<string, StepStatus>;
   activeStep: string | null;
-  approval: { stepId: string; role: string; summary: string } | null;
+  approval: { stepId: string; role: string; summary: string; designPreviews: DesignPreview[] } | null;
   exit: { met: boolean; items: ExitItem[] } | null;
   loadedSkills: string[];
   /** 작업 폴더가 기존 저장소에서 온 것이면 그 저장소 */
@@ -224,7 +224,7 @@ export function deriveRun(sop: Sop, all: RunEvent[]): RunView {
         }
         break;
       case 'approval.requested':
-        view.approval = { stepId: e.stepId, role: e.role, summary: e.summary };
+        view.approval = { stepId: e.stepId, role: e.role, summary: e.summary, designPreviews: e.designPreviews ?? [] };
         Object.assign(role(e.role), { status: 'waiting', activity: '승인을 기다리는 중', tone: 'warn' });
         break;
       case 'approval.resolved':

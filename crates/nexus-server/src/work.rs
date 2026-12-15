@@ -122,6 +122,7 @@ pub(super) async fn run_continue(
         let old = RunSnapshot::load(run.dir())?;
         let settings = RunSettings {
             kind: RunKind::Chat,
+            skills: old.settings.skills.clone(),
             engine: Some(req.engine.clone()),
             model,
             harness_name: old.settings.harness_name.clone(),

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { api, ApiError } from '@/lib/api';
 import type { BriefField, BriefFile, BriefTemplate, EngineInfo, HarnessPreset } from '@/lib/types';
@@ -82,6 +82,7 @@ export function ProjectBrief({
   engines,
   defaultEngine,
   folder,
+  autoDraft = false,
   initial,
   restored,
   onApply,
@@ -95,6 +96,7 @@ export function ProjectBrief({
   defaultEngine: string;
   /** 브리프 파일(.nexus-brief.md)을 둘 폴더의 기본값: 연결한 저장소 경로 */
   folder: string;
+  autoDraft?: boolean;
   /** 지금 적용돼 있는 브리프, 또는 지난번에 쓴 것 */
   initial: ProjectBriefValue | null;
   /** `initial` 이 지난번에 쓴 것을 불러온 것인지 */
@@ -120,7 +122,7 @@ export function ProjectBrief({
     setDraftNote(null);
     const keep = value.edited.filter((e): e is BriefField => e !== 'summary');
     try {
-      const out = await api.draftBrief({ engine: draftEngine, summary: value.summary, ...value.fields, keep });
+      const out = await api.draftBriefSections({ engine: draftEngine, summary: value.summary, ...value.fields, keep });
       setValue((v) => {
         const fields = { ...v.fields };
         for (const f of FIELDS) if (!v.edited.includes(f.id)) fields[f.id] = out.sections[f.id];
@@ -242,6 +244,16 @@ export function ProjectBrief({
       fields: { ...v.fields, [field]: compose(field, v.picks) },
       edited: v.edited.filter((e) => e !== field),
     }));
+
+  // 목표 칸 옆의 AI 버튼으로 열었으면 한 번만 곧바로 초안을 받는다.
+  const autoStarted = useRef(false);
+  useEffect(() => {
+    if (autoDraft && !autoStarted.current && draftEngine && value.summary.trim()) {
+      autoStarted.current = true;
+      void draftWithAi();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoDraft]);
 
   const harnessId = pick('language', value.picks.language)?.harness ?? aiHarness;
   const harness = presets.find((p) => p.id === harnessId) ?? null;

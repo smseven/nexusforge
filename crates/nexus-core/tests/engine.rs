@@ -76,6 +76,21 @@ fn blocked_rules(events: &[RunEvent]) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn design_approval_event_carries_sop_references_and_rejection_returns_to_ux() {
+    for id in ["app-delivery", "mobile-app"] {
+        let (run, events) = run_sop(engine(Arc::new(SimulatedProvider::new(root()))), id, &format!("design-{id}"), false).await;
+        let event = events.iter().find(|e| matches!(e.body, EventBody::ApprovalRequested { .. })).unwrap();
+        let value = serde_json::to_value(event).unwrap();
+        assert_eq!(value["designPreviews"][0]["path"], "docs/design/main.html");
+        assert_eq!(value["designPreviews"][1]["path"], "docs/design/sub.html");
+        assert_eq!(run.status(), RunStatus::Failed);
+        let sop = load_sops(&root()).unwrap().into_iter().find(|s| s.id == id).unwrap();
+        let index = run.prepare_resume(&sop).unwrap();
+        assert_eq!(sop.steps[index].id, "ux", "반려 후 UX 시안부터 다시 해야 한다");
+    }
+}
+
+#[tokio::test]
 async fn fullstack_sop_blocks_heals_and_meets_exit_criteria() {
     let (run, events) = run_sop(engine(Arc::new(SimulatedProvider::new(root()))), "fullstack-feature", "full", true).await;
 

@@ -28,7 +28,13 @@ steps:
   - id: ux
     role: designer
     title: 화면과 흐름 설계
-    goal: docs/ux.md에 화면 목록, 탭·스택 이동 구조, 화면별 구성 요소와 상태(로딩·비어 있음·오류·오프라인), 문구, 접근성 라벨, 터치 영역과 글자 크기 기준을 쓴다. 승인자가 읽고 바로 판단할 수 있게 맨 위에 다섯 줄 요약을 둔다.
+    goal: >-
+      docs/ux.md에 화면 목록, 탭·스택 이동 구조, 화면별 구성 요소와 상태(로딩·비어 있음·오류·오프라인), 문구, 접근성 라벨, 터치 영역과 글자 크기 기준을 쓴다. 승인자가 읽고 바로 판단할 수 있게 맨 위에 다섯 줄 요약을 둔다.
+      승인자가 직접 볼 메인 화면 시안을 docs/design/main.html, 대표 서브 화면(상세·설정 등) 시안을 docs/design/sub.html에 반드시 작성한다.
+      두 시안은 PRD의 실제 문구와 예시 데이터, 같은 디자인 규칙을 반영하고 모바일 폭에서 볼 수 있게 만든다.
+      각 파일은 200 KB 이하의 독립적인 정적 HTML이며 CSS는 파일 안에 넣는다. JavaScript, 외부 폰트·이미지·CSS, 링크 이동, 폼 전송은 쓰지 않는다.
+      아이콘은 인라인 SVG나 CSS로 표현한다. 서브 화면이 없는 앱이면 메인 화면의 대표 상세 상태를 시안으로 만든다.
+      docs/ux.md에 두 시안의 의도와 이동 관계를 설명한다. HTML은 승인용이며 실제 Expo 화면 구현을 대신하지 않는다.
     skills: [expo-react-native]
     handoff: [{ to: architect, artifact: 화면 설계 }]
   - id: architecture
@@ -40,8 +46,12 @@ steps:
   - id: approve-design
     role: human
     title: 설계 승인
-    goal: 산출물 탭에서 docs/requirements.md, docs/ux.md, docs/architecture.md를 확인하세요. 승인하면 구현을 시작하고, 반려하면 여기서 멈춥니다.
+    goal: 설계 시안에서 메인·서브 화면을 보고 산출물 탭에서 docs/requirements.md, docs/ux.md, docs/architecture.md를 확인하세요. 승인하면 구현을 시작합니다. 수정이 필요하면 사유를 적어 반려한 뒤 재개하세요.
     gate: approval
+    rework: ux
+    design_previews:
+      - { title: 메인 시안, path: docs/design/main.html }
+      - { title: 서브 시안, path: docs/design/sub.html }
     handoff: [{ to: mobile, artifact: 승인된 설계 }]
   - id: core
     role: mobile
@@ -54,7 +64,7 @@ steps:
     role: mobile
     max_iterations: 24
     title: 화면 구현과 연결
-    goal: 파일은 한 번에 3개 이하로 나눠 쓴다. docs/ux.md의 모든 화면을 app/과 src/ui/에 구현하고 로직과 연결한다. 화면별 상태와 접근성 라벨을 빠짐없이 넣는다. 화면에 넣을 계산이 생기면 로직으로 옮기고 테스트한다. 구현한 화면과 아직 못 한 것을 요약한다.
+    goal: 파일은 한 번에 3개 이하로 나눠 쓴다. docs/ux.md의 모든 화면을 app/과 src/ui/에 구현하고 로직과 연결한다. 승인된 docs/design/main.html과 docs/design/sub.html의 시각 스타일과 구성을 반영한다. 화면별 상태와 접근성 라벨을 빠짐없이 넣는다. 화면에 넣을 계산이 생기면 로직으로 옮기고 테스트한다. 구현한 화면과 아직 못 한 것을 요약한다.
     skills: [expo-react-native]
     verify: harness
     handoff: [{ to: qa, artifact: 동작하는 앱 }]

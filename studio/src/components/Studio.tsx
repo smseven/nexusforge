@@ -24,7 +24,9 @@ import { History } from './History';
 import { Insights } from './Insights';
 import { Memory } from './Memory';
 import { Preview } from './Preview';
-import { ProjectBrief, assembleBrief, loadDraft, saveDraft, type ProjectBriefValue } from './ProjectBrief';
+import { DesignReview } from './DesignReview';
+import { FlowBadge } from './FlowBadge';
+import { ProjectBrief, assembleBrief, emptyBrief, loadDraft, saveDraft, type ProjectBriefValue } from './ProjectBrief';
 import { ThemeToggle } from './ThemeToggle';
 import { FolderIcon, ReferenceBadge, ReferenceField, loadReferencePath, saveReferencePath, useReferenceCheck } from './ReferenceField';
 import { Timeline } from './Timeline';
@@ -55,6 +57,7 @@ interface SavedSession {
 
 /** 여러 줄 글의 첫 줄 */
 const firstLine = (text: string) => text.split('\n')[0].trimEnd();
+
 
 const SESSION_KEY = 'nexusforge.session';
 const ARCHIVED_NOTE = '끝나지 않고 중단됨';
@@ -181,7 +184,7 @@ export function Studio() {
   const [mode, setMode] = useState<Mode>('chat');
   const [tab, setTab] = useState<Tab>('chat');
   // 왼쪽 영역: 역할 그래프 또는 개발 중인 앱의 미리보기
-  const [canvasTab, setCanvasTab] = useState<'graph' | 'preview'>('graph');
+  const [canvasTab, setCanvasTab] = useState<'graph' | 'preview' | 'design'>('graph');
   const [selected, setSelected] = useState<string | null>(null);
   const [applied, setApplied] = useState<AppliedHarness | null>(null);
   const [generatorOpen, setGeneratorOpen] = useState(false);
@@ -203,6 +206,11 @@ export function Studio() {
   // 프로젝트 설정에서 작성한 브리프. 적용하면 SOP 의 목표와 대화의 프로젝트 브리프가 된다.
   const [brief, setBrief] = useState<ProjectBriefValue | null>(null);
   const [briefOpen, setBriefOpen] = useState(false);
+  // 목표 칸 옆의 AI 버튼으로 열었을 때: 그 줄을 한 줄 요약으로 넣고 곧바로 AI 초안을 받는다.
+  const [briefAuto, setBriefAuto] = useState<string | null>(null);
+  useEffect(() => {
+    if (!briefOpen) setBriefAuto(null);
+  }, [briefOpen]);
   // 적어 둔 저장소 경로를 시작 전에 확인한 결과
   const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
   // 커밋하지 않은 변경을 두고 떠나려 할 때, 사용자가 확인할 때까지 미뤄 둔 동작
@@ -530,6 +538,15 @@ export function Studio() {
     }
     return view;
   }, [sop, events, archived]);
+  const designStep = run?.approval?.designPreviews.length ? run.approval.stepId : null;
+  useEffect(() => {
+    if (designStep) {
+      setCanvasTab('design');
+      setTab('timeline');
+    } else {
+      setCanvasTab((current) => current === 'design' ? 'graph' : current);
+    }
+  }, [designStep, openRunId]);
   const usedEdges = useMemo(() => {
     const set = new Set<string>();
     for (const e of events) if (e.type === 'handoff') set.add(edgeId(e.from, e.to, e.kind));
@@ -1128,6 +1145,7 @@ export function Studio() {
               : 'PRD, design stack, 아키텍처, 코딩 규칙을 업종·아키텍처·언어 템플릿으로 작성합니다.'
           }
         >
+          {!isChat && !running && <FlowBadge n={3} inline />}
           <span>프로젝트 설정</span>
           {brief && <small>{brief.summary}</small>}
         </button>
@@ -1137,6 +1155,7 @@ export function Studio() {
           disabled={locked}
           title={isChat && chat ? '하네스는 대화를 시작할 때 정해집니다. 바꾸려면 새 대화를 시작하세요.' : undefined}
         >
+          {!isChat && !running && <FlowBadge n={5} inline />}
           <span>하네스 생성기</span>
           {applied && <small>{applied.label}</small>}
         </button>
@@ -1210,6 +1229,7 @@ export function Studio() {
           </>
         ) : (
           <>
+            {!running && <FlowBadge n={2} />}
             <div className="engine-group">
             <select
               className="select"
@@ -1239,6 +1259,7 @@ export function Studio() {
               'SOP AI 모델 선택',
             )}
             </div>
+            {!running && <FlowBadge n={1} />}
             <select
               className="select"
               value={sopId}
@@ -1257,6 +1278,7 @@ export function Studio() {
                   </option>
                 ))}
             </select>
+            {!running && <FlowBadge n={3} />}
             <input
               className="goal"
               value={brief ? brief.summary : firstLine(goal)}
@@ -1269,6 +1291,20 @@ export function Studio() {
               title={brief ? '프로젝트 설정에서 작성한 브리프가 목표로 전달됩니다. 눌러서 고칩니다.' : undefined}
               aria-label="목표"
             />
+            <button
+              type="button"
+              className="btn goal-ai"
+              onClick={() => {
+                setBriefAuto(brief ? brief.summary : firstLine(goal).trim());
+                setBriefOpen(true);
+              }}
+              disabled={running || !(brief ? brief.summary : goal).trim() || !boot.engines.some((e) => e.available)}
+              title="이 한 줄을 한 줄 요약으로 삼아, AI 가 PRD·스택·구조·코딩 규칙 초안을 씁니다. 프로젝트 설정에서 확인하고 고친 뒤 적용합니다."
+              aria-label="AI 로 나머지 채우기"
+            >
+              ✦ AI
+            </button>
+            {!running && <FlowBadge n={4} />}
             {repoInput}
             {referenceInput}
             <input
@@ -1329,6 +1365,7 @@ export function Studio() {
                       : undefined
               }
             >
+              {!running && <FlowBadge n={6} inline />}
               {running ? '실행 중…' : events.length > 0 ? '새로 실행' : '실행'}
             </button>
           </>
@@ -1430,8 +1467,14 @@ export function Studio() {
             <button role="tab" aria-selected={canvasTab === 'preview'} className={canvasTab === 'preview' ? 'is-on' : ''} onClick={() => setCanvasTab('preview')}>
               미리보기
             </button>
+            {designStep && <button role="tab" aria-selected={canvasTab === 'design'} className={canvasTab === 'design' ? 'is-on' : ''} onClick={() => setCanvasTab('design')}>
+              설계 시안
+            </button>}
           </nav>
           {canvasTab === 'preview' && <Preview runId={activeRunId} version={fileVersion} />}
+          {canvasTab === 'design' && activeRunId && run.approval && designStep && (
+            <DesignReview key={`${activeRunId}:${designStep}`} runId={activeRunId} previews={run.approval.designPreviews} version={fileVersion} />
+          )}
           <Graph
             key={sop.id}
             sop={sop}
@@ -1441,6 +1484,7 @@ export function Studio() {
             selected={selected}
             onSelect={setSelected}
             onApprove={approve}
+            onReview={designStep ? () => { setCanvasTab('design'); setTab('timeline'); } : undefined}
           />
           <div className="legend">
             <span><i className="lg-artifact" />{isChat ? '지시 · 응답' : '산출물 전달'}</span>
@@ -1514,6 +1558,7 @@ export function Studio() {
           <nav className="tabs" role="tablist" aria-label="실행 정보">
             {tabs.map((t) => (
               <button key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? 'is-on' : ''} onClick={() => setTab(t.id)}>
+                {t.id === 'changes' && !isChat && <FlowBadge n={8} inline />}
                 {t.label}
                 {t.count !== undefined && <small>{t.count}</small>}
               </button>
@@ -1562,6 +1607,7 @@ export function Studio() {
                 <ApprovalCard
                   runId={runId}
                   approval={run.approval}
+                  onReview={designStep ? () => setCanvasTab('design') : undefined}
                   reason={rejectReason}
                   onReason={setRejectReason}
                   onApprove={(ok) => approve(ok)}
@@ -1668,11 +1714,15 @@ export function Studio() {
           engines={boot.engines}
           defaultEngine={isChat ? engineId : sopEngine || engineId}
           folder={repoPath}
-          initial={brief ?? loadDraft()}
+          initial={briefAuto !== null && !brief ? { ...emptyBrief(), summary: briefAuto, edited: ['summary'] } : (brief ?? loadDraft())}
+          autoDraft={briefAuto !== null}
           restored={brief === null && loadDraft() !== null}
           onApply={applyBrief}
           onClear={brief ? clearBrief : undefined}
-          onClose={() => setBriefOpen(false)}
+          onClose={() => {
+            setBriefOpen(false);
+            setBriefAuto(null);
+          }}
         />
       )}
       {generatorOpen && (

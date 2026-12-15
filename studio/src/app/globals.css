@@ -3103,6 +3103,45 @@ select:focus-visible,
   outline-offset: 1px;
 }
 
+.design-review {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 64px 18px 18px;
+  background: var(--bg);
+  overflow: auto;
+}
+.design-review-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.design-review-head p {
+  margin: 6px 0 0;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.design-review-head > .btn { flex-shrink: 0; }
+.design-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+.design-path { color: var(--text-2); font-size: 11px; overflow-wrap: anywhere; }
+.design-stage {
+  flex: 1;
+  min-height: 360px;
+  display: flex;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+.design-frame { border: 0; width: 100%; height: 100%; min-height: 360px; background: white; }
+.design-mobile .design-frame { max-width: 390px; }
+
 .preview {
   position: absolute;
   inset: 0;
@@ -3233,4 +3272,58 @@ select:focus-visible,
 }
 .brief-ai small {
   flex-basis: 100%;
+}
+
+.goal-ai {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* ---------- SOP 실행 순서 뱃지 ---------- */
+/* 폭이 없는 표식: 줄 간격만 상쇄하고, 번호는 바로 뒤 컨트롤의 왼쪽 위 모서리에 겹친다. */
+.flow-badge {
+  position: relative;
+  flex: none;
+  align-self: flex-start;
+  width: 0;
+  height: 0;
+  margin-right: -10px;
+  font-style: normal;
+  z-index: 3;
+  pointer-events: auto;
+}
+.flow-badge::after {
+  content: attr(data-n);
+  position: absolute;
+  top: -7px;
+  left: -5px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  background: var(--ember);
+  color: var(--on-accent);
+  box-shadow: 0 0 0 2px var(--bg, #111);
+}
+.flow-badge.is-optional::after {
+  background: var(--bg, #111);
+  color: var(--ember);
+  outline: 1px dashed var(--ember);
+}
+/* 버튼 안에 넣는 뱃지도 버튼의 왼쪽 위 모서리에 겹친다. */
+.btn:has(> .flow-badge.is-inline) {
+  position: relative;
+}
+.flow-badge.is-inline {
+  position: absolute;
+  top: 0;
+  left: 0;
+  margin: 0;
+}.btn-primary .flow-badge::after {
+  background: var(--on-accent);
+  color: var(--ember);
 }

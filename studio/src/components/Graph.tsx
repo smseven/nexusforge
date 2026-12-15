@@ -20,6 +20,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 
 import { sopEdges, type RoleView, type RunView } from '@/lib/runState';
 import type { HandoffKind, Role, RoleKind, Sop } from '@/lib/types';
+import { FlowBadge } from './FlowBadge';
 
 export interface Pulse {
   id: number;
@@ -33,6 +34,7 @@ type RoleNodeData = {
   view: RoleView;
   stepIndex: number[];
   onApprove?: (approved: boolean, reason?: string) => void;
+  onReview?: () => void;
 };
 type RoleNode = Node<RoleNodeData, 'role'>;
 type HandoffEdgeData = { kind: HandoffKind; labels: string[]; pulses: Pulse[]; paired: boolean; live: boolean };
@@ -85,7 +87,7 @@ function KindIcon({ kind }: { kind: RoleKind }) {
 }
 
 const RoleNodeView = memo(function RoleNodeView({ data, selected }: NodeProps<RoleNode>) {
-  const { role, view, stepIndex, onApprove } = data;
+  const { role, view, stepIndex, onApprove, onReview } = data;
   const [rejecting, setRejecting] = useState(false);
   const [reason, setReason] = useState('');
   useEffect(() => {
@@ -155,6 +157,7 @@ const RoleNodeView = memo(function RoleNodeView({ data, selected }: NodeProps<Ro
           </div>
         ) : (
           <div className="node-approve nodrag">
+            {onReview && <button className="btn" onClick={(e) => { e.stopPropagation(); onReview(); }}>시안 보기</button>}
             <button
               className="btn btn-primary"
               onClick={(e) => {
@@ -162,6 +165,7 @@ const RoleNodeView = memo(function RoleNodeView({ data, selected }: NodeProps<Ro
                 onApprove(true);
               }}
             >
+              <FlowBadge n={7} inline />
               승인
             </button>
             <button
@@ -311,6 +315,7 @@ export function Graph({
   selected,
   onSelect,
   onApprove,
+  onReview,
 }: {
   sop: Sop;
   run: RunView;
@@ -319,6 +324,7 @@ export function Graph({
   selected: string | null;
   onSelect: (roleId: string | null) => void;
   onApprove: (approved: boolean, reason?: string) => void;
+  onReview?: () => void;
 }) {
   const [nodes, setNodes, onNodesChange] = useNodesState<RoleNode>([]);
 
@@ -351,9 +357,10 @@ export function Graph({
           view: run.roles[n.id] ?? n.data.view,
           stepIndex: stepIndex[n.id] ?? [],
           onApprove: run.approval?.role === n.id ? onApprove : undefined,
+          onReview: run.approval?.role === n.id ? onReview : undefined,
         },
       })),
-    [nodes, run, selected, stepIndex, onApprove],
+    [nodes, run, selected, stepIndex, onApprove, onReview],
   );
 
   const edges = useMemo<HandoffEdge[]>(() => {
