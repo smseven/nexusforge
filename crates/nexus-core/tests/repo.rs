@@ -404,6 +404,48 @@ fn push_to_a_missing_remote_fails_fast_and_keeps_the_commit() {
 }
 
 #[test]
+fn push_failure_does_not_show_the_remote_address() {
+    let (source, _origin, link, workspace) = linked("push-hidden");
+    commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+    let gone = temp("push-hidden-gone").join("missing-origin");
+    let gone_url = gone.to_string_lossy().replace('\\', "/");
+    git(&source, &["remote", "set-url", "origin", &gone_url]);
+    let err = link.push_result("origin").unwrap_err().to_string();
+    assert!(err.contains("origin") && err.contains("올리지 못했습니다"), "{err}");
+    assert!(!err.contains(&gone_url) && !err.contains(&*gone.to_string_lossy()), "주소(이 PC 의 경로)를 싣지 않는다: {err}");
+    assert!(!err.contains("missing-origin"), "{err}");
+}
+
+#[test]
+fn push_goes_to_the_push_url_and_never_runs_ext_remotes() {
+    let (source, origin, link, workspace) = linked("push-url");
+    let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+    // 올리는 주소(pushurl)가 따로 있으면 그리로 보낸다.
+    let mirror = temp("push-url-mirror");
+    git(&mirror, &["init", "-q", "--bare"]);
+    git(&source, &["remote", "set-url", "--push", "origin", &mirror.to_string_lossy().replace('\\', "/")]);
+    link.push_result("origin").unwrap();
+    assert_eq!(git(&mirror, &["rev-parse", &link.branch]), commit);
+    assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)", "refs/heads/nexus"]), "");
+
+    // `ext::` 원격은 명령을 실행하므로 쓰지 않는다.
+    let marker = source.join("ext-ran");
+    let marker_path = marker.to_string_lossy().replace('\\', "/");
+    git(&source, &["remote", "add", "ext", &format!("ext::sh -c touch% {marker_path}")]);
+    assert!(link.push_result("ext").is_err());
+    assert!(!marker.exists(), "ext 원격의 명령을 실행하면 안 된다");
+
+    // 비교 주소는 올리는 주소로 만들고 자격 증명을 싣지 않는다.
+    git(&source, &["remote", "add", "gh", "https://gitlab.example.com/fetch/only.git"]);
+    git(&source, &["remote", "set-url", "--push", "gh", "https://user:tok-secret@github.com/o/r.git"]);
+    let url = link.compare_url_for("gh").unwrap();
+    assert_eq!(url, format!("https://github.com/o/r/compare/main...{}", link.branch));
+    assert_eq!(link.compare_url_for("origin"), None, "로컬 경로 remote 는 비교 주소가 없다");
+    assert_eq!(link.compare_url_for("nope"), None);
+    assert_eq!(link.compare_url_for("-x"), None);
+}
+
+#[test]
 fn push_that_hangs_is_stopped_at_the_limit() {
     let (source, _origin, link, workspace) = linked("push-hang");
     let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");

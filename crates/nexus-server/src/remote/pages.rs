@@ -1,5 +1,5 @@
 //! 원격 승인 페이지(`/approve/{id}`). 그 실행을 시작한 팀원이 브라우저에서 승인하거나 반려하고, 반려로 끝난 실행을
-//! 다시 시킨다.
+//! 다시 시킨다. 올리기 페이지(`/publish/{id}`, `publish.rs`)도 여기의 경로와 도우미를 같이 쓴다.
 //!
 //! 쿠키 세션(`authgate::Session`)과 CSRF 토큰만 받는다. bearer 토큰으로는 세션이 만들어지지 않으므로 에이전트는 이
 //! 페이지에 닿지 못한다. 페이지는 authgate 의 틀(`Gate::page`)로 그려 CSP 와 보안 헤더가 authgate 의 것 그대로다.
@@ -25,7 +25,7 @@ use nexus_core::snapshot::RunSnapshot;
 use serde::Deserialize;
 
 use super::read::{harness_of, hide_source, is_simulated, CONTENT_LIMIT};
-use super::{account_actor, remote_run, scrub, summary};
+use super::{account_actor, publish, remote_run, scrub, summary};
 use crate::{answer_approval, begin_resume, ApiError, Shared, REASON_LIMIT};
 
 /// 페이지에 보여 주는 최근 기록 줄 수
@@ -35,9 +35,9 @@ const SETTLE: Duration = Duration::from_secs(5);
 
 /// 페이지 핸들러의 상태. `Session` 추출기는 `Gate` 를 상태에서 꺼낸다.
 #[derive(Clone)]
-struct Pages {
-    state: Shared,
-    gate: Gate,
+pub(super) struct Pages {
+    pub(super) state: Shared,
+    pub(super) gate: Gate,
 }
 
 impl FromRef<Pages> for Gate {
@@ -46,11 +46,13 @@ impl FromRef<Pages> for Gate {
     }
 }
 
-/// 승인 페이지 경로. 공개 라우터가 `host_guard` 를 씌우기 전에 합친다. `Gate::protect`(bearer) 아래에 두지 않는다.
+/// 승인·올리기 페이지 경로. 공개 라우터가 `host_guard` 를 씌우기 전에 합친다. `Gate::protect`(bearer) 아래에 두지 않는다.
 pub(crate) fn router(state: Shared, gate: Gate) -> Router {
     Router::new()
         .route("/approve/{id}", get(page).post(answer))
         .route("/approve/{id}/rework", post(rework))
+        .route("/publish/{id}", get(publish::page).post(publish::publish))
+        .route("/publish/{id}/push", post(publish::push))
         .with_state(Pages { state, gate })
 }
 
@@ -70,40 +72,45 @@ struct ReworkForm {
     csrf: String,
 }
 
-fn message(gate: &Gate, status: StatusCode, title: &str, text: &str) -> Response {
+pub(super) fn message(gate: &Gate, status: StatusCode, title: &str, text: &str) -> Response {
     let mut response = gate.page(title, &format!("<p>{}</p>", escape(text)));
     *response.status_mut() = status;
     response
 }
 
-fn bad_request(gate: &Gate) -> Response {
+pub(super) fn bad_request(gate: &Gate) -> Response {
     message(gate, StatusCode::BAD_REQUEST, "잘못된 요청", "요청을 읽지 못했습니다. 페이지를 새로 열고 다시 시도하세요.")
 }
 
-fn csrf_failed(gate: &Gate) -> Response {
+pub(super) fn csrf_failed(gate: &Gate) -> Response {
     let text = "보안 확인에 실패했습니다. 페이지를 새로 열고 다시 시도하세요.";
     message(gate, StatusCode::FORBIDDEN, "요청을 받을 수 없습니다", text)
 }
 
 /// 로컬 API 와 같은 검사의 거절을 페이지로. 이유에 섞인 이 PC 의 경로는 지운다.
-fn refused(pages: &Pages, run: &Run, (status, body): ApiError) -> Response {
+pub(super) fn refused(pages: &Pages, run: &Run, (status, body): ApiError) -> Response {
     let text = body.0["error"].as_str().unwrap_or("요청을 처리하지 못했습니다").to_string();
     let text = hide_source(scrub(&pages.state, text), run);
     message(&pages.gate, status, "요청을 받을 수 없습니다", &text)
 }
 
 /// 원격으로 시작했고 이 세션의 계정이 시작한 실행. 로컬에서 시작한 실행과 없는 실행은 404, 다른 팀원의 실행은 403.
-fn owned(pages: &Pages, id: &str, session: &Session) -> Result<Arc<Run>, Response> {
+pub(super) fn owned(pages: &Pages, id: &str, session: &Session) -> Result<Arc<Run>, Response> {
     let gate = &pages.gate;
     let Ok((run, by)) = remote_run(&pages.state, id) else {
         let text = "실행을 찾을 수 없습니다. 원격으로 시작한 실행만 이 페이지에서 볼 수 있습니다.";
         return Err(message(gate, StatusCode::NOT_FOUND, "찾을 수 없습니다", text));
     };
     if by.account_id != session.account.id {
-        let text = "이 실행을 시작한 사람만 승인 페이지를 열고 답할 수 있습니다.";
+        let text = "이 실행을 시작한 사람만 이 페이지를 열고 답할 수 있습니다.";
         return Err(message(gate, StatusCode::FORBIDDEN, "볼 수 없습니다", text));
     }
     Ok(run)
+}
+
+/// 화면에 넣을 값: 이 PC 의 경로를 지운 뒤 이스케이프한다.
+pub(super) fn clean(state: &Shared, run: &Run, text: &str) -> String {
+    escape(&hide_source(scrub(state, text.to_string()), run))
 }
 
 fn back_to(run: &Run) -> Response {
@@ -212,7 +219,7 @@ fn last_rejection(events: &[RunEvent], step: &str) -> Option<String> {
     })?
 }
 
-fn status_label(status: &str) -> &'static str {
+pub(super) fn status_label(status: &str) -> &'static str {
     match status {
         "running" => "진행 중",
         "waiting_approval" => "승인 대기",
@@ -237,7 +244,7 @@ fn preview_source(run: &Run, preview: &DesignPreview) -> Result<(String, bool), 
 /// 페이지 본문. 승인을 기다리면 단계, 검토 자료, 시안 원본, 승인·반려 폼을, 아니면 지금 상태를 보여 준다.
 async fn render(pages: &Pages, run: &Arc<Run>, session: &Session) -> String {
     let state = &pages.state;
-    let clean = |text: &str| escape(&hide_source(scrub(state, text.to_string()), run));
+    let clean = |text: &str| clean(state, run, text);
     let id = escape(&run.id);
     let csrf = format!(r#"<input type="hidden" name="csrf" value="{}">"#, escape(&session.csrf));
     let events = run.events();

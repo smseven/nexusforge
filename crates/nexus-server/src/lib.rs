@@ -1149,15 +1149,31 @@ async fn run_commit(
     Json(req): Json<CommitRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let run = find_run(&state, &id)?;
-    let link = repo_of(&run)?;
-    if run_busy(&state, &run) {
+    let done = commit_reviewed(&state, &run, req.message, req.tree, req.secrets_reviewed, None).await?;
+    Ok(Json(json!(done)))
+}
+
+/// 사람이 확인한 변경(`tree`)을 커밋하고 `repo.committed` 를 남긴다. 로컬 커밋 화면과 원격 올리기 페이지가 함께 쓴다.
+/// 에이전트가 일하는 중이면 409. 확인한 뒤 바뀐 변경과 확인 표시 없는 시크릿 경고는 `RepoLink::commit_as` 가 거절한다.
+/// `by` 가 있으면(원격 팀원) 커밋의 작성자를 그 팀원으로 적고 이벤트에 남긴다.
+pub(crate) async fn commit_reviewed(
+    state: &Shared,
+    run: &Run,
+    message: String,
+    tree: String,
+    secrets_reviewed: bool,
+    by: Option<(repo::Author, Actor)>,
+) -> Result<repo::Committed, ApiError> {
+    let link = repo_of(run)?;
+    if run_busy(state, run) {
         return Err(api_error(StatusCode::CONFLICT, "에이전트가 아직 작업 중입니다. 끝난 뒤에 커밋하세요"));
     }
     let workspace = run.workspace();
-    let message = req.message.trim().to_string();
+    let message = message.trim().to_string();
+    let (author, actor) = by.unzip();
     let done = {
         let message = message.clone();
-        tokio::task::spawn_blocking(move || link.commit(&workspace, &message, &req.tree, req.secrets_reviewed))
+        tokio::task::spawn_blocking(move || link.commit_as(&workspace, &message, &tree, secrets_reviewed, author.as_ref()))
             .await
             .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
             .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?
@@ -1168,9 +1184,9 @@ async fn run_commit(
         files: done.files,
         message,
         secrets: done.secrets,
-        by: None,
+        by: actor,
     });
-    Ok(Json(json!(done)))
+    Ok(done)
 }
 
 #[derive(Deserialize, Default)]

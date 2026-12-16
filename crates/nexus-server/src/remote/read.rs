@@ -67,7 +67,7 @@ fn first_line(text: &str, max: usize) -> String {
 }
 
 /// 바이트 한도에서 글자 경계에 맞춰 자른다. 잘랐으면 true.
-fn cut(text: &mut String, limit: usize) -> bool {
+pub(crate) fn cut(text: &mut String, limit: usize) -> bool {
     if text.len() <= limit {
         return false;
     }
@@ -228,17 +228,30 @@ pub(crate) fn is_simulated(run: &Run) -> bool {
     RunSnapshot::load(run.dir()).is_ok_and(|snapshot| snapshot.settings.kind == RunKind::Sop && snapshot.settings.engine.is_none())
 }
 
-/// 결과를 올릴 수 있는 프로젝트(`push_remote` 가 있는 것)의 저장소를 연결한 실행이면 올리기 페이지 주소.
-fn publish_url(state: &Shared, run: &Run) -> Option<String> {
+/// 실행이 연결한 저장소가 `remote.toml` 의 프로젝트이고 그 프로젝트에 `push_remote` 가 있으면 그 remote 이름.
+/// 요청마다 `remote.toml` 을 다시 읽는다. remote 는 이 파일에서만 정하고 요청에서 받지 않는다.
+pub(crate) fn push_remote_of(state: &Shared, run: &Run) -> Option<String> {
     let link = run.repo()?;
     let source = std::fs::canonicalize(&link.source).ok()?;
     let projects = nexus_core::remote::projects(&state.cfg.root).ok()?;
-    let pushable = projects
-        .iter()
-        .filter(|project| project.push_remote.is_some())
-        .any(|project| std::fs::canonicalize(&project.repo_path).is_ok_and(|path| path == source));
+    projects
+        .into_iter()
+        .filter(|project| std::fs::canonicalize(&project.repo_path).is_ok_and(|path| path == source))
+        .find_map(|project| project.push_remote)
+}
+
+/// 결과를 올릴 수 있는 프로젝트(`push_remote` 가 있는 것)의 저장소를 연결한 실행이면 올리기 페이지 주소.
+fn publish_url(state: &Shared, run: &Run) -> Option<String> {
     let url = public_url(state)?;
-    pushable.then(|| format!("{url}/publish/{}", run.id))
+    push_remote_of(state, run).map(|_| format!("{url}/publish/{}", run.id))
+}
+
+/// 이 실행에서 마지막으로 올린 결과(`repo.pushed`)의 (remote, 브랜치)
+pub(crate) fn last_push(run: &Run) -> Option<(String, String)> {
+    run.events().into_iter().rev().find_map(|event| match event.body {
+        nexus_core::model::EventBody::RepoPushed { remote, branch, .. } => Some((remote, branch)),
+        _ => None,
+    })
 }
 
 pub(crate) async fn list_files(state: &Shared, id: &str) -> Reply {
@@ -327,17 +340,26 @@ pub(crate) async fn get_changes(state: &Shared, id: &str) -> Reply {
     };
     let busy = run_busy(state, &run);
     let workspace = run.workspace();
-    let changes = {
+    let pushed = last_push(&run);
+    let (changes, compare) = {
         let link = link.clone();
-        tokio::task::spawn_blocking(move || link.changes(&workspace))
+        let remote = pushed.as_ref().map(|(remote, _)| remote.clone());
+        tokio::task::spawn_blocking(move || (link.changes(&workspace), remote.and_then(|remote| link.compare_url_for(&remote))))
             .await
             .map_err(|e| failed("변경 내역을 읽지 못했습니다", e))?
-            .map_err(|e| failed("변경 내역을 읽지 못했습니다", format!("{e:#}")))?
     };
+    let changes = changes.map_err(|e| failed("변경 내역을 읽지 못했습니다", format!("{e:#}")))?;
     let mut out = vec![format!("결과 브랜치: {}", link.branch)];
     if let Some(url) = publish_url(state, &run) {
         out.push(format!("publish_url: {url}"));
         out.push("(커밋하고 올리는 것은 사람이 브라우저에서 publish_url 을 열어 한다. 도구로는 할 수 없다)".into());
+    }
+    // 올린 뒤에는 브랜치 이름과, GitHub·GitLab 이면 PR 을 열 비교 페이지 주소(자격 증명 없음)를 준다. PR 은 사람이 연다.
+    if let Some((_, branch)) = &pushed {
+        out.push(format!("pushed_branch: {branch}"));
+        if let Some(url) = compare {
+            out.push(format!("compare_url: {url}"));
+        }
     }
     out.extend([
         format!("에이전트가 일하는 중: {}", if busy { "예" } else { "아니오" }),

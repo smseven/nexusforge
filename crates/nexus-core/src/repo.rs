@@ -177,6 +177,20 @@ fn redact(text: &str) -> String {
     out
 }
 
+/// git 의 메시지에서 remote 주소를 지운다. 주소가 이 PC 의 경로일 수 있어, 원격 팀원에게 보이는 이유에 싣지 않는다.
+/// 적힌 그대로, 자격 증명을 뺀 꼴, `\`·`/` 표기를 모두 지운다. 그 밖의 주소에 든 자격 증명도 지운다.
+fn hide_url(text: &str, url: &str, remote: &str) -> String {
+    let mut text = text.to_string();
+    let plain = redact(url);
+    let mut forms = vec![url.to_string(), plain.clone(), url.replace('\\', "/"), url.replace('/', "\\"), plain.replace('\\', "/"), plain.replace('/', "\\")];
+    forms.retain(|form| form.chars().count() >= 4);
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    for form in forms {
+        text = text.replace(&form, &format!("<{remote} 의 주소>"));
+    }
+    redact(&text)
+}
+
 /// URL 에 넣는 브랜치 이름. 경로에 그대로 둘 수 있는 글자 밖은 퍼센트 인코딩한다.
 fn url_part(text: &str) -> String {
     let mut out = String::new();
@@ -762,6 +776,21 @@ impl RepoLink {
         line(cmd).ok().filter(|c| !c.is_empty())
     }
 
+    /// `remote` 로 올릴 때 쓰는 주소(`pushurl` 이 있으면 그것). 오류에도 주소를 싣지 않는다.
+    fn push_url(&self, remote: &str) -> Result<String> {
+        let mut cmd = self.source_git();
+        cmd.args(["remote", "get-url", "--push", "--"]).arg(remote);
+        line(cmd).map_err(|_| anyhow!("원격 저장소 '{remote}' 이(가) 원본 저장소에 설정돼 있지 않습니다"))
+    }
+
+    /// 결과 브랜치를 `remote` 로 올렸을 때의 비교 페이지 주소(`compare_url`). 자격 증명은 들어 있지 않다.
+    /// remote 가 없거나, GitHub·GitLab 형식이 아니거나, 기준 브랜치가 없으면 없다.
+    pub fn compare_url_for(&self, remote: &str) -> Option<String> {
+        check_remote(remote).ok()?;
+        let url = self.push_url(remote).ok()?;
+        compare_url(&url, self.base_branch.as_deref()?, &self.branch)
+    }
+
     /// 결과 브랜치를 `remote` 의 같은 이름 브랜치로 올린다. 사람의 요청으로만 호출한다.
     /// 강제로 덮어쓰지 않고(앞으로만 나아간다), 다른 브랜치나 태그는 보내지 않는다. 60초 안에 끝나지 않으면 멈춘다.
     /// 실패해도 커밋은 결과 브랜치에 그대로 남는다.
@@ -774,10 +803,7 @@ impl RepoLink {
     pub fn push_result_within(&self, remote: &str, limit: Duration) -> Result<Pushed> {
         check_remote(remote)?;
         let branch_ref = self.result_ref()?;
-        let mut cmd = self.source_git();
-        cmd.args(["remote", "get-url", "--"]).arg(remote);
-        let url = line(cmd).map_err(|_| anyhow!("원격 저장소 '{remote}' 이(가) 원본 저장소에 설정돼 있지 않습니다"))?;
-        let shown = redact(&url);
+        let url = self.push_url(remote)?;
         let commit = self.source_rev(&branch_ref).ok_or_else(|| anyhow!("아직 결과 브랜치 '{}' 에 커밋한 것이 없습니다", self.branch))?;
 
         let mut cmd = self.source_git();
@@ -790,15 +816,17 @@ impl RepoLink {
         // 답이 없는 HTTP 원격이면 git 이 띄운 도우미도 스스로 끝나게 한다(시간 제한에 걸려 git 을 끝낸 뒤).
         let low_speed = limit.as_secs() + 5;
         cmd.args(["-c", "http.lowSpeedLimit=1", "-c"]).arg(format!("http.lowSpeedTime={low_speed}"));
-        cmd.args(["-c", "credential.interactive=never"]);
+        // `ext::` 원격(주소 대신 명령을 실행하는 전송)은 쓰지 않는다.
+        cmd.args(["-c", "credential.interactive=never", "-c", "protocol.ext.allow=never"]);
         cmd.args(["push", "--no-verify", "--no-follow-tags", "--no-signed", "--recurse-submodules=no", "--"]);
-        cmd.arg(remote).arg(format!("{branch_ref}:{branch_ref}"));
+        // 보내는 쪽은 앞에서 읽은 커밋 그대로다. 그사이 결과 브랜치가 바뀌어도 확인한 커밋만 보낸다.
+        cmd.arg(remote).arg(format!("{commit}:{branch_ref}"));
         let Some((ok, stderr)) = run_limited(cmd, limit)? else {
-            bail!("원격 저장소 '{remote}'({shown}) 로 올리는 데 시간 제한({}초)을 넘겨 멈췄습니다. 커밋은 결과 브랜치에 남아 있습니다", limit.as_secs());
+            bail!("원격 저장소 '{remote}' 로 올리는 데 시간 제한({}초)을 넘겨 멈췄습니다. 커밋은 결과 브랜치에 남아 있습니다", limit.as_secs());
         };
         if !ok {
-            let reason: Vec<String> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).map(redact).collect();
-            bail!("원격 저장소 '{remote}'({shown}) 로 올리지 못했습니다. 커밋은 결과 브랜치에 남아 있습니다: {}", reason.join(" / "));
+            let reason: Vec<String> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| hide_url(l, &url, remote)).collect();
+            bail!("원격 저장소 '{remote}' 로 올리지 못했습니다. 커밋은 결과 브랜치에 남아 있습니다: {}", reason.join(" / "));
         }
 
         // 올린 커밋을 원격 추적 브랜치에 적어 둔다(`unpushed` 가 네트워크 없이 비교한다).
@@ -917,6 +945,15 @@ mod tests {
         assert_eq!(redact("fatal: unable to access 'https://user:tok@github.com/o/r.git/': x"), "fatal: unable to access 'https://github.com/o/r.git/': x");
         assert_eq!(redact("http://a@b@host:1/x and ssh://git@h/x"), "http://host:1/x and ssh://h/x");
         assert_eq!(redact("no url here"), "no url here");
+    }
+
+    #[test]
+    fn hides_the_remote_address_in_git_messages() {
+        let text = hide_url("fatal: 'C:\\work\\origin' does not appear to be a git repository", "C:/work/origin", "origin");
+        assert_eq!(text, "fatal: '<origin 의 주소>' does not appear to be a git repository");
+        let text = hide_url("fatal: unable to access 'https://h.example/x.git/': y", "https://user:tok@h.example/x.git", "far");
+        assert_eq!(text, "fatal: unable to access '<far 의 주소>/': y");
+        assert_eq!(hide_url("see https://a:b@other/x", "C:/r", "o"), "see https://other/x");
     }
 
     #[test]
