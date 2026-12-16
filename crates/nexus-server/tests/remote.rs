@@ -668,7 +668,7 @@ async fn local_runs_are_invisible() {
     for token in [&lee, &viewer] {
         let (text, error) = tool_text(&mcp_call(&app, token, "get_run", serde_json::json!({ "run_id": mine })).await);
         assert!(!error, "{text}");
-        assert!(text.contains("상태: ") && text.contains("next_seq: "), "{text}");
+        assert!(text.contains("status: ") && text.contains("next_seq: "), "{text}");
         assert!(text.contains("시뮬레이션 에이전트"), "{text}");
         assert!(!text.contains("\"type\""), "이벤트 JSON 을 그대로 주지 않는다: {text}");
         assert_no_local_paths(&app, &text);
@@ -690,7 +690,7 @@ async fn local_runs_are_invisible() {
 }
 
 #[tokio::test]
-async fn scopes_and_unfinished_tools() {
+async fn scopes_gate_the_tools() {
     let app = remote_app("mcp-scopes");
     let viewer = token_for(&app, "park", "viewer").await;
     let member = token_for(&app, "kim", "member").await;
@@ -701,8 +701,11 @@ async fn scopes_and_unfinished_tools() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{tool}: {body}");
         assert_insufficient_scope(&headers, "nexus:run");
         assert_eq!(body["error"], "insufficient_scope", "{tool}: {body}");
-        let (text, error) = tool_text(&mcp_call(&app, &member, tool, serde_json::json!({})).await);
-        assert!(error && text.contains("아직"), "{tool}: {text}");
+    }
+    // 멤버는 실행 도구에 닿는다(없는 실행이면 찾을 수 없다고 답한다).
+    for tool in ["stop_run", "send_message"] {
+        let (text, error) = tool_text(&mcp_call(&app, &member, tool, serde_json::json!({ "run_id": "0123456789ab", "text": "x" })).await);
+        assert!(error && text.contains("찾을 수 없"), "{tool}: {text}");
     }
     // 읽기 도구는 viewer 에게도 된다.
     let (status, _, body) = mcp_post(&app, Some(&viewer), PUBLIC_HOST, call("list_sops")).await;
@@ -852,5 +855,339 @@ async fn get_changes_shows_the_diff_without_the_source_path() {
     assert!(!error && text.contains("notes.txt"), "{text}");
     assert!(!text.contains(&*shown) && !text.contains(&shown.replace('\\', "/")), "{text}");
 
+    app.built.control.shutdown().await;
+}
+
+// ---- 실행 도구 ----
+
+/// 도구 결과의 `키: 값` 줄의 값
+fn field(text: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}: ");
+    text.lines().find_map(|line| line.strip_prefix(&prefix)).map(|value| value.trim().to_string())
+}
+
+/// 시뮬레이션 SOP 의 인자
+fn sop_args(goal: &str) -> serde_json::Value {
+    serde_json::json!({ "sop_id": "fullstack-feature", "goal": goal })
+}
+
+/// 원격으로 SOP 를 시작해 실행 id 를 돌려준다. 거절되면 시험이 실패한다.
+async fn start_remote_sop(app: &RemoteApp, token: &str, args: serde_json::Value) -> (String, String) {
+    let (text, error) = tool_text(&mcp_call(app, token, "start_sop", args).await);
+    assert!(!error, "{text}");
+    let id = field(&text, "run_id").unwrap_or_else(|| panic!("run_id 가 있어야 한다: {text}"));
+    (id, text)
+}
+
+/// `get_run` 을 기다리기와 이어 읽기로 되풀이해 상태가 `wanted` 가 될 때의 결과를 돌려준다.
+async fn until_status(app: &RemoteApp, token: &str, id: &str, wanted: &str) -> String {
+    let mut next = 0u64;
+    for _ in 0..200 {
+        let args = serde_json::json!({ "run_id": id, "after_seq": next, "wait_seconds": 5 });
+        let (text, error) = tool_text(&mcp_call(app, token, "get_run", args).await);
+        assert!(!error, "{text}");
+        if field(&text, "status").as_deref() == Some(wanted) {
+            return text;
+        }
+        next = field(&text, "next_seq").and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("next_seq: {text}"));
+    }
+    panic!("{id} 가 {wanted} 가 되지 않았다");
+}
+
+/// 실행 기록 폴더의 수(실행이 생겼는지 보는 데 쓴다)
+fn run_count(app: &RemoteApp) -> usize {
+    std::fs::read_dir(app.data.join("runs")).map(|dir| dir.count()).unwrap_or(0)
+}
+
+fn snapshot_of(app: &RemoteApp, id: &str) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(app.data.join("runs").join(id).join("run.json")).unwrap()).unwrap()
+}
+
+fn audit_of(app: &RemoteApp, id: &str) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(app.data.join("runs").join(id).join("audit.jsonl")).unwrap_or_default();
+    text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+}
+
+/// 설치된 것처럼 보이는 시험 엔진(`node -e 0`). 답이 비어 지시는 곧 실패로 끝난다.
+fn add_echo_engine(app: &RemoteApp) {
+    let path = app.root.join("engines.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\n[[engine]]\nid = \"echo\"\nname = \"Echo\"\ncommand = \"node -e 0\"\n")).unwrap();
+}
+
+async fn start_remote_chat(app: &RemoteApp, token: &str) -> String {
+    let (text, error) = tool_text(&mcp_call(app, token, "start_chat", serde_json::json!({ "engine": "echo" })).await);
+    assert!(!error, "{text}");
+    field(&text, "run_id").unwrap_or_else(|| panic!("run_id 가 있어야 한다: {text}"))
+}
+
+/// 커밋 하나가 있는 git 저장소
+fn make_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "user.name", "Tester"]);
+    git(dir, &["config", "user.email", "t@example.com"]);
+    std::fs::write(dir.join("README.md"), "처음\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "init"]);
+}
+
+fn branches(dir: &Path) -> String {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(["branch", "--list"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn harness_json(config: &nexus_core::config::HarnessConfig) -> serde_json::Value {
+    serde_json::to_value(config).unwrap()
+}
+
+#[tokio::test]
+async fn remote_sop_runs_simulated_to_the_approval_gate() {
+    let app = remote_app("run-sim");
+    let kim = token_for(&app, "kim", "member").await;
+    let (id, text) = start_remote_sop(&app, &kim, sop_args("원격 슬러그")).await;
+    // 엔진을 주지 않으면 시뮬레이션이고, 결과가 그 사실을 첫 줄과 simulated 로 알린다.
+    assert!(text.lines().next().unwrap().contains("시뮬레이션 에이전트"), "{text}");
+    assert_eq!(field(&text, "simulated").as_deref(), Some("true"), "{text}");
+    assert!(field(&text, "status").is_some() && field(&text, "next_seq").is_some(), "{text}");
+    assert!(field(&text, "approval_url").is_none(), "승인 대기 전에는 없다: {text}");
+    assert_no_local_paths(&app, &text);
+
+    let waiting = until_status(&app, &kim, &id, "waiting_approval").await;
+    assert_eq!(field(&waiting, "approval_url"), Some(format!("{PUBLIC_URL}/approve/{id}")), "{waiting}");
+    assert_eq!(field(&waiting, "simulated").as_deref(), Some("true"), "{waiting}");
+
+    let started = audit_of(&app, &id).into_iter().find(|e| e["type"] == "run.started").unwrap();
+    assert_eq!(started["requestedBy"]["accountId"], "kim", "{started}");
+    assert_eq!(started["provider"], "simulated");
+    assert_eq!(snapshot_of(&app, &id)["requestedBy"]["accountId"], "kim");
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn paths_and_harness_cannot_be_supplied() {
+    let app = remote_app("run-paths");
+    add_echo_engine(&app);
+    let kim = token_for(&app, "kim", "member").await;
+    // 입력 칸에 경로와 하네스가 없다.
+    let reply = mcp_rpc(&app, &kim, "tools/list", serde_json::json!({})).await;
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    for name in ["start_sop", "start_chat"] {
+        let schema = tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"].to_string();
+        for field in ["repo_path", "reference_path", "harness_toml", "repoPath", "harnessToml"] {
+            assert!(!schema.contains(field), "{name}: {schema}");
+        }
+    }
+
+    let source = app.root.parent().unwrap().join("given-repo");
+    make_repo(&source);
+    let reference = app.root.parent().unwrap().join("given-reference");
+    std::fs::create_dir_all(&reference).unwrap();
+    std::fs::write(reference.join("a.md"), "참조").unwrap();
+    let mut args = sop_args("경로를 넣어 본다");
+    args["repo_path"] = serde_json::json!(source.to_string_lossy());
+    args["repoPath"] = serde_json::json!(source.to_string_lossy());
+    args["reference_path"] = serde_json::json!(reference.to_string_lossy());
+    args["harness_toml"] = serde_json::json!("[sandbox]\nruntime = 'host'\nallowed_commands = ['rm']\n");
+    args["harnessToml"] = serde_json::json!("[sandbox]\nruntime = 'host'\nallowed_commands = ['rm']\n");
+    let (id, _) = start_remote_sop(&app, &kim, args).await;
+    let snapshot = snapshot_of(&app, &id);
+    let root_harness = nexus_core::config::HarnessConfig::load(&app.root).unwrap();
+    assert_eq!(snapshot["harness"], harness_json(&root_harness));
+    assert_eq!(snapshot["harnessName"], "project");
+    assert!(!audit_of(&app, &id).iter().any(|e| e["type"] == "repo.attached"));
+    assert!(!branches(&source).contains("nexus/"), "{}", branches(&source));
+    assert!(!audit_of(&app, &id).iter().any(|e| e["type"] == "reference.attached"));
+
+    // 없는 프로젝트는 거절되고 실행이 생기지 않는다.
+    let before = run_count(&app);
+    let mut args = sop_args("없는 프로젝트");
+    args["project"] = serde_json::json!("nope");
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "start_sop", args).await);
+    assert!(error && text.contains("nope"), "{text}");
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "start_chat", serde_json::json!({ "engine": "echo", "project": "nope" })).await);
+    assert!(error && text.contains("nope"), "{text}");
+    assert_eq!(run_count(&app), before);
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn project_uses_its_repo_and_preset() {
+    let base = std::env::temp_dir().join(format!("nexus-remote-project-repo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    make_repo(&base);
+    let toml = format!(
+        "{}\n[[project]]\nid = \"shop\"\nname = \"가게\"\nrepo_path = \"{}\"\npreset = \"node\"\npush_remote = \"origin\"\n",
+        remote_toml(),
+        base.to_string_lossy().replace('\\', "/")
+    );
+    let app = app_with("run-project", Some(&toml));
+    // 저장소의 루트 harness.toml 은 node 프리셋과 같다. 둘을 가를 수 있게 이 사본의 루트 설정만 바꾼다.
+    std::fs::write(app.root.join("harness.toml"), "[sandbox]\nruntime = 'host'\nallowed_commands = ['node']\n").unwrap();
+    let kim = token_for(&app, "kim", "member").await;
+    let mut args = sop_args("프로젝트에서");
+    args["project"] = serde_json::json!("shop");
+    let (id, text) = start_remote_sop(&app, &kim, args).await;
+    assert_no_local_paths(&app, &text);
+    assert!(!text.contains(&*base.to_string_lossy()) && !text.contains(&base.to_string_lossy().replace('\\', "/")), "{text}");
+
+    let project = nexus_core::remote::projects(&app.root).unwrap().into_iter().next().unwrap();
+    let preset = project.harness(&app.root).unwrap();
+    let snapshot = snapshot_of(&app, &id);
+    assert_eq!(snapshot["harness"], harness_json(&preset));
+    assert_ne!(snapshot["harness"], harness_json(&nexus_core::config::HarnessConfig::load(&app.root).unwrap()), "프리셋과 루트 설정이 달라야 시험이 된다");
+    assert_eq!(snapshot["harnessName"], "node");
+    // 원본 저장소의 worktree 로 꺼냈고, 결과 브랜치는 nexus/<id> 다(브랜치 자체는 커밋할 때 생긴다).
+    let attached = audit_of(&app, &id).into_iter().find(|e| e["type"] == "repo.attached").expect("저장소를 연결해야 한다");
+    assert_eq!(attached["branch"], format!("nexus/{id}"));
+    let out = std::process::Command::new("git").arg("-C").arg(&base).args(["worktree", "list", "--porcelain"]).output().unwrap();
+    let worktrees = String::from_utf8_lossy(&out.stdout).replace('\\', "/");
+    assert!(worktrees.contains(&format!("runs/{id}/workspace")), "{worktrees}");
+    assert!(!branches(&base).contains("nexus/"), "원본의 브랜치는 건드리지 않는다: {}", branches(&base));
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "get_changes", serde_json::json!({ "run_id": id })).await);
+    assert!(!error && text.contains(&format!("결과 브랜치: nexus/{id}")), "{text}");
+    // 올릴 수 있는 프로젝트(push_remote 가 있다)면 올리기 페이지 주소를 준다.
+    let publish = format!("{PUBLIC_URL}/publish/{id}");
+    assert_eq!(field(&text, "publish_url"), Some(publish.clone()), "{text}");
+    let (text, _) = tool_text(&mcp_call(&app, &kim, "get_run", serde_json::json!({ "run_id": id, "wait_seconds": 0 })).await);
+    assert_eq!(field(&text, "publish_url"), Some(publish), "{text}");
+    app.built.control.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn viewer_cannot_start_or_stop() {
+    let app = remote_app("run-viewer");
+    let viewer = token_for(&app, "park", "viewer").await;
+    let kim = token_for(&app, "kim", "member").await;
+    let (id, _) = start_remote_sop(&app, &kim, sop_args("멈출 실행")).await;
+    let before = run_count(&app);
+    for (tool, args) in [("start_sop", sop_args("보는 사람")), ("stop_run", serde_json::json!({ "run_id": id }))] {
+        let body = serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+        let (status, headers, body) = mcp_post(&app, Some(&viewer), PUBLIC_HOST, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{tool}: {body}");
+        assert_insufficient_scope(&headers, "nexus:run");
+        assert!(body["error_description"].as_str().unwrap_or_default().contains("nexus:run"), "{body}");
+    }
+    assert_eq!(run_count(&app), before);
+    assert!(!audit_of(&app, &id).iter().any(|e| e["type"] == "run.stopped"));
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_the_starter_can_stop_or_message() {
+    let app = remote_app("run-owner");
+    add_echo_engine(&app);
+    let kim = token_for(&app, "kim", "member").await;
+    let lee = token_for(&app, "lee", "member").await;
+    let chat = start_remote_chat(&app, &kim).await;
+    let (sop, _) = start_remote_sop(&app, &kim, sop_args("김의 실행")).await;
+    until_status(&app, &kim, &sop, "waiting_approval").await;
+
+    // 다른 팀원은 지시하거나 멈출 수 없다(읽기는 된다).
+    let (text, error) = tool_text(&mcp_call(&app, &lee, "send_message", serde_json::json!({ "run_id": chat, "text": "끼어들기" })).await);
+    assert!(error && text.contains("시작한 사람"), "{text}");
+    for id in [&chat, &sop] {
+        let (text, error) = tool_text(&mcp_call(&app, &lee, "stop_run", serde_json::json!({ "run_id": id })).await);
+        assert!(error && text.contains("시작한 사람"), "{text}");
+    }
+    assert!(!audit_of(&app, &chat).iter().any(|e| e["type"] == "chat.user"));
+    assert!(!audit_of(&app, &sop).iter().any(|e| e["type"] == "run.stopped"));
+    // 로컬에서 시작한 실행은 원격에서 멈출 수 없다(찾을 수 없다).
+    let local = start_local_run(&app).await;
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "stop_run", serde_json::json!({ "run_id": local })).await);
+    assert!(error && text.contains("찾을 수 없"), "{text}");
+
+    // 시작한 사람은 된다. 지시는 요청자를 남긴다.
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "send_message", serde_json::json!({ "run_id": chat, "text": "안녕", "wait_seconds": 5 })).await);
+    assert!(!error, "{text}");
+    assert_eq!(field(&text, "run_id").as_deref(), Some(chat.as_str()), "{text}");
+    let asked = audit_of(&app, &chat).into_iter().find(|e| e["type"] == "chat.user").unwrap();
+    assert_eq!(asked["by"]["accountId"], "kim", "{asked}");
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "stop_run", serde_json::json!({ "run_id": sop })).await);
+    assert!(!error, "{text}");
+    until_status(&app, &kim, &sop, "stopped").await;
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_active_runs_refuses_the_fourth() {
+    let app = remote_app("run-limit");
+    add_echo_engine(&app);
+    let kim = token_for(&app, "kim", "member").await;
+    let lee = token_for(&app, "lee", "member").await;
+    // 지시를 기다리는 대화는 세지 않는다: 대화가 있어도 SOP 세 개를 시작할 수 있다.
+    let chat = start_remote_chat(&app, &kim).await;
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        ids.push(start_remote_sop(&app, &kim, sop_args(&format!("일 {n}"))).await.0);
+    }
+    // 로컬에서 시작한 실행도 세지 않는다.
+    start_local_run(&app).await;
+    let before = run_count(&app);
+    for token in [&kim, &lee] {
+        let (text, error) = tool_text(&mcp_call(&app, token, "start_sop", sop_args("네 번째")).await);
+        assert!(error && text.contains("3"), "{text}");
+    }
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "send_message", serde_json::json!({ "run_id": chat, "text": "해 줘" })).await);
+    assert!(error && text.contains("3"), "{text}");
+    assert_eq!(run_count(&app), before);
+    assert!(!audit_of(&app, &chat).iter().any(|e| e["type"] == "chat.user"));
+
+    // 하나를 멈추면 다시 시작할 수 있다.
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "stop_run", serde_json::json!({ "run_id": ids[0] })).await);
+    assert!(!error, "{text}");
+    until_status(&app, &kim, &ids[0], "stopped").await;
+    start_remote_sop(&app, &kim, sop_args("자리가 났다")).await;
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn too_long_goal_is_refused_like_the_local_api() {
+    let app = remote_app("run-long");
+    let kim = token_for(&app, "kim", "member").await;
+    let goal = "가".repeat(nexus_core::brief::BRIEF_LIMIT + 1);
+    let before = run_count(&app);
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "start_sop", sop_args(&goal)).await);
+    assert!(error, "{text}");
+    assert_eq!(run_count(&app), before);
+
+    let body = serde_json::json!({ "sopId": "fullstack-feature", "goal": goal });
+    let request = Request::post("/api/runs")
+        .header("host", LOCAL_HOST)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let reply = send_request(&app.built.local, request).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let local = serde_json::from_str::<serde_json::Value>(&reply.body).unwrap()["error"].as_str().unwrap().to_string();
+    assert_eq!(text, local);
+    assert_eq!(run_count(&app), before);
+}
+
+#[tokio::test]
+async fn list_runs_shows_fresh_chats_and_everything_to_viewers() {
+    let app = remote_app("run-list");
+    add_echo_engine(&app);
+    let kim = token_for(&app, "kim", "member").await;
+    let lee = token_for(&app, "lee", "member").await;
+    let viewer = token_for(&app, "park", "viewer").await;
+    let chat = start_remote_chat(&app, &kim).await;
+    let (sop, _) = start_remote_sop(&app, &lee, sop_args("이의 실행")).await;
+    until_status(&app, &lee, &sop, "waiting_approval").await;
+
+    // 지시가 하나도 없는 대화도 시작한 사람의 목록에 나온다.
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "list_runs", serde_json::json!({})).await);
+    assert!(!error, "{text}");
+    assert!(text.contains(&chat) && !text.contains(&sop), "{text}");
+    let (text, _) = tool_text(&mcp_call(&app, &lee, "list_runs", serde_json::json!({})).await);
+    assert!(!text.contains(&chat) && text.contains(&sop), "{text}");
+    let (text, _) = tool_text(&mcp_call(&app, &lee, "list_runs", serde_json::json!({ "all": true })).await);
+    assert!(text.contains(&chat) && text.contains(&sop), "{text}");
+    for all in [false, true] {
+        let (text, _) = tool_text(&mcp_call(&app, &viewer, "list_runs", serde_json::json!({ "all": all })).await);
+        assert!(text.contains(&chat) && text.contains(&sop), "{text}");
+        assert_no_local_paths(&app, &text);
+    }
     app.built.control.shutdown().await;
 }

@@ -2,6 +2,7 @@
 //! 이 PC 의 경로(프로젝트 원본, 작업 폴더, 데이터 폴더)는 결과와 오류에 넣지 않는다. 읽기 실패의 자세한 이유는
 //! 서버 출력에만 남긴다.
 
+use std::collections::HashSet;
 use std::io::Read as _;
 use std::sync::Arc;
 
@@ -12,11 +13,11 @@ use nexus_core::engines::{is_available, load_engines};
 use nexus_core::guardrails;
 use nexus_core::history;
 use nexus_core::repo;
-use nexus_core::snapshot::RunSnapshot;
+use nexus_core::snapshot::{RunKind, RunSnapshot};
 use nexus_core::sop::load_sops;
 
 use super::summary;
-use super::{remote_run, RemoteError};
+use super::{public_url, remote_run, wait_for_change};
 use crate::{run_busy, Shared, HISTORY_LIMIT};
 
 /// `read_file`, `get_changes` 가 한 번에 주는 최대 바이트
@@ -26,17 +27,9 @@ const FILE_LINES: usize = 1000;
 
 type Reply = Result<String, String>;
 
-fn not_found() -> String {
-    "실행을 찾을 수 없습니다. 원격으로 시작한 실행만 볼 수 있습니다(run_id 는 list_runs 에서 확인).".into()
-}
-
 /// 원격으로 시작한 실행. 로컬에서 시작한 실행은 없는 것과 같다.
 fn find(state: &Shared, id: &str) -> Result<Arc<Run>, String> {
-    match remote_run(state, id) {
-        Ok((run, _)) => Ok(run),
-        Err(RemoteError::NotFound) => Err(not_found()),
-        Err(RemoteError::Forbidden(why) | RemoteError::Conflict(why) | RemoteError::Invalid(why)) => Err(why),
-    }
+    remote_run(state, id).map(|(run, _)| run).map_err(|e| e.text())
 }
 
 /// 실행이 시작할 때 고정한 하네스(저장소를 연결했으면 `.git` 보호를 더한 것). 읽을 수 없으면 파일을 읽지 않는다.
@@ -140,6 +133,18 @@ pub(crate) async fn list_runs(state: &Shared, who: &Identity, all: bool) -> Repl
         .await
         .map_err(|e| failed("실행 목록을 읽지 못했습니다", e))?;
     let mut out = Vec::new();
+    // 지시가 하나도 없는 대화는 지난 실행 목록(history)에 없다. 서버가 들고 있는 대화에서 찾아 먼저 보여 준다.
+    let listed: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+    let fresh: Vec<Arc<Run>> =
+        state.chats.lock().unwrap().values().filter(|chat| !listed.contains(chat.run.id.as_str())).map(|chat| chat.run.clone()).collect();
+    for run in fresh {
+        let Some(by) = RunSnapshot::load(run.dir()).ok().and_then(|snapshot| snapshot.requested_by) else { continue };
+        if !everyone && by.account_id != who.account_id {
+            continue;
+        }
+        let status = summary::status(state, &run);
+        out.push(format!("{} · {status} · 대화 · (아직 지시 없음) · 요청: {}", run.id, first_line(&by.name, 60)));
+    }
     for run in runs {
         let Some(by) = &run.requested_by else { continue };
         if !everyone && by.account_id != who.account_id {
@@ -172,13 +177,42 @@ pub(crate) async fn list_runs(state: &Shared, who: &Identity, all: bool) -> Repl
     Ok(out.join("\n"))
 }
 
-pub(crate) fn get_run(state: &Shared, id: &str, after_seq: u64) -> Reply {
+/// 상태가 바뀌거나 새 기록이 생기기를 `wait_seconds` 동안 기다린 뒤 `report` 를 돌려준다.
+pub(crate) async fn get_run(state: &Shared, id: &str, after_seq: u64, wait_seconds: u64) -> Reply {
     let run = find(state, id)?;
-    let status = summary::status(state, &run);
+    wait_for_change(state, id, after_seq, wait_seconds).await.map_err(|e| e.text())?;
+    Ok(report(state, &run, after_seq))
+}
+
+/// 실행 도구(`start_*`, `send_message`, `stop_run`, `get_run`)가 함께 쓰는 결과: `키: 값` 줄(run_id, status,
+/// simulated, approval_url, publish_url, next_seq)과 `after_seq` 뒤의 기록 요약.
+/// 시뮬레이션 에이전트로 도는 실행이면 첫 줄에 그렇다고 적는다. 승인 주소는 승인을 기다릴 때만 준다.
+pub(crate) fn report(state: &Shared, run: &Run, after_seq: u64) -> String {
+    let status = summary::status(state, run);
+    let simulated = is_simulated(run);
     let events = run.events();
     let (lines, next) = summary::lines(&events, after_seq);
     let last = events.last().map(|e| e.seq).unwrap_or(0);
-    let mut out = vec![format!("실행 {} · 상태: {status}", run.id), format!("next_seq: {next}")];
+    let mut out = Vec::new();
+    if simulated {
+        out.push("시뮬레이션 에이전트: 정해진 대본으로 도는 실행이다. 실제 AI 엔진의 결과가 아니다.".to_string());
+    }
+    out.push(format!("run_id: {}", run.id));
+    out.push(format!("status: {status}"));
+    if simulated {
+        out.push("simulated: true".into());
+    }
+    if let (true, Some(url)) = (status == "waiting_approval", public_url(state)) {
+        out.push(format!("approval_url: {url}/approve/{}", run.id));
+        out.push("(승인과 반려는 사람이 브라우저에서 approval_url 을 열어 한다. 도구로는 할 수 없다)".into());
+    }
+    if let Some(url) = publish_url(state, run) {
+        out.push(format!("publish_url: {url}"));
+    }
+    out.push(format!("next_seq: {next}"));
+    if status == "running" {
+        out.push(format!("(아직 일하는 중이다. get_run 을 after_seq = {next} 로 다시 불러 이어 본다)"));
+    }
     if lines.is_empty() {
         out.push(format!("(after_seq {after_seq} 뒤의 새 기록이 없습니다)"));
     }
@@ -186,8 +220,25 @@ pub(crate) fn get_run(state: &Shared, id: &str, after_seq: u64) -> Reply {
     if next < last {
         out.push(format!("(기록이 더 있습니다. after_seq = {next} 로 다시 부르세요)"));
     }
-    let text = out.join("\n");
-    Ok(hide_source(text, &run))
+    hide_source(out.join("\n"), run)
+}
+
+/// 엔진 없이 시작한 SOP 실행(시뮬레이션 에이전트). 근거는 시작할 때 고정한 설정 스냅샷이다.
+fn is_simulated(run: &Run) -> bool {
+    RunSnapshot::load(run.dir()).is_ok_and(|snapshot| snapshot.settings.kind == RunKind::Sop && snapshot.settings.engine.is_none())
+}
+
+/// 결과를 올릴 수 있는 프로젝트(`push_remote` 가 있는 것)의 저장소를 연결한 실행이면 올리기 페이지 주소.
+fn publish_url(state: &Shared, run: &Run) -> Option<String> {
+    let link = run.repo()?;
+    let source = std::fs::canonicalize(&link.source).ok()?;
+    let projects = nexus_core::remote::projects(&state.cfg.root).ok()?;
+    let pushable = projects
+        .iter()
+        .filter(|project| project.push_remote.is_some())
+        .any(|project| std::fs::canonicalize(&project.repo_path).is_ok_and(|path| path == source));
+    let url = public_url(state)?;
+    pushable.then(|| format!("{url}/publish/{}", run.id))
 }
 
 pub(crate) async fn list_files(state: &Shared, id: &str) -> Reply {
@@ -283,12 +334,16 @@ pub(crate) async fn get_changes(state: &Shared, id: &str) -> Reply {
             .map_err(|e| failed("변경 내역을 읽지 못했습니다", e))?
             .map_err(|e| failed("변경 내역을 읽지 못했습니다", format!("{e:#}")))?
     };
-    let mut out = vec![
-        format!("결과 브랜치: {}", link.branch),
+    let mut out = vec![format!("결과 브랜치: {}", link.branch)];
+    if let Some(url) = publish_url(state, &run) {
+        out.push(format!("publish_url: {url}"));
+        out.push("(커밋하고 올리는 것은 사람이 브라우저에서 publish_url 을 열어 한다. 도구로는 할 수 없다)".into());
+    }
+    out.extend([
         format!("에이전트가 일하는 중: {}", if busy { "예" } else { "아니오" }),
         format!("이 실행에서 이미 커밋한 것: {}", if changes.committed { "있음" } else { "없음" }),
         format!("커밋하지 않은 변경 파일 {}개(상태 · 경로):", changes.files.len()),
-    ];
+    ]);
     out.extend(changes.files.iter().map(|f| format!("{} {}", f.status, f.path)));
     if changes.secrets_total > 0 {
         out.push(format!("시크릿으로 보이는 곳 {}곳(값은 싣지 않음):", changes.secrets_total));

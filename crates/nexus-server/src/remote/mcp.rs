@@ -46,7 +46,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::read;
+use super::{read, run, wait_seconds};
 use crate::Shared;
 
 pub(crate) const READ: &str = "nexus:read";
@@ -128,9 +128,54 @@ struct GetRunArgs {
     /// 이 번호 뒤의 기록만 요약한다. 지난 응답의 next_seq 를 넣는다. 없으면 처음부터
     #[serde(default)]
     after_seq: Option<u64>,
-    /// 상태가 바뀌기를 기다릴 초. 지금은 기다리지 않고 바로 돌아온다
+    /// 진행 중이면 새 기록이 생기거나 상태가 바뀌기를 기다릴 초(기본 40, 최대 50)
     #[serde(default)]
-    #[allow(dead_code)] // 기다리기는 실행 도구와 함께 더한다(받기만 하고 쓰지 않는다).
+    wait_seconds: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct StartSopArgs {
+    /// SOP id(list_sops 의 것)
+    sop_id: String,
+    /// 이 실행의 목표
+    goal: String,
+    /// 작업할 프로젝트 id(list_projects 의 것). 없으면 빈 작업 폴더에서 시작한다
+    #[serde(default)]
+    project: Option<String>,
+    /// AI 엔진 id(list_engines 의 것). 없으면 시뮬레이션 에이전트(정해진 대본, 실제 AI 결과가 아님)
+    #[serde(default)]
+    engine: Option<String>,
+    /// 엔진의 모델 id. 없으면 엔진 CLI 의 기본 모델
+    #[serde(default)]
+    model: Option<String>,
+    /// 이번 실행에서 뺄 단계 id(list_sops 에서 [뺄 수 있음] 인 단계만)
+    #[serde(default)]
+    skip_steps: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct StartChatArgs {
+    /// AI 엔진 id(list_engines 의 것)
+    engine: String,
+    /// 작업할 프로젝트 id(list_projects 의 것). 없으면 빈 작업 폴더에서 시작한다
+    #[serde(default)]
+    project: Option<String>,
+    /// 엔진의 모델 id. 없으면 엔진 CLI 의 기본 모델
+    #[serde(default)]
+    model: Option<String>,
+    /// 이 대화 내내 지킬 프로젝트 브리프(요구사항, 스택, 규칙)
+    #[serde(default)]
+    brief: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SendMessageArgs {
+    /// 대화의 실행 id(start_chat 의 run_id)
+    run_id: String,
+    /// 에이전트에게 보낼 지시
+    text: String,
+    /// 새 기록이 생기거나 상태가 바뀌기를 기다릴 초(기본 40, 최대 50)
+    #[serde(default)]
     wait_seconds: Option<u64>,
 }
 
@@ -178,29 +223,43 @@ impl Nexus {
         self.done(read::list_projects(&self.state))
     }
 
-    #[tool(description = "SOP 실행을 시작한다(아직 쓸 수 없음). Starts an SOP run (not available yet).")]
-    async fn start_sop(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, "start_sop")?;
-        Err(not_yet())
+    #[tool(description = "SOP 실행을 시작한다. 결과는 run_id, status, next_seq 와 기록 요약이다. 이어서 get_run 으로 진행을 본다. \
+engine 이 없으면 시뮬레이션 에이전트(simulated: true)다. Starts an SOP run; follow it with get_run.")]
+    async fn start_sop(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<StartSopArgs>) -> Reply {
+        let who = caller(&parts, "start_sop")?;
+        let request = run::SopRequest {
+            sop_id: args.sop_id,
+            goal: args.goal,
+            project: args.project,
+            engine: args.engine,
+            model: args.model,
+            skip_steps: args.skip_steps,
+        };
+        self.done(run::start_sop(&self.state, &who, request).await)
     }
 
-    #[tool(description = "대화형 개발을 시작한다(아직 쓸 수 없음). Starts an interactive chat (not available yet).")]
-    async fn start_chat(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, "start_chat")?;
-        Err(not_yet())
+    #[tool(description = "대화형 개발을 시작한다. 지시는 send_message 로 보낸다. Starts an interactive chat; send instructions with send_message.")]
+    async fn start_chat(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<StartChatArgs>) -> Reply {
+        let who = caller(&parts, "start_chat")?;
+        let request = run::ChatRequest { engine: args.engine, project: args.project, model: args.model, brief: args.brief };
+        self.done(run::start_chat(&self.state, &who, request).await)
     }
 
-    #[tool(description = "대화에 지시를 보낸다(아직 쓸 수 없음). Sends an instruction to a chat (not available yet).")]
-    async fn send_message(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, "send_message")?;
-        Err(not_yet())
+    #[tool(description = "내가 시작한 대화에 지시를 보내고, wait_seconds 동안 진행을 기다린 뒤 get_run 과 같은 꼴로 돌려준다. \
+Sends an instruction to my chat and waits for progress.")]
+    async fn send_message(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<SendMessageArgs>) -> Reply {
+        let who = caller(&parts, "send_message")?;
+        let wait = wait_seconds(args.wait_seconds);
+        self.done(run::send_message(&self.state, &who, &args.run_id, args.text, wait).await)
     }
 
-    #[tool(description = "실행의 상태와 after_seq 뒤의 기록 요약, 다음에 이어 읽을 next_seq. \
-Returns a run's status and a summary of its events after after_seq.")]
+    #[tool(description = "실행의 상태(running, waiting_approval, idle, completed, failed, stopped)와 after_seq 뒤의 기록 요약, \
+다음에 이어 읽을 next_seq. 진행 중이면 wait_seconds 동안 바뀌기를 기다린다. 승인 대기면 approval_url 을 사람에게 보여 준다. \
+Returns a run's status and a summary of its events after after_seq, waiting up to wait_seconds while it runs.")]
     async fn get_run(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<GetRunArgs>) -> Reply {
         caller(&parts, "get_run")?;
-        self.done(read::get_run(&self.state, &args.run_id, args.after_seq.unwrap_or(0)))
+        let wait = wait_seconds(args.wait_seconds);
+        self.done(read::get_run(&self.state, &args.run_id, args.after_seq.unwrap_or(0), wait).await)
     }
 
     #[tool(description = "원격으로 시작한 실행 목록. 기본은 내가 시작한 것, all=true 면 모두. Lists remote runs.")]
@@ -209,10 +268,10 @@ Returns a run's status and a summary of its events after after_seq.")]
         self.done(read::list_runs(&self.state, &who, args.all.unwrap_or(false)).await)
     }
 
-    #[tool(description = "실행을 멈춘다(아직 쓸 수 없음). Stops a run (not available yet).")]
-    async fn stop_run(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, "stop_run")?;
-        Err(not_yet())
+    #[tool(description = "내가 시작한 실행을 멈춘다. SOP 는 다음 안전한 지점에서 멈추고, 대화는 처리 중인 지시를 끊는다. Stops my run.")]
+    async fn stop_run(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<RunArgs>) -> Reply {
+        let who = caller(&parts, "stop_run")?;
+        self.done(run::stop_run(&self.state, &who, &args.run_id).await)
     }
 
     #[tool(description = "실행의 작업 폴더 파일 목록. Lists the files in a run's workspace.")]
@@ -233,10 +292,6 @@ Reads a text file from a run's workspace (up to 256 KB).")]
         caller(&parts, "get_changes")?;
         self.done(read::get_changes(&self.state, &args.run_id).await)
     }
-}
-
-fn not_yet() -> String {
-    "이 도구는 아직 쓸 수 없습니다. This tool is not available yet.".into()
 }
 
 #[tool_handler]

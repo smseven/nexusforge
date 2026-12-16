@@ -133,7 +133,8 @@ pub(super) async fn run_continue(
         };
         // SOP 때의 설정도 남긴다. 무엇으로 만든 결과인지 나중에 확인할 수 있다.
         std::fs::copy(run.dir().join(nexus_core::snapshot::FILE), run.dir().join("run.sop.json"))?;
-        RunSnapshot::new(settings)?.save(run.dir())
+        // 원격으로 시작한 실행이면 요청자를 그대로 남긴다. 없으면 대화가 된 뒤 원격에서 보이지 않는다.
+        RunSnapshot::new(settings)?.with_requester(old.requested_by.clone()).save(run.dir())
     })();
     if let Err(e) = switched {
         run.release(status);

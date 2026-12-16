@@ -5,6 +5,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::Router;
@@ -13,10 +14,11 @@ use nexus_core::model::Actor;
 use nexus_core::remote::{self, RemoteConfig};
 use nexus_core::snapshot::RunSnapshot;
 
-use super::{find_run, AppConfig, Shared};
+use super::{find_run, run_busy, AppConfig, Shared};
 
 mod mcp;
 mod read;
+mod run;
 mod summary;
 
 /// 토큰의 대상(audience)이 되는 MCP 경로
@@ -28,17 +30,30 @@ pub struct Remote {
     pub config: RemoteConfig,
     /// 공개 라우터를 열 주소(`bind`, `port`)
     pub addr: SocketAddr,
+    /// 원격 실행의 시작과 지시를 하나씩 받는다. 진행 중인 수를 센 뒤 시작하기까지 다른 요청이 끼어들어
+    /// `max_active_runs` 를 넘기지 않게 한다.
+    starting: tokio::sync::Mutex<()>,
 }
 
 /// 원격 요청을 받을 수 없는 이유
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // NotFound 밖의 이유는 실행 도구와 페이지(이후 작업)가 만든다.
+#[allow(dead_code)] // Invalid 는 승인·올리기 페이지(이후 작업)가 만든다.
 pub enum RemoteError {
     /// 없거나 원격에서 볼 수 없는 것(로컬에서 시작한 실행 포함)
     NotFound,
     Forbidden(String),
     Conflict(String),
     Invalid(String),
+}
+
+impl RemoteError {
+    /// 원격 클라이언트에 보여 줄 이유
+    pub(crate) fn text(self) -> String {
+        match self {
+            RemoteError::NotFound => "실행을 찾을 수 없습니다. 원격으로 시작한 실행만 볼 수 있습니다(run_id 는 list_runs 에서 확인).".into(),
+            RemoteError::Forbidden(why) | RemoteError::Conflict(why) | RemoteError::Invalid(why) => why,
+        }
+    }
 }
 
 /// `remote.toml` 을 읽어 원격 창구를 연다. 파일이 없거나 꺼져 있으면 None.
@@ -70,7 +85,7 @@ pub(crate) fn open(cfg: &AppConfig) -> anyhow::Result<Option<Remote>> {
         ..Default::default()
     })
     .with_context(|| format!("{} 오류", remote::FILE))?;
-    Ok(Some(Remote { gate, config, addr }))
+    Ok(Some(Remote { gate, config, addr, starting: tokio::sync::Mutex::new(()) }))
 }
 
 /// 공개 라우터. 원격 창구가 닫혀 있으면 모든 경로가 404 인 빈 라우터다.
@@ -113,7 +128,6 @@ pub(crate) fn scrub(state: &Shared, text: String) -> String {
 }
 
 /// 토큰의 계정을 실행 기록에 남길 요청자로 바꾼다.
-#[allow(dead_code)] // 원격 도구(이후 작업)가 쓴다.
 pub(crate) fn actor(identity: &authgate::Identity) -> Actor {
     Actor { account_id: identity.account_id.clone(), name: identity.name.clone() }
 }
@@ -130,6 +144,61 @@ pub(crate) fn remote_run(state: &Shared, id: &str) -> Result<(Arc<Run>, Actor), 
     let actor = RunSnapshot::load(&dir).ok().and_then(|snapshot| snapshot.requested_by).ok_or(RemoteError::NotFound)?;
     let run = find_run(state, id).map_err(|_| RemoteError::NotFound)?;
     Ok((run, actor))
+}
+
+/// 원격으로 시작한 실행 가운데 지금 일하고 있는 것(`run_busy`: 진행 중인 SOP, 지시를 처리 중인 대화)의 수.
+/// 지시를 기다리는 대화와 로컬에서 시작한 실행은 세지 않는다.
+pub(crate) fn active_remote_runs(state: &Shared) -> usize {
+    let runs: Vec<Arc<Run>> = state.runs.lock().unwrap().values().cloned().collect();
+    runs.iter()
+        .filter(|run| run_busy(state, run))
+        .filter(|run| RunSnapshot::load(run.dir()).is_ok_and(|snapshot| snapshot.requested_by.is_some()))
+        .count()
+}
+
+/// `wait_seconds` 를 주지 않았을 때 기다리는 초
+pub(crate) const DEFAULT_WAIT: u64 = 40;
+/// 기다리는 최대 초. 클라이언트의 도구 호출 시간 한도 안에 돌아오게 한다.
+pub(crate) const MAX_WAIT: u64 = 50;
+/// 이벤트 없이 바뀌는 것(대화의 "작업 중" 표시, 실행 삭제)을 확인하는 간격
+const POLL: Duration = Duration::from_millis(250);
+
+/// 클라이언트가 준 기다릴 초: 없으면 40, 50 을 넘으면 50.
+pub(crate) fn wait_seconds(given: Option<u64>) -> u64 {
+    given.unwrap_or(DEFAULT_WAIT).min(MAX_WAIT)
+}
+
+/// 원격 실행에 `after_seq` 뒤의 이벤트가 생기거나 상태가 `running` 이 아니게 될 때까지, 길어야 `seconds`(최대 50)초
+/// 기다린다. 이미 그렇다면 바로 돌아온다. 기다리는 동안 실행이 지워지면 NotFound 다.
+pub(crate) async fn wait_for_change(state: &Shared, id: &str, after_seq: u64, seconds: u64) -> Result<(), RemoteError> {
+    let (run, _) = remote_run(state, id)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds.min(MAX_WAIT));
+    // 확인하기 전에 구독해, 확인과 기다리기 사이에 생긴 이벤트를 놓치지 않는다.
+    let (_, mut events) = run.subscribe();
+    loop {
+        if !run.dir().exists() {
+            return Err(RemoteError::NotFound);
+        }
+        let last = run.events().last().map(|e| e.seq).unwrap_or(0);
+        if last > after_seq || summary::status(state, &run) != "running" {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Ok(()),
+            received = events.recv() => {
+                // 보내는 쪽은 실행과 함께 살아 있다. 닫혔다면 더 올 이벤트가 없다.
+                if matches!(received, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(POLL) => {}
+        }
+    }
+}
+
+/// 원격 창구의 공개 주소(끝에 / 없음)
+pub(crate) fn public_url(state: &Shared) -> Option<&str> {
+    state.remote.as_ref().map(|remote| remote.config.public_url.trim_end_matches('/'))
 }
 
 #[cfg(test)]
@@ -181,6 +250,104 @@ mod tests {
         assert_eq!(actor, Actor { account_id: "acc-1".into(), name: "홍길동".into() });
 
         built.control.shutdown().await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 시험용 서버 상태(원격 창구 없음)와 그 데이터 폴더
+    fn test_state(name: &str) -> (Shared, PathBuf) {
+        let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let data = std::env::temp_dir().join(format!("nexus-remote-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = AppConfig { root: project, data: data.clone(), studio: data.join("studio"), pace_ms: 0 };
+        (build_all(cfg, None).unwrap().control.0.clone(), data)
+    }
+
+    /// 원격으로 시작한 것으로 적힌, 이벤트 없이 진행 중인 실행
+    fn running_remote_run(state: &Shared) -> Arc<Run> {
+        use nexus_core::config::HarnessConfig;
+        use nexus_core::snapshot::{RunKind, RunSettings};
+        let run = Run::new("fullstack-feature", &state.cfg.data).unwrap();
+        let sop = nexus_core::sop::load_sops(&state.cfg.root).unwrap().into_iter().find(|s| s.id == "fullstack-feature").unwrap();
+        let settings = RunSettings {
+            kind: RunKind::Sop,
+            engine: None,
+            model: None,
+            harness_name: "project".into(),
+            harness: HarnessConfig::default(),
+            sop,
+            goal: Some("기다리기".into()),
+            brief: None,
+            skills: None,
+        };
+        let actor = Actor { account_id: "kim".into(), name: "김".into() };
+        RunSnapshot::new(settings).unwrap().with_requester(Some(actor)).save(run.dir()).unwrap();
+        state.runs.lock().unwrap().insert(run.id.clone(), run.clone());
+        run
+    }
+
+    #[test]
+    fn wait_seconds_defaults_to_40_and_stops_at_50() {
+        assert_eq!(wait_seconds(None), 40);
+        assert_eq!(wait_seconds(Some(0)), 0);
+        assert_eq!(wait_seconds(Some(12)), 12);
+        assert_eq!(wait_seconds(Some(99)), 50);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_seconds_is_clamped_and_returns_early() {
+        let (state, data) = test_state("wait");
+        let run = running_remote_run(&state);
+        assert_eq!(active_remote_runs(&state), 1, "진행 중인 원격 실행");
+
+        // 아무 일도 없으면 99초를 달라고 해도 50초에 돌아온다.
+        let started = tokio::time::Instant::now();
+        assert_eq!(wait_for_change(&state, &run.id, 0, 99).await, Ok(()));
+        assert_eq!(started.elapsed().as_secs(), 50);
+
+        // 이벤트가 생기면 바로 돌아온다.
+        let started = tokio::time::Instant::now();
+        let emitter = {
+            let run = run.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                run.emit(nexus_core::model::EventBody::StepCompleted { step_id: "plan".into(), role: "orchestrator".into() });
+            })
+        };
+        assert_eq!(wait_for_change(&state, &run.id, 0, 40).await, Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        emitter.await.unwrap();
+        // 이미 after_seq 뒤의 기록이 있거나 running 이 아니면 기다리지 않는다.
+        let started = tokio::time::Instant::now();
+        assert_eq!(wait_for_change(&state, &run.id, 0, 40).await, Ok(()));
+        run.emit(nexus_core::model::EventBody::RunCompleted {});
+        assert_eq!(wait_for_change(&state, &run.id, 99, 40).await, Ok(()));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(active_remote_runs(&state), 0, "끝난 실행은 세지 않는다");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 로컬 API 는 진행 중인 실행을 지우지 않고, 기다리기는 진행 중일 때만 기다린다. 그래서 삭제 경로
+    /// (`run_delete` 의 `Run::remove` 와 기억에서 빼기)를 기다리는 중에 직접 밟아, 기다리기가 "찾을 수 없다"로 끝나는지 본다.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_ends_when_the_run_is_deleted() {
+        let (state, data) = test_state("wait-delete");
+        let run = running_remote_run(&state);
+        let deleter = {
+            let (state, run) = (state.clone(), run.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                run.remove().unwrap();
+                state.runs.lock().unwrap().remove(&run.id);
+            })
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(wait_for_change(&state, &run.id, 0, 50).await, Err(RemoteError::NotFound));
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+        deleter.await.unwrap();
+        assert!(RemoteError::NotFound.text().contains("찾을 수 없"));
+        // 지운 뒤에 다시 기다려도 찾을 수 없다.
+        assert_eq!(wait_for_change(&state, &run.id, 0, 50).await, Err(RemoteError::NotFound));
         let _ = std::fs::remove_dir_all(&data);
     }
 

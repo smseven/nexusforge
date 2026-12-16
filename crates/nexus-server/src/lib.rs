@@ -30,7 +30,7 @@ use nexus_core::guardrails;
 use nexus_core::history;
 use nexus_core::images;
 use nexus_core::insights::{self, ProposalStore};
-use nexus_core::model::{EventBody, RunStatus};
+use nexus_core::model::{Actor, EventBody, RunStatus};
 use nexus_core::repo::{self, RepoLink};
 use nexus_core::preview::PreviewServer;
 use nexus_core::provider::{AgentProvider, LlmProvider, SimulatedProvider};
@@ -311,54 +311,104 @@ async fn reference_check(State(state): State<Shared>, Json(req): Json<ReferenceC
 async fn create_run(
     state: &Shared,
     sop_id: &str,
-    repo_path: Option<&str>,
+    repo_path: Option<&std::path::Path>,
     config: &mut HarnessConfig,
 ) -> Result<Arc<Run>, ApiError> {
-    let Some(path) = repo_path.map(str::trim).filter(|p| !p.is_empty()) else {
+    let Some(path) = repo_path else {
         return Run::new(sop_id, &state.cfg.data).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e));
     };
     repo::harden(config);
-    let (sop_id, data, source) = (sop_id.to_string(), state.cfg.data.clone(), PathBuf::from(path));
+    let (sop_id, data, source) = (sop_id.to_string(), state.cfg.data.clone(), path.to_path_buf());
     tokio::task::spawn_blocking(move || Run::with_repo(&sop_id, &data, &source))
         .await
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))
 }
 
+/// 요청에 적힌 경로(앞뒤 공백을 뺀 것). 비어 있으면 None.
+fn given_path(path: Option<&str>) -> Option<PathBuf> {
+    path.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// SOP 실행을 시작하는 데 필요한 것. HTTP 형식과 무관하다. 로컬 `start_run` 과 원격 `start_sop` 이 함께 쓴다.
+pub(crate) struct SopStart {
+    pub sop_id: String,
+    pub goal: String,
+    /// 이 실행에 쓸 하네스. None 이면 루트의 harness.toml.
+    pub harness: Option<HarnessConfig>,
+    /// 실행 기록에 남길 하네스 이름("project", "generated", 프리셋 id)
+    pub harness_name: String,
+    /// AI 엔진 id. None 이면 시뮬레이션 에이전트.
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    /// 작업 대상인 기존 git 저장소. None 이면 빈 작업 폴더.
+    pub repo_path: Option<PathBuf>,
+    pub reference_path: Option<String>,
+    pub skip_steps: Vec<String>,
+    pub attachments: Vec<Upload>,
+    /// 원격으로 시작한 계정. 로컬에서 시작하면 None.
+    pub requested_by: Option<Actor>,
+}
+
 async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Result<Json<Value>, ApiError> {
+    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    let (harness_name, harness) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(text) => ("generated", Some(HarnessConfig::parse(text).map_err(bad)?)),
+        None => ("project", None),
+    };
+    let run = begin_sop(&state, SopStart {
+        sop_id: req.sop_id,
+        goal: req.goal,
+        harness,
+        harness_name: harness_name.to_string(),
+        engine: req.engine,
+        model: req.model,
+        repo_path: given_path(req.repo_path.as_deref()),
+        reference_path: req.reference_path,
+        skip_steps: req.skip_steps,
+        attachments: req.attachments,
+        requested_by: None,
+    })
+    .await?;
+    Ok(Json(json!({ "runId": run.id, "repo": run.repo() })))
+}
+
+/// SOP 실행을 만들어 시작한다. 실행 설정 스냅샷(요청자 포함)을 남긴 뒤 엔진을 띄우고 바로 돌아온다.
+pub(crate) async fn begin_sop(state: &Shared, start: SopStart) -> Result<Arc<Run>, ApiError> {
     let root = state.cfg.root.clone();
     let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
     let mut sop = load_sops(&root)
         .map_err(bad)?
         .into_iter()
-        .find(|s| s.id == req.sop_id)
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("SOP '{}' 을(를) 찾을 수 없습니다", req.sop_id)))?;
+        .find(|s| s.id == start.sop_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("SOP '{}' 을(를) 찾을 수 없습니다", start.sop_id)))?;
     if sop.interactive {
         return Err(api_error(StatusCode::BAD_REQUEST, "대화형 SOP 는 대화창에서 시작하세요"));
     }
     // 사람이 뺀 단계는 SOP 에 적어 실행 설정 스냅샷과 함께 고정한다. optional 이 아닌 단계는 뺄 수 없다.
     let mut skip: Vec<String> = Vec::new();
-    for id in req.skip_steps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    for id in start.skip_steps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         if !skip.iter().any(|s| s == id) {
             skip.push(id.to_string());
         }
     }
     sop.skip = skip;
     nexus_core::sop::validate(&sop).map_err(bad)?;
-    let goal = req.goal.trim().to_string();
+    let goal = start.goal.trim().to_string();
     if goal.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "목표를 입력하세요"));
     }
     too_long(&goal)?;
-    let (harness_name, mut config) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
-        Some(text) => ("generated".to_string(), HarnessConfig::parse(text).map_err(bad)?),
-        None => ("project".to_string(), HarnessConfig::load(&root).map_err(bad)?),
+    let harness_name = start.harness_name;
+    let mut config = match start.harness {
+        Some(config) => config,
+        None => HarnessConfig::load(&root).map_err(bad)?,
     };
     // 엔진이 받는 자료 종류. 시뮬레이션이면 None 이고 참조 문서를 연결하지 않는다.
-    let (provider, media_kinds): (Arc<dyn AgentProvider>, Option<Vec<Kind>>) = if let Some(id) = req.engine.as_deref() {
+    let (provider, media_kinds): (Arc<dyn AgentProvider>, Option<Vec<Kind>>) = if let Some(id) = start.engine.as_deref() {
         let spec = load_engines(&root).map_err(bad)?.into_iter().find(|e| e.id == id)
             .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "등록되지 않은 AI 엔진입니다"))?
-            .with_model(req.model.as_deref())
+            .with_model(start.model.as_deref())
             .map_err(bad)?;
         if !is_available(&spec) {
             return Err(api_error(StatusCode::BAD_REQUEST, "선택한 AI 엔진 CLI를 찾을 수 없습니다"));
@@ -371,30 +421,31 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
     } else { (Arc::new(SimulatedProvider::new(&root)), None) };
     let skills = SkillRegistry::load(&root).map_err(bad)?;
     let uploads = match &media_kinds {
-        Some(kinds) => work::decode_uploads(req.attachments, kinds)?,
-        None if req.attachments.is_empty() => Vec::new(),
+        Some(kinds) => work::decode_uploads(start.attachments, kinds)?,
+        None if start.attachments.is_empty() => Vec::new(),
         None => return Err(api_error(StatusCode::BAD_REQUEST, "시뮬레이션 에이전트는 붙인 자료를 보지 않습니다. AI 엔진을 고르거나 자료를 빼세요")),
     };
     let reference = match &media_kinds {
-        Some(kinds) => inspect_reference(req.reference_path.as_deref(), &config, kinds).await?,
+        Some(kinds) => inspect_reference(start.reference_path.as_deref(), &config, kinds).await?,
         None => None,
     };
     // 스냅샷에는 사용자가 고른 하네스를 그대로 남긴다(저장소 보호 규칙은 다시 만들 때 더한다).
     let chosen = config.clone();
-    let run = create_run(&state, &sop.id, req.repo_path.as_deref(), &mut config).await?;
+    let run = create_run(state, &sop.id, start.repo_path.as_deref(), &mut config).await?;
     let attached = work::save_uploads(&attachments::Store::new(run.dir()), &uploads)
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let requested_by = start.requested_by;
     save_snapshot(&run, RunSettings {
         kind: RunKind::Sop,
-        engine: req.engine.clone(),
-        model: req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
+        engine: start.engine.clone(),
+        model: start.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
         harness_name: harness_name.clone(),
         harness: chosen,
         sop: sop.clone(),
         goal: Some(goal.clone()),
         brief: None,
         skills: Some(skills.clone()),
-    });
+    }, requested_by.clone());
     if let Some((folder, prepared)) = &reference {
         run.attach_reference(folder, &prepared.summary());
     }
@@ -405,12 +456,11 @@ async fn start_run(State(state): State<Shared>, Json(req): Json<StartRun>) -> Re
         provider,
         pace_ms: state.cfg.pace_ms,
     });
-    remember_run(&state, &mut state.runs.lock().unwrap(), &run);
+    remember_run(state, &mut state.runs.lock().unwrap(), &run);
     state.sop_runs.lock().unwrap().insert(run.id.clone(), SopRun { engine: engine.clone(), sop: sop.clone(), goal: goal.clone() });
-    let id = run.id.clone();
-    let repo = run.repo().cloned();
-    tokio::spawn(async move { engine.execute_with(run, sop, goal, attached).await });
-    Ok(Json(json!({ "runId": id, "repo": repo })))
+    let started = run.clone();
+    tokio::spawn(async move { engine.execute_by(started, sop, goal, attached, requested_by).await });
+    Ok(run)
 }
 
 fn find_sop_run(state: &Shared, id: &str) -> Result<(Arc<Run>, SopRun), ApiError> {
@@ -427,9 +477,9 @@ fn find_sop_run(state: &Shared, id: &str) -> Result<(Arc<Run>, SopRun), ApiError
 }
 
 /// 실행 설정 스냅샷을 실행 기록 폴더에 남긴다. 남기지 못해도 실행은 시작한다
-/// (그 실행은 서버를 다시 시작한 뒤에 읽기 전용으로만 열린다).
-fn save_snapshot(run: &Run, settings: RunSettings) {
-    if let Err(e) = RunSnapshot::new(settings).and_then(|snapshot| snapshot.save(run.dir())) {
+/// (그 실행은 서버를 다시 시작한 뒤에 읽기 전용으로만 열린다). 요청자는 원격으로 시작한 실행에만 있다.
+fn save_snapshot(run: &Run, settings: RunSettings, requested_by: Option<Actor>) {
+    if let Err(e) = RunSnapshot::new(settings).and_then(|snapshot| snapshot.with_requester(requested_by).save(run.dir())) {
         eprintln!("실행 {} 의 설정 스냅샷을 남기지 못했습니다: {e:#}", run.id);
     }
 }
@@ -791,6 +841,47 @@ fn too_long(text: &str) -> Result<(), ApiError> {
 
 /// 대화 세션을 만든다. 세션마다 격리된 작업 폴더가 하나씩 생긴다.
 async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> Result<Json<Value>, ApiError> {
+    let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    let (harness_name, harness) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(text) => ("generated", Some(HarnessConfig::parse(text).map_err(bad)?)),
+        None => ("project", None),
+    };
+    let session = begin_chat(&state, ChatStart {
+        engine: req.engine,
+        model: req.model,
+        harness,
+        harness_name: harness_name.to_string(),
+        repo_path: given_path(req.repo_path.as_deref()),
+        brief: req.brief,
+        reference_path: req.reference_path,
+        requested_by: None,
+    })
+    .await?;
+    Ok(Json(json!({
+        "sessionId": session.run.id,
+        "engine": session.engine_name(),
+        "harness": harness_name,
+        "workspace": session.run.workspace().to_string_lossy(),
+        "repo": session.run.repo(),
+    })))
+}
+
+/// 대화를 시작하는 데 필요한 것. HTTP 형식과 무관하다. 로컬 `start_chat` 과 원격 `start_chat` 이 함께 쓴다.
+pub(crate) struct ChatStart {
+    pub engine: String,
+    pub model: Option<String>,
+    /// 이 대화에 쓸 하네스. None 이면 루트의 harness.toml.
+    pub harness: Option<HarnessConfig>,
+    pub harness_name: String,
+    pub repo_path: Option<PathBuf>,
+    pub brief: Option<String>,
+    pub reference_path: Option<String>,
+    /// 원격으로 시작한 계정. 로컬에서 시작하면 None.
+    pub requested_by: Option<Actor>,
+}
+
+/// 대화 세션을 만들어 서버의 기억에 넣는다. 지시는 받지 않은 채로 돌아온다.
+pub(crate) async fn begin_chat(state: &Shared, start: ChatStart) -> Result<Arc<ChatSession>, ApiError> {
     let root = state.cfg.root.clone();
     let bad = |e: anyhow::Error| api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
     let sop = load_sops(&root)
@@ -801,9 +892,9 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
     let spec = load_engines(&root)
         .map_err(bad)?
         .into_iter()
-        .find(|e| e.id == req.engine)
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("엔진 '{}' 을(를) 찾을 수 없습니다", req.engine)))?
-        .with_model(req.model.as_deref())
+        .find(|e| e.id == start.engine)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("엔진 '{}' 을(를) 찾을 수 없습니다", start.engine)))?
+        .with_model(start.model.as_deref())
         .map_err(bad)?;
     if !is_available(&spec) {
         return Err(api_error(
@@ -811,47 +902,40 @@ async fn start_chat(State(state): State<Shared>, Json(req): Json<StartChat>) -> 
             format!("'{}' CLI 가 설치돼 있지 않습니다. {}", spec.id, spec.login_hint.clone().unwrap_or_default()),
         ));
     }
-    let (harness_name, mut config) = match req.harness_toml.as_deref().filter(|t| !t.trim().is_empty()) {
-        Some(text) => ("generated", HarnessConfig::parse(text).map_err(bad)?),
-        None => ("project", HarnessConfig::load(&root).map_err(bad)?),
+    let harness_name = start.harness_name;
+    let mut config = match start.harness {
+        Some(config) => config,
+        None => HarnessConfig::load(&root).map_err(bad)?,
     };
     // 엔진 CLI 는 작업 폴더가 아닌 빈 폴더에서 실행해, 엔진이 작업 폴더를 직접 건드릴 여지를 없앤다.
     let engine_cwd = state.cfg.data.join("engine-cwd");
     std::fs::create_dir_all(&engine_cwd).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let engine_name = spec.name.clone();
     let model = Arc::new(CliModel { spec, cwd: engine_cwd });
     let skills = SkillRegistry::load(&root).map_err(bad)?;
-    let brief = req.brief.as_deref().unwrap_or_default();
+    let brief = start.brief.as_deref().unwrap_or_default();
     too_long(brief)?;
-    let reference = inspect_reference(req.reference_path.as_deref(), &config, &model.media_kinds()).await?;
+    let reference = inspect_reference(start.reference_path.as_deref(), &config, &model.media_kinds()).await?;
     let chosen = config.clone();
-    let run = create_run(&state, &sop.id, req.repo_path.as_deref(), &mut config).await?;
+    let run = create_run(state, &sop.id, start.repo_path.as_deref(), &mut config).await?;
     save_snapshot(&run, RunSettings {
         kind: RunKind::Chat,
-        engine: Some(req.engine.clone()),
-        model: req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
-        harness_name: harness_name.to_string(),
+        engine: Some(start.engine.clone()),
+        model: start.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
+        harness_name,
         harness: chosen,
         sop: sop.clone(),
         goal: None,
         brief: Some(brief.trim().to_string()).filter(|b| !b.is_empty()),
         skills: Some(skills.clone()),
-    });
+    }, start.requested_by);
     if let Some((folder, prepared)) = &reference {
         run.attach_reference(folder, &prepared.summary());
     }
     let session = ChatSession::with_run(run, &sop, model, config, skills, &state.cfg.data).map_err(bad)?;
     session.set_brief(brief);
-    let id = session.run.id.clone();
-    remember_run(&state, &mut state.runs.lock().unwrap(), &session.run);
-    state.chats.lock().unwrap().insert(id.clone(), session.clone());
-    Ok(Json(json!({
-        "sessionId": id,
-        "engine": engine_name,
-        "harness": harness_name,
-        "workspace": session.run.workspace().to_string_lossy(),
-        "repo": session.run.repo(),
-    })))
+    remember_run(state, &mut state.runs.lock().unwrap(), &session.run);
+    state.chats.lock().unwrap().insert(session.run.id.clone(), session.clone());
+    Ok(session)
 }
 
 fn find_chat(state: &Shared, id: &str) -> Result<Arc<ChatSession>, ApiError> {
@@ -889,13 +973,26 @@ async fn chat_message(
     Path(id): Path<String>,
     Json(req): Json<ChatMessage>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = find_chat(&state, &id)?;
-    let text = req.text.trim().to_string();
-    if text.is_empty() && req.attachments.is_empty() {
+    post_message(&state, &id, req.text, req.attachments, None).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 대화에 지시를 보내고 처리를 띄운 뒤 바로 돌아온다. `by` 는 원격으로 지시한 계정이고, 로컬에서 지시하면 None.
+/// 에이전트가 아직 앞선 지시를 처리하는 중이면 409 다.
+pub(crate) async fn post_message(
+    state: &Shared,
+    id: &str,
+    text: String,
+    attachments: Vec<Upload>,
+    by: Option<Actor>,
+) -> Result<(), ApiError> {
+    let session = find_chat(state, id)?;
+    let text = text.trim().to_string();
+    if text.is_empty() && attachments.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "메시지를 입력하세요"));
     }
     // 턴을 시작하기 전에 모든 자료를 확인한다: 형식, 크기, 이미지·PDF 는 이 대화의 엔진이 받는지.
-    let uploads = work::decode_uploads(req.attachments, &session.media_kinds())?;
+    let uploads = work::decode_uploads(attachments, &session.media_kinds())?;
     if !session.try_begin() {
         return Err(api_error(StatusCode::CONFLICT, "에이전트가 아직 작업 중입니다"));
     }
@@ -906,8 +1003,8 @@ async fn chat_message(
             return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
         }
     };
-    tokio::spawn(session.run_turn_with(text, saved));
-    Ok(Json(json!({ "ok": true })))
+    tokio::spawn(session.run_turn_by(text, saved, by));
+    Ok(())
 }
 
 /// 대화에 붙인 자료의 내용. 화면이 썸네일과 열어 보기에 쓴다. 보관할 때 정한 이름으로만 읽는다.
