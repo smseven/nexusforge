@@ -227,7 +227,7 @@ pub(crate) async fn list_files(state: &Shared, id: &str) -> Reply {
         bytes += line.len() + 1;
         out.push(line);
     }
-    Ok(out.join("\n"))
+    Ok(hide_source(out.join("\n"), &run))
 }
 
 pub(crate) async fn read_file(state: &Shared, id: &str, path: &str) -> Reply {
@@ -266,7 +266,7 @@ pub(crate) async fn read_file(state: &Shared, id: &str, path: &str) -> Reply {
     if truncated {
         out.push_str(&format!("\n---- 잘림: 앞 {} KB 만 보였습니다(전체 {size} B)", CONTENT_LIMIT / 1024));
     }
-    Ok(out)
+    Ok(hide_source(out, &run))
 }
 
 pub(crate) async fn get_changes(state: &Shared, id: &str) -> Reply {
@@ -304,7 +304,8 @@ pub(crate) async fn get_changes(state: &Shared, id: &str) -> Reply {
     Ok(hide_source(out.join("\n"), &run))
 }
 
-/// 저장소를 연결한 실행이면 그 원본 경로를 글에서 지운다.
+/// 저장소를 연결한 실행이면 그 원본 경로를 글에서 지운다. 실행을 다루는 네 도구(`get_run`, `list_files`, `read_file`,
+/// `get_changes`)가 모두 거친다. 원본이 `remote.toml` 에서 빠진 프로젝트여도 `scrub` 과 상관없이 지워진다.
 fn hide_source(text: String, run: &Run) -> String {
     match run.repo() {
         Some(link) => super::hide_path(text, &link.source),

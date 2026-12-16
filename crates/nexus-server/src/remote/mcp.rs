@@ -22,12 +22,19 @@
 //!   tokio task-local 로는 전해지지 않는다. Identity 가 없으면 도구는 오류를 낸다(익명으로 돌지 않는다).
 //! - 안내문: `ServerHandler::get_info` 가 돌려주는 `ServerConfig::with_instructions(...)`(`ServerInfo` 는 옛 이름). `initialize` 응답의
 //!   `instructions` 로 나간다.
-//! - 스코프: 도구는 HTTP 상태를 정할 수 없어, 모자란 스코프는 `insufficient_scope` 와 스코프 이름을 적은 도구 오류로 알린다.
+//! - 스코프: 도구는 HTTP 상태를 정할 수 없다. 그래서 `Gate::protect` 안쪽·rmcp 바깥의 층(`scope_gate`)이 본문의
+//!   `tools/call` 도구 이름을 보고, 모자라면 403 과 `WWW-Authenticate: Bearer error="insufficient_scope"` 로 답한다.
+//!   도구 안의 `caller` 도 같은 표(`TOOL_SCOPES`)로 한 번 더 본다.
 
 use std::sync::Arc;
 
 use authgate::Identity;
+use axum::body::Body;
+use axum::extract::{Request, State};
 use axum::http::request::Parts;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::Router;
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
@@ -37,29 +44,47 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::read;
 use crate::Shared;
 
-/// 원격에서 쓸 수 있는 도구 전부(설계서 7절의 표). 승인, 커밋, push, 삭제, 되돌리기, 내보내기, 관리, 폴더 둘러보기,
-/// 미리보기 도구는 두지 않는다.
-pub(crate) const TOOLS: [&str; 12] = [
-    "list_sops",
-    "list_engines",
-    "list_projects",
-    "start_sop",
-    "start_chat",
-    "send_message",
-    "get_run",
-    "list_runs",
-    "stop_run",
-    "list_files",
-    "read_file",
-    "get_changes",
-];
-
 pub(crate) const READ: &str = "nexus:read";
 pub(crate) const RUN: &str = "nexus:run";
+
+/// 원격에서 쓸 수 있는 도구 전부와 각 도구에 필요한 스코프(설계서 7절의 표). 승인, 커밋, push, 삭제, 되돌리기,
+/// 내보내기, 관리, 폴더 둘러보기, 미리보기 도구는 두지 않는다. 스코프 층(`scope_gate`)과 도구 안의 검사(`caller`)가
+/// 모두 이 표를 본다.
+const TOOL_SCOPES: [(&str, &str); 12] = [
+    ("list_sops", READ),
+    ("list_engines", READ),
+    ("list_projects", READ),
+    ("start_sop", RUN),
+    ("start_chat", RUN),
+    ("send_message", RUN),
+    ("get_run", READ),
+    ("list_runs", READ),
+    ("stop_run", RUN),
+    ("list_files", READ),
+    ("read_file", READ),
+    ("get_changes", READ),
+];
+
+/// 도구 이름(`TOOL_SCOPES` 에서 만든다)
+pub(crate) const TOOLS: [&str; 12] = {
+    let mut names = [""; 12];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = TOOL_SCOPES[i].0;
+        i += 1;
+    }
+    names
+};
+
+/// 도구에 필요한 스코프. 표에 없는 이름이면 None.
+pub(crate) fn scope_of(tool: &str) -> Option<&'static str> {
+    TOOL_SCOPES.iter().find(|(name, _)| *name == tool).map(|(_, scope)| *scope)
+}
 
 /// `initialize` 때 클라이언트에 보여 주는 안내문
 const INSTRUCTIONS: &str = "NexusForge 원격 서버입니다. \
@@ -74,8 +99,10 @@ Results are published by the person through the publish_url.";
 type Reply = Result<String, String>;
 
 /// 이 요청의 호출자. `Gate::protect` 가 요청마다 bearer 토큰으로 확인해 넣은 것이고, 없으면 도구를 돌리지 않는다.
-fn caller(parts: &Parts, scope: &str) -> Result<Identity, String> {
+/// 스코프는 `scope_gate` 가 HTTP 403 으로 먼저 막는다. 이것은 두 번째 방어선이다(표에 없는 이름이면 거절).
+fn caller(parts: &Parts, tool: &str) -> Result<Identity, String> {
     let who = parts.extensions.get::<Identity>().cloned().ok_or("인증 정보가 없는 요청이라 처리하지 않습니다")?;
+    let scope = scope_of(tool).ok_or("알 수 없는 도구입니다")?;
     if !who.has(scope) {
         return Err(format!("insufficient_scope: 이 도구에는 {scope} 스코프가 필요합니다"));
     }
@@ -135,75 +162,75 @@ impl Nexus {
 impl Nexus {
     #[tool(description = "SOP 목록: id, 이름, 설명, 단계(뺄 수 있는 단계 표시). Lists the SOPs and their steps.")]
     async fn list_sops(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, READ)?;
+        caller(&parts, "list_sops")?;
         self.done(read::list_sops(&self.state))
     }
 
     #[tool(description = "쓸 수 있는 AI 엔진 id 와 모델 id. Lists the available engines and models.")]
     async fn list_engines(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, READ)?;
+        caller(&parts, "list_engines")?;
         self.done(read::list_engines(&self.state))
     }
 
     #[tool(description = "작업할 수 있는 프로젝트의 id 와 이름. Lists the projects (id and name).")]
     async fn list_projects(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, READ)?;
+        caller(&parts, "list_projects")?;
         self.done(read::list_projects(&self.state))
     }
 
     #[tool(description = "SOP 실행을 시작한다(아직 쓸 수 없음). Starts an SOP run (not available yet).")]
     async fn start_sop(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, RUN)?;
+        caller(&parts, "start_sop")?;
         Err(not_yet())
     }
 
     #[tool(description = "대화형 개발을 시작한다(아직 쓸 수 없음). Starts an interactive chat (not available yet).")]
     async fn start_chat(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, RUN)?;
+        caller(&parts, "start_chat")?;
         Err(not_yet())
     }
 
     #[tool(description = "대화에 지시를 보낸다(아직 쓸 수 없음). Sends an instruction to a chat (not available yet).")]
     async fn send_message(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, RUN)?;
+        caller(&parts, "send_message")?;
         Err(not_yet())
     }
 
     #[tool(description = "실행의 상태와 after_seq 뒤의 기록 요약, 다음에 이어 읽을 next_seq. \
 Returns a run's status and a summary of its events after after_seq.")]
     async fn get_run(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<GetRunArgs>) -> Reply {
-        caller(&parts, READ)?;
+        caller(&parts, "get_run")?;
         self.done(read::get_run(&self.state, &args.run_id, args.after_seq.unwrap_or(0)))
     }
 
     #[tool(description = "원격으로 시작한 실행 목록. 기본은 내가 시작한 것, all=true 면 모두. Lists remote runs.")]
     async fn list_runs(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<ListRunsArgs>) -> Reply {
-        let who = caller(&parts, READ)?;
+        let who = caller(&parts, "list_runs")?;
         self.done(read::list_runs(&self.state, &who, args.all.unwrap_or(false)).await)
     }
 
     #[tool(description = "실행을 멈춘다(아직 쓸 수 없음). Stops a run (not available yet).")]
     async fn stop_run(&self, Extension(parts): Extension<Parts>) -> Reply {
-        caller(&parts, RUN)?;
+        caller(&parts, "stop_run")?;
         Err(not_yet())
     }
 
     #[tool(description = "실행의 작업 폴더 파일 목록. Lists the files in a run's workspace.")]
     async fn list_files(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<RunArgs>) -> Reply {
-        caller(&parts, READ)?;
+        caller(&parts, "list_files")?;
         self.done(read::list_files(&self.state, &args.run_id).await)
     }
 
     #[tool(description = "작업 폴더의 글 파일 하나(최대 256KB, 넘으면 잘림). 보호 경로는 읽지 않는다. \
 Reads a text file from a run's workspace (up to 256 KB).")]
     async fn read_file(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<ReadFileArgs>) -> Reply {
-        caller(&parts, READ)?;
+        caller(&parts, "read_file")?;
         self.done(read::read_file(&self.state, &args.run_id, &args.path).await)
     }
 
     #[tool(description = "저장소를 연결한 실행의 변경 요약과 diff(최대 256KB). Shows a repository run's changes and diff.")]
     async fn get_changes(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<RunArgs>) -> Reply {
-        caller(&parts, READ)?;
+        caller(&parts, "get_changes")?;
         self.done(read::get_changes(&self.state, &args.run_id).await)
     }
 }
@@ -235,8 +262,61 @@ pub(crate) fn service(state: Shared) -> Router {
         .with_json_response(true)
         .with_sse_keep_alive(None)
         .with_allowed_hosts([authority]);
+    let public_url: Arc<str> = state.remote.as_ref().map(|remote| remote.gate.config().public_url.as_str()).unwrap_or_default().into();
     let service = StreamableHttpService::new(move || Ok(Nexus { state: state.clone() }), Arc::new(NeverSessionManager::default()), config);
-    Router::new().route_service(super::RESOURCE_PATH, service)
+    // `Gate::protect` 안쪽(Identity 가 들어 있다), rmcp 바깥에서 스코프를 본다.
+    Router::new().route_service(super::RESOURCE_PATH, service).layer(middleware::from_fn_with_state(public_url, scope_gate))
+}
+
+/// 스코프 층이 읽는 본문의 최대 크기. 공개 라우터의 `host_guard` 가 이미 같은 한도(1MB)를 씌운다.
+const BODY_LIMIT: usize = 1 << 20;
+
+/// `tools/call` 의 도구에 필요한 스코프가 토큰에 없으면 rmcp 에 넘기기 전에 403 과
+/// `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."` 로 답한다(설계서 7절). 클라이언트는 이것을 보고
+/// 더 넓은 스코프를 요청할 수 있다. JSON-RPC 묶음(배열)이면 하나라도 모자라면 403 이다. JSON 이 아닌 본문, 다른 메서드,
+/// 표에 없는 도구는 그대로 rmcp 에 넘긴다(rmcp 가 오류로 답하고, 도구 안의 `caller` 가 한 번 더 본다).
+/// 본문은 읽은 그대로 다시 넘긴다.
+async fn scope_gate(State(public_url): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, BODY_LIMIT).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    if let Some(who) = parts.extensions.get::<Identity>() {
+        if let Some(scope) = missing_scope(who, &bytes) {
+            return insufficient_scope(&public_url, scope);
+        }
+    }
+    next.run(Request::from_parts(parts, Body::from(bytes))).await
+}
+
+/// 본문의 `tools/call` 가운데 토큰에 없는 스코프가 필요한 첫 도구의 스코프
+fn missing_scope(who: &Identity, body: &[u8]) -> Option<&'static str> {
+    let message: Value = serde_json::from_slice(body).ok()?;
+    let calls: Vec<&Value> = match &message {
+        Value::Array(items) => items.iter().collect(),
+        single => vec![single],
+    };
+    calls
+        .into_iter()
+        .filter(|call| call["method"] == "tools/call")
+        .filter_map(|call| scope_of(call["params"]["name"].as_str()?))
+        .find(|scope| !who.has(scope))
+}
+
+/// RFC 6750 의 `insufficient_scope`. `resource_metadata` 는 authgate 의 401 과 같은 꼴로 붙인다.
+fn insufficient_scope(public_url: &str, scope: &str) -> Response {
+    let challenge = format!(
+        r#"Bearer error="insufficient_scope", scope="{scope}", resource_metadata="{public_url}/.well-known/oauth-protected-resource""#
+    );
+    let body = serde_json::json!({
+        "error": "insufficient_scope",
+        "error_description": format!("이 도구에는 {scope} 스코프가 필요합니다"),
+    });
+    let mut response = (StatusCode::FORBIDDEN, axum::Json(body)).into_response();
+    if let Ok(value) = HeaderValue::from_str(&challenge) {
+        response.headers_mut().insert(header::WWW_AUTHENTICATE, value);
+    }
+    response
 }
 
 #[cfg(test)]
@@ -250,6 +330,54 @@ mod tests {
         let mut documented: Vec<String> = TOOLS.iter().map(|name| name.to_string()).collect();
         documented.sort();
         assert_eq!(served, documented);
+    }
+
+    #[test]
+    fn every_tool_has_a_scope() {
+        for tool in TOOLS {
+            assert!(matches!(scope_of(tool), Some(READ | RUN)), "{tool}");
+        }
+        for tool in ["start_sop", "start_chat", "send_message", "stop_run"] {
+            assert_eq!(scope_of(tool), Some(RUN), "{tool}");
+        }
+        assert_eq!(TOOLS.iter().filter(|tool| scope_of(tool) == Some(READ)).count(), 8);
+        assert_eq!(scope_of("approve"), None);
+    }
+
+    fn identity(scopes: &[&str]) -> Identity {
+        Identity {
+            account_id: "a".into(),
+            name: "n".into(),
+            email: "e@example.com".into(),
+            role: "viewer".into(),
+            client_id: "c".into(),
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn call(tool: &str) -> Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": {} } })
+    }
+
+    #[test]
+    fn the_scope_gate_reads_single_calls_and_batches() {
+        let viewer = identity(&[READ]);
+        let member = identity(&[READ, RUN]);
+        let bytes = |v: &Value| serde_json::to_vec(v).unwrap();
+        assert_eq!(missing_scope(&viewer, &bytes(&call("start_sop"))), Some(RUN));
+        assert_eq!(missing_scope(&viewer, &bytes(&call("list_sops"))), None);
+        assert_eq!(missing_scope(&member, &bytes(&call("start_sop"))), None);
+        assert_eq!(missing_scope(&identity(&[]), &bytes(&call("get_run"))), Some(READ));
+        // 묶음은 하나라도 모자라면 막는다.
+        let batch = serde_json::json!([call("list_sops"), call("stop_run")]);
+        assert_eq!(missing_scope(&viewer, &bytes(&batch)), Some(RUN));
+        assert_eq!(missing_scope(&member, &bytes(&batch)), None);
+        // 다른 메서드, 표에 없는 도구, JSON 이 아닌 본문은 넘긴다.
+        let list = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        assert_eq!(missing_scope(&identity(&[]), &bytes(&list)), None);
+        assert_eq!(missing_scope(&viewer, &bytes(&call("approve"))), None);
+        assert_eq!(missing_scope(&viewer, b"not json"), None);
+        assert_eq!(missing_scope(&viewer, b""), None);
     }
 
     #[test]

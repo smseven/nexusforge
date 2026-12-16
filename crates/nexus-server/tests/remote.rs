@@ -694,19 +694,43 @@ async fn scopes_and_unfinished_tools() {
     let app = remote_app("mcp-scopes");
     let viewer = token_for(&app, "park", "viewer").await;
     let member = token_for(&app, "kim", "member").await;
+    let call = |tool: &str| serde_json::json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": tool, "arguments": {} } });
     for tool in ["start_sop", "start_chat", "send_message", "stop_run"] {
-        let (text, error) = tool_text(&mcp_call(&app, &viewer, tool, serde_json::json!({})).await);
-        assert!(error && text.contains("nexus:run") && text.contains("insufficient_scope"), "{tool}: {text}");
+        // 스코프가 모자라면 rmcp 에 닿기 전에 403 과 insufficient_scope 다.
+        let (status, headers, body) = mcp_post(&app, Some(&viewer), PUBLIC_HOST, call(tool)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{tool}: {body}");
+        assert_insufficient_scope(&headers, "nexus:run");
+        assert_eq!(body["error"], "insufficient_scope", "{tool}: {body}");
         let (text, error) = tool_text(&mcp_call(&app, &member, tool, serde_json::json!({})).await);
         assert!(error && text.contains("아직"), "{tool}: {text}");
     }
+    // 읽기 도구는 viewer 에게도 된다.
+    let (status, _, body) = mcp_post(&app, Some(&viewer), PUBLIC_HOST, call("list_sops")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 묶음(배열)은 하나라도 모자라면 403 이다.
+    let batch = serde_json::json!([call("list_sops"), call("stop_run")]);
+    let (status, headers, _) = mcp_post(&app, Some(&viewer), PUBLIC_HOST, batch).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_insufficient_scope(&headers, "nexus:run");
+    // JSON 이 아닌 본문은 스코프 층이 막지 않고 rmcp 가 답한다.
+    let request = Request::post("/mcp")
+        .header("host", PUBLIC_HOST)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", PROTOCOL)
+        .header("authorization", format!("Bearer {viewer}"))
+        .body(Body::from("{not json"))
+        .unwrap();
+    let reply = send_request(&app.public(), request).await;
+    assert_ne!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
 
     // 호출한 사람은 요청마다 토큰에서 다시 읽는다: 역할을 낮추면 바로 다음 호출부터 run 스코프가 없고,
     // 연결을 끊으면 다음 호출이 401 이다.
     let admin = app.gate().admin();
     admin.set_role("kim", "viewer").unwrap();
-    let (text, error) = tool_text(&mcp_call(&app, &member, "start_sop", serde_json::json!({})).await);
-    assert!(error && text.contains("insufficient_scope"), "{text}");
+    let (status, headers, _) = mcp_post(&app, Some(&member), PUBLIC_HOST, call("start_sop")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_insufficient_scope(&headers, "nexus:run");
     let (text, error) = tool_text(&mcp_call(&app, &member, "list_sops", serde_json::json!({})).await);
     assert!(!error, "{text}");
     for grant in admin.grants().into_iter().filter(|g| g.account_id == "kim") {
@@ -715,6 +739,15 @@ async fn scopes_and_unfinished_tools() {
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
     let (status, _, _) = mcp_post(&app, Some(&member), PUBLIC_HOST, body).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// 403 의 `WWW-Authenticate`: RFC 6750 의 insufficient_scope, 필요한 스코프, authgate 의 401 과 같은 resource_metadata
+fn assert_insufficient_scope(headers: &axum::http::HeaderMap, scope: &str) {
+    let challenge = headers.get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    assert!(challenge.starts_with("Bearer "), "{challenge}");
+    assert!(challenge.contains(r#"error="insufficient_scope""#), "{challenge}");
+    assert!(challenge.contains(&format!(r#"scope="{scope}""#)), "{challenge}");
+    assert!(challenge.contains(&format!(r#"resource_metadata="{PUBLIC_URL}/.well-known/oauth-protected-resource""#)), "{challenge}");
 }
 
 #[tokio::test]
@@ -806,6 +839,17 @@ async fn get_changes_shows_the_diff_without_the_source_path() {
     assert_no_local_paths(&app, &text);
     let (text, _) = tool_text(&mcp_call(&app, &token, "get_run", serde_json::json!({ "run_id": id })).await);
     assert!(text.contains(&format!("저장소 연결: 결과 브랜치 nexus/{id}")), "{text}");
+    assert!(!text.contains(&*shown) && !text.contains(&shown.replace('\\', "/")), "{text}");
+
+    // 원본 저장소가 remote.toml 의 프로젝트가 아니어도(프로젝트에서 빠졌어도) 파일 내용과 목록에 그 경로가 나오지 않는다.
+    let workspace = app.data.join("runs").join(&id).join("workspace");
+    std::fs::write(workspace.join("notes.txt"), format!("원본: {shown}\n다른 표기: {}\n", shown.replace('\\', "/"))).unwrap();
+    let (text, error) = tool_text(&mcp_call(&app, &token, "read_file", serde_json::json!({ "run_id": id, "path": "notes.txt" })).await);
+    assert!(!error, "{text}");
+    assert!(text.contains("원본: <이 PC 의 경로>") && text.contains("다른 표기: <이 PC 의 경로>"), "{text}");
+    assert!(!text.contains(&*shown) && !text.contains(&shown.replace('\\', "/")), "{text}");
+    let (text, error) = tool_text(&mcp_call(&app, &token, "list_files", serde_json::json!({ "run_id": id })).await);
+    assert!(!error && text.contains("notes.txt"), "{text}");
     assert!(!text.contains(&*shown) && !text.contains(&shown.replace('\\', "/")), "{text}");
 
     app.built.control.shutdown().await;
