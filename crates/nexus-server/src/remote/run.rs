@@ -163,7 +163,9 @@ pub(crate) async fn send_message(state: &Shared, who: &Identity, id: &str, text:
 }
 
 /// 진행 중인 SOP 는 다음 안전한 지점에서 멈추고(`run.stopped`), 대화는 처리 중인 지시를 끊는다. 로컬과 같은 동작이다.
+/// 누가 멈췄는지는 이벤트에 칸이 없으므로(대화 중지는 이벤트도 없다) 계정 감사 기록에 실행 id 만 적는다.
 pub(crate) async fn stop_run(state: &Shared, who: &Identity, id: &str) -> Reply {
+    let remote = remote_of(state)?;
     let run = owned(state, id, who)?;
     let before = last_seq(&run);
     let chat = state.chats.lock().unwrap().get(&run.id).cloned();
@@ -175,5 +177,6 @@ pub(crate) async fn stop_run(state: &Shared, who: &Identity, id: &str) -> Reply 
             }
         }
     }
+    remote.gate.audit("run.stopped", Some(&who.account_id), Some(&run.id));
     Ok(report(state, &run, before))
 }

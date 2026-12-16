@@ -1107,6 +1107,19 @@ async fn only_the_starter_can_stop_or_message() {
     let (text, error) = tool_text(&mcp_call(&app, &kim, "stop_run", serde_json::json!({ "run_id": sop })).await);
     assert!(!error, "{text}");
     until_status(&app, &kim, &sop, "stopped").await;
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "stop_run", serde_json::json!({ "run_id": chat })).await);
+    assert!(!error, "{text}");
+
+    // 누가 멈췄는지는 계정 감사 기록에 남는다(실행 id 만). 거절된 중지는 남지 않는다.
+    let audit = std::fs::read_to_string(app.data.join("remote").join("audit.jsonl")).unwrap();
+    let stops: Vec<serde_json::Value> =
+        audit.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).filter(|e| e["kind"] == "run.stopped").collect();
+    assert_eq!(stops.len(), 2, "{audit}");
+    for (entry, id) in stops.iter().zip([&sop, &chat]) {
+        assert_eq!(entry["account_id"], "kim", "{entry}");
+        assert_eq!(entry["detail"], id.as_str(), "{entry}");
+    }
+    assert!(!stops.iter().any(|e| e["account_id"] == "lee"), "{audit}");
     app.built.control.shutdown().await;
 }
 

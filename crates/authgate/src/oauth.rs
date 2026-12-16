@@ -608,7 +608,7 @@ impl OAuth {
     }
 
     /// 감사 기록을 남긴다. 토큰·코드·verifier 는 넣지 않는다.
-    fn audit(
+    pub(crate) fn audit(
         &self,
         kind: &str,
         account_id: Option<&str>,

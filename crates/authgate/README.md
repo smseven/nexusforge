@@ -135,6 +135,8 @@ async fn hello_post(
   `set_role(id, role)`, `accounts()`
 - `grants()`, `revoke_grant(grant_id)`: 연결(갱신할 수 있는 토큰 묶음) 목록과 폐기
 
+`gate.audit(kind, account_id, detail)` 은 앱의 일을 authgate 의 감사 기록(`audit.jsonl`)에 한 줄 남긴다. 비밀값은 넣지 않는다.
+
 ## 경로
 
 | 경로 | 내용 |

@@ -139,6 +139,12 @@ impl Gate {
         &self.0.config
     }
 
+    /// 앱(host application)의 일을 authgate 의 감사 기록에 한 줄 남긴다. 시각은 Gate 의 시계로 적는다.
+    /// 비밀번호·토큰·코드 같은 비밀값은 `detail` 에 넣지 않는다. 쓰지 못해도 authgate 의 다른 기록처럼 무시한다.
+    pub fn audit(&self, kind: &str, account_id: Option<&str>, detail: Option<&str>) {
+        self.0.oauth.audit(kind, account_id, None, None, detail);
+    }
+
     pub(crate) fn accounts(&self) -> &Arc<Accounts> {
         &self.0.accounts
     }
@@ -611,6 +617,21 @@ mod tests {
         let headers = response.headers().clone();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         Reply { status, headers, body }
+    }
+
+    #[test]
+    fn app_events_land_in_the_audit_log() {
+        let fx = fixture();
+        fx.gate.audit("app.event", Some("kim"), Some("item-1"));
+        fx.gate.audit("app.other", None, None);
+        let text = std::fs::read_to_string(fx._dir.path().join("audit.jsonl")).unwrap();
+        let entries: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let event = entries.iter().find(|e| e["kind"] == "app.event").expect("앱의 기록이 있어야 한다");
+        assert_eq!(event["account_id"], "kim");
+        assert_eq!(event["detail"], "item-1");
+        assert_eq!(event["at"], 1_000_000_000u64, "Gate 의 시계로 적는다");
+        let other = entries.iter().find(|e| e["kind"] == "app.other").unwrap();
+        assert!(other.get("account_id").is_none_or(Value::is_null), "{other}");
     }
 
     fn get_req(uri: &str) -> Request<Body> {
