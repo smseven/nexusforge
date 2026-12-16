@@ -378,3 +378,107 @@ async fn publish_page_is_behind_the_host_guard() {
     let (status, _) = send(&public, "GET", "/publish/0123456789ab", Some(PUBLIC_HOST)).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
 }
+
+/// 리뷰 게이트 하나가 있는 SOP 와 그 시뮬레이션 대본. 리뷰어는 언제나 P1 을 남기고, 재작업 한도(1번)를 넘겨 실행이 실패로 끝난다.
+fn add_p1_sop(app: &RemoteApp) {
+    let sop = "id: p1-review\nname: P1 리뷰\ndescription: 리뷰 P1 이 남는다\nroles:\n  - { id: builder, name: Builder, title: 구현, kind: agent }\n  \
+- { id: reviewer, name: Reviewer, title: 리뷰, kind: agent, access: read }\n  - { id: harness, name: Harness, title: 검증, kind: harness }\nsteps:\n  \
+- { id: build, role: builder, title: 구현 }\n  - { id: review, role: reviewer, title: 코드 리뷰, gate: review, max_rounds: 1, rework: build }\n  \
+- { id: exit, role: harness, title: 완료, gate: exit }\n";
+    std::fs::write(app.root.join("sops/p1-review.yaml"), sop).unwrap();
+    let script = "steps:\n  build:\n    attempts:\n      - - write: { path: src/app.mjs, content: \"export const v = 1;\\n\" }\n  review:\n    attempts:\n      \
+- - finding: { priority: P1, path: src/app.mjs, line: 1, message: \"<b>검증</b>이 없습니다\" }\n";
+    std::fs::write(app.root.join("sops/p1-review.sim.yaml"), script).unwrap();
+}
+
+#[tokio::test]
+async fn open_review_p1_needs_the_checkbox() {
+    let (app, repos) = publish_app("p1", true);
+    add_p1_sop(&app);
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let args = serde_json::json!({ "sop_id": "p1-review", "goal": "P1 이 남는 실행", "project": "shop" });
+    let (id, _) = start_remote_sop(&app, &kim, args).await;
+    until_status(&app, &kim, &id, "failed").await;
+    assert!(events_of(&app, &id, "review.checked").iter().all(|e| e["blocking"] == 1));
+
+    // 남은 P1 지적을 리뷰어 에이전트의 말로 보여 주고(이스케이프), 확인 표시 칸을 둔다.
+    let page = open_publish(&mut browser, &app, &id).await;
+    for needle in ["리뷰어 에이전트", "&lt;b&gt;검증&lt;/b&gt;이 없습니다", "src/app.mjs:1", r#"name="p1_reviewed""#] {
+        assert!(page.body.contains(needle), "{needle}: {}", page.body);
+    }
+    assert!(!page.body.contains("<b>검증"), "{}", page.body);
+    // 확인 표시 없이 보낸 폼(손으로 만든 POST 포함)은 409 이고 아무것도 커밋하지 않는다.
+    let public = app.public();
+    let refused = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "P1 무시")]).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(refused.body.contains("P1"), "{}", refused.body);
+    assert_nothing_published(&repos, &id);
+    assert!(events_of(&app, &id, "repo.committed").is_empty());
+
+    let done = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "P1 확인"), ("p1_reviewed", "true")]).await;
+    assert_eq!(done.location(), publish_path(&id));
+    assert!(refs(&repos.origin).contains(&format!("refs/heads/nexus/{id}")));
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_member_lowered_to_viewer_cannot_publish() {
+    let (app, repos) = publish_app("viewer", true);
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = stopped_run(&app, &kim).await;
+    let page = open_publish(&mut browser, &app, &id).await;
+    app.gate().admin().set_role("kim", "viewer").unwrap();
+
+    // 읽기는 되지만 버튼은 없고, 보내면 403 이다.
+    let shown = open_publish(&mut browser, &app, &id).await;
+    assert!(shown.body.contains("보는 사람(viewer)") && shown.body.contains("feature.mjs"), "{}", shown.body);
+    assert!(!shown.body.contains("커밋하고 올리기</button>") && !shown.body.contains("다시 올리기</button>"), "{}", shown.body);
+    let public = app.public();
+    let done = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "보는 사람")]).await;
+    assert_eq!(done.status, StatusCode::FORBIDDEN, "{}", done.body);
+    let again = browser.submit(&public, &format!("{}/push", publish_path(&id)), &page.body, &[]).await;
+    assert_eq!(again.status, StatusCode::FORBIDDEN, "{}", again.body);
+    assert_nothing_published(&repos, &id);
+    assert!(events_of(&app, &id, "repo.committed").is_empty());
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn push_with_nothing_to_push_is_a_plain_answer() {
+    let (app, repos) = publish_app("nothing", true);
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = stopped_run(&app, &kim).await;
+    let page = open_publish(&mut browser, &app, &id).await;
+    let public = app.public();
+    let push = format!("{}/push", publish_path(&id));
+    // 아직 커밋한 것이 없다.
+    let early = browser.submit(&public, &push, &page.body, &[]).await;
+    assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.body);
+    assert!(early.body.contains("올릴 커밋이 없습니다"), "{}", early.body);
+    assert_nothing_published(&repos, &id);
+    // 다 올린 뒤에도 같다.
+    let done = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "기능")]).await;
+    assert_eq!(done.location(), publish_path(&id));
+    let late = browser.submit(&public, &push, &page.body, &[]).await;
+    assert_eq!(late.status, StatusCode::CONFLICT, "{}", late.body);
+    assert_eq!(events_of(&app, &id, "repo.pushed").len(), 1);
+    // 실패로 적지 않는다.
+    assert!(!account_audit(&app).iter().any(|e| e["kind"] == "push.failed"), "{:?}", account_audit(&app));
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_runs_have_no_publish_page() {
+    let (app, _repos) = publish_app("local", true);
+    let (_, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let local = start_local_run(&app).await;
+    let public = app.public();
+    let page = browser.get(&public, &publish_path(&local)).await;
+    assert_eq!(page.status, StatusCode::NOT_FOUND, "{}", page.body);
+    let account = browser.get(&public, "/account").await;
+    let done = browser.submit(&public, &publish_path(&local), &account.body, &[("tree", "0"), ("message", "x")]).await;
+    assert_eq!(done.status, StatusCode::NOT_FOUND, "{}", done.body);
+    let again = browser.submit(&public, &format!("{}/push", publish_path(&local)), &account.body, &[]).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    app.built.control.shutdown().await;
+}

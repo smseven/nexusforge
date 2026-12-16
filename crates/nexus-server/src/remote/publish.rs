@@ -19,9 +19,10 @@ use axum::Form;
 use nexus_core::engine::Run;
 use nexus_core::model::EventBody;
 use nexus_core::repo::{Author, RepoLink};
+use nexus_core::review::{open_p1, OpenP1};
 use serde::Deserialize;
 
-use super::pages::{bad_request, clean, csrf_failed, message, owned, refused, status_label, Pages};
+use super::pages::{bad_request, can_act, clean, csrf_failed, message, owned, owned_to_act, refused, status_label, Pages, READ_ONLY_NOTICE};
 use super::read::{cut, hide_source, is_simulated, last_push, push_remote_of, CONTENT_LIMIT};
 use super::{account_actor, scrub, summary};
 use crate::{commit_reviewed, run_busy};
@@ -38,6 +39,8 @@ pub(super) struct PublishForm {
     tree: String,
     message: String,
     secrets_reviewed: bool,
+    /// 해결되지 않은 리뷰 P1 지적을 확인하고 그대로 커밋하기로 했는지. P1 이 남았으면 없이는 커밋하지 않는다.
+    p1_reviewed: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -84,7 +87,7 @@ pub(super) async fn publish(
     if !session.check_csrf(&form.csrf) {
         return csrf_failed(&pages.gate);
     }
-    let run = match owned(&pages, &id, &session) {
+    let run = match owned_to_act(&pages, &id, &session) {
         Ok(run) => run,
         Err(response) => return response,
     };
@@ -92,6 +95,12 @@ pub(super) async fn publish(
         Ok(target) => target,
         Err(response) => return response,
     };
+    // 리뷰 게이트의 P1 이 남은 변경은 사람의 확인 표시 없이 커밋하지 않는다(Studio 의 변경 탭과 같은 규칙).
+    // 확인 표시는 같은 폼의 `tree` 에 묶인다: 그 뒤에 작업 폴더가 바뀌면 커밋이 거절된다.
+    if !open_p1(&run.events()).is_empty() && !form.p1_reviewed {
+        let text = "리뷰의 P1 지적이 해결되지 않은 채 남았습니다. 페이지에서 지적을 확인했다고 표시한 뒤 커밋하세요.";
+        return message(&pages.gate, StatusCode::CONFLICT, "커밋할 수 없습니다", text);
+    }
     let author = Author { name: session.account.name.clone(), email: session.account.email.clone() };
     let by = Some((author, account_actor(&session.account)));
     if let Err(e) = commit_reviewed(&pages.state, &run, form.message, form.tree, form.secrets_reviewed, by).await {
@@ -111,7 +120,7 @@ pub(super) async fn push(
     if !session.check_csrf(&form.csrf) {
         return csrf_failed(&pages.gate);
     }
-    let run = match owned(&pages, &id, &session) {
+    let run = match owned_to_act(&pages, &id, &session) {
         Ok(run) => run,
         Err(response) => return response,
     };
@@ -122,6 +131,28 @@ pub(super) async fn push(
     if run_busy(&pages.state, &run) {
         let text = "에이전트가 아직 작업 중입니다. 끝난 뒤에 올리세요.";
         return message(&pages.gate, StatusCode::CONFLICT, "지금은 올릴 수 없습니다", text);
+    }
+    // 올릴 것이 없으면 push 하지 않는다(실패로 기록하지도 않는다).
+    let pending = {
+        let (link, remote) = (link.clone(), remote.clone());
+        tokio::task::spawn_blocking(move || link.unpushed(&remote)).await
+    };
+    match pending {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            let text = "올릴 커밋이 없습니다. 결과 브랜치를 이미 올렸거나 아직 커밋하지 않았습니다. 페이지를 새로 열어 지금 상태를 확인하세요.";
+            return message(&pages.gate, StatusCode::CONFLICT, "올릴 것이 없습니다", text);
+        }
+        Ok(Err(e)) => {
+            eprintln!("올리기 페이지: 실행 {} 의 올린 상태를 읽지 못했습니다: {e:#}", run.id);
+            let text = "올린 상태를 확인하지 못했습니다. 이 PC 의 운영자에게 알려 주세요.";
+            return message(&pages.gate, StatusCode::INTERNAL_SERVER_ERROR, "올릴 수 없습니다", text);
+        }
+        Err(e) => {
+            eprintln!("올리기 페이지: 실행 {} 의 올린 상태를 읽지 못했습니다: {e}", run.id);
+            let text = "올린 상태를 확인하지 못했습니다. 이 PC 의 운영자에게 알려 주세요.";
+            return message(&pages.gate, StatusCode::INTERNAL_SERVER_ERROR, "올릴 수 없습니다", text);
+        }
     }
     push_and_show(&pages, &run, &session, link, remote).await
 }
@@ -202,7 +233,11 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session, failure: Optio
             status_label(status)
         ));
     }
-    let can_act = remote.is_some() && !busy;
+    let acting = can_act(session);
+    if !acting {
+        out.push(READ_ONLY_NOTICE.to_string());
+    }
+    let can_act = remote.is_some() && !busy && acting;
 
     // 변경, 올리지 않은 커밋, 비교 주소는 git 을 부르므로 블로킹 작업으로 만든다.
     let gathered = {
@@ -277,6 +312,10 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session, failure: Optio
         }
         out.push("</ul></div>".into());
     }
+    let open = open_p1(&run.events());
+    if !open.is_empty() {
+        out.push(p1_section(state, run, &open));
+    }
     let mut diff = changes.diff;
     let truncated = cut(&mut diff, CONTENT_LIMIT) || changes.truncated;
     out.push(format!("<h2>바뀐 내용</h2>\n<pre>{}</pre>", clean(&diff)));
@@ -291,6 +330,11 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session, failure: Optio
         } else {
             ""
         };
+        let p1 = if open.is_empty() {
+            ""
+        } else {
+            "<label><input type=\"checkbox\" name=\"p1_reviewed\" value=\"true\" required> 리뷰의 P1 지적을 확인했고, 이 상태로 커밋합니다.</label>\n"
+        };
         out.push("<h2>커밋하고 올리기</h2>".into());
         out.push(format!(
             "<p>누르면 위의 변경을 작성자 {}(으)로 결과 브랜치에 커밋하고 원격 저장소로 올립니다. 그 사이 작업 폴더가 바뀌었으면 커밋하지 않습니다. \
@@ -299,8 +343,36 @@ PR 은 올린 뒤 직접 여세요.</p>",
         ));
         out.push(format!(
             "<form method=\"post\" action=\"/publish/{id}\">\n{csrf}\n{tree}\n<label>커밋 메시지<textarea name=\"message\" rows=\"3\" required></textarea></label>\n\
-{secrets}<button type=\"submit\">커밋하고 올리기</button>\n</form>"
+{secrets}{p1}<button type=\"submit\">커밋하고 올리기</button>\n</form>"
         ));
     }
+    out.join("\n")
+}
+
+/// 해결되지 않은 리뷰 P1 지적. 리뷰어 에이전트가 쓴 글이므로 경로를 지우고 이스케이프하며, 하네스의 판정이 아니라고 밝힌다.
+fn p1_section(state: &crate::Shared, run: &Run, open: &[OpenP1]) -> String {
+    let mut out = vec![
+        "<div class=\"error\"><p>리뷰 게이트의 P1 지적이 해결되지 않은 채 남았습니다. 아래는 리뷰어 에이전트의 지적입니다(에이전트의 말이며 하네스가 판정한 것이 아닙니다). \
+확인했다고 표시해야 커밋할 수 있습니다.</p>"
+            .to_string(),
+    ];
+    for review in open {
+        out.push(format!(
+            "<p><code>{}</code> · 리뷰어 {} · P1 {}건</p>\n<ul>",
+            clean(state, run, &review.step_id),
+            clean(state, run, &review.role),
+            review.blocking
+        ));
+        for finding in &review.findings {
+            let place = match (&finding.path, finding.line) {
+                (Some(path), Some(line)) => format!(" <code>{}:{line}</code>", clean(state, run, path)),
+                (Some(path), None) => format!(" <code>{}</code>", clean(state, run, path)),
+                _ => String::new(),
+            };
+            out.push(format!("<li>{:?}{place} {}</li>", finding.priority, clean(state, run, &finding.message)));
+        }
+        out.push("</ul>".into());
+    }
+    out.push("</div>".into());
     out.join("\n")
 }

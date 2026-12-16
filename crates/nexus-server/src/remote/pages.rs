@@ -108,6 +108,29 @@ pub(super) fn owned(pages: &Pages, id: &str, session: &Session) -> Result<Arc<Ru
     Ok(run)
 }
 
+/// 실행을 바꿀 수 있는 역할. 보는 사람(`viewer`)은 읽기만 한다.
+const ACTING_ROLE: &str = "member";
+
+/// 이 세션의 계정이 승인·반려, 다시 시키기, 커밋·올리기를 할 수 있는 역할인지
+pub(super) fn can_act(session: &Session) -> bool {
+    session.account.role == ACTING_ROLE
+}
+
+/// 실행을 바꾸는 POST 의 대상: `owned` 에 더해 계정의 역할이 `member` 여야 한다. 실행을 시작한 뒤 `viewer` 로
+/// 바뀐 계정은 자기 실행이어도 403 이다(멈춘 계정은 세션이 먼저 막는다).
+pub(super) fn owned_to_act(pages: &Pages, id: &str, session: &Session) -> Result<Arc<Run>, Response> {
+    let run = owned(pages, id, session)?;
+    if !can_act(session) {
+        let text = "보는 사람(viewer) 계정은 승인·반려, 다시 시키기, 커밋·올리기를 할 수 없습니다. 이 PC 의 운영자에게 역할을 확인하세요.";
+        return Err(message(&pages.gate, StatusCode::FORBIDDEN, "할 수 없습니다", text));
+    }
+    Ok(run)
+}
+
+/// 읽기만 할 수 있는 계정에게 보이는 안내
+pub(super) const READ_ONLY_NOTICE: &str =
+    "<p class=\"unverified\">이 계정은 보는 사람(viewer) 역할이라 이 페이지를 읽기만 할 수 있습니다. 버튼은 보이지 않습니다.</p>";
+
 /// 화면에 넣을 값: 이 PC 의 경로를 지운 뒤 이스케이프한다.
 pub(super) fn clean(state: &Shared, run: &Run, text: &str) -> String {
     escape(&hide_source(scrub(state, text.to_string()), run))
@@ -136,7 +159,7 @@ async fn answer(
     if !session.check_csrf(&form.csrf) {
         return csrf_failed(&pages.gate);
     }
-    let run = match owned(&pages, &id, &session) {
+    let run = match owned_to_act(&pages, &id, &session) {
         Ok(run) => run,
         Err(response) => return response,
     };
@@ -166,7 +189,7 @@ async fn rework(
     if !session.check_csrf(&form.csrf) {
         return csrf_failed(&pages.gate);
     }
-    let run = match owned(&pages, &id, &session) {
+    let run = match owned_to_act(&pages, &id, &session) {
         Ok(run) => run,
         Err(response) => return response,
     };
@@ -274,6 +297,10 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session) -> String {
     }
 
     let pending = summary::pending_approval(&events).filter(|_| status == "waiting_approval");
+    let acting = can_act(session);
+    if !acting {
+        out.push(READ_ONLY_NOTICE.to_string());
+    }
     if let Some(step_id) = pending {
         let sop = snapshot.as_ref().map(|s| s.settings.sop.clone());
         let step = sop.as_ref().and_then(|sop| sop.steps.iter().find(|s| s.id == step_id).cloned());
@@ -352,22 +379,26 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session) -> String {
         }
 
         let step = format!(r#"<input type="hidden" name="step_id" value="{}">"#, escape(&step_id));
-        out.push("<h2>답하기</h2>".into());
-        out.push(format!(
-            "<form method=\"post\" action=\"/approve/{id}\">\n{csrf}\n{step}\n<button type=\"submit\" name=\"decision\" value=\"approve\">승인</button>\n</form>"
-        ));
-        out.push(format!(
-            "<form method=\"post\" action=\"/approve/{id}\">\n{csrf}\n{step}\n<label>반려 사유(2,000자까지. 재작업 단계의 에이전트에게 전합니다)\
+        if acting {
+            out.push("<h2>답하기</h2>".into());
+            out.push(format!(
+                "<form method=\"post\" action=\"/approve/{id}\">\n{csrf}\n{step}\n<button type=\"submit\" name=\"decision\" value=\"approve\">승인</button>\n</form>"
+            ));
+            out.push(format!(
+                "<form method=\"post\" action=\"/approve/{id}\">\n{csrf}\n{step}\n<label>반려 사유(2,000자까지. 재작업 단계의 에이전트에게 전합니다)\
 <textarea name=\"reason\" maxlength=\"{REASON_LIMIT}\" rows=\"4\"></textarea></label>\n\
 <button type=\"submit\" name=\"decision\" value=\"reject\" class=\"secondary\">반려</button>\n</form>"
-        ));
+            ));
+        }
     } else if let Some(reason) = rejected_end(run) {
         let reason = reason.map(|r| clean(&r)).unwrap_or_else(|| "(사유 없음)".into());
         out.push(format!("<h2>반려로 끝났습니다</h2>\n<pre>{reason}</pre>"));
-        out.push(format!(
-            "<form method=\"post\" action=\"/approve/{id}/rework\">\n{csrf}\n<p>누르면 반려 사유를 재작업 단계의 에이전트에게 전하고 그 단계부터 다시 합니다.</p>\n\
+        if acting {
+            out.push(format!(
+                "<form method=\"post\" action=\"/approve/{id}/rework\">\n{csrf}\n<p>누르면 반려 사유를 재작업 단계의 에이전트에게 전하고 그 단계부터 다시 합니다.</p>\n\
 <button type=\"submit\">반려 사유를 반영해 다시 시키기</button>\n</form>"
-        ));
+            ));
+        }
     } else {
         out.push(format!("<p>지금은 승인을 기다리고 있지 않습니다. 지금 상태: {}. 페이지를 새로 열면 상태를 다시 봅니다.</p>", status_label(status)));
     }

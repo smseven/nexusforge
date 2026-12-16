@@ -174,9 +174,74 @@ fn cut(mut diff: String) -> (String, bool) {
     (diff, true)
 }
 
+/// 리뷰 게이트 하나의 마지막 결과 가운데 P1 지적이 남은 것. 지적은 리뷰어 에이전트의 말이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenP1 {
+    pub step_id: String,
+    pub role: String,
+    /// P1 지적 수(`review.checked` 의 `blocking`)
+    pub blocking: usize,
+    pub findings: Vec<crate::model::Finding>,
+}
+
+/// 해결되지 않은 P1 지적이 남은 리뷰 게이트. Studio 의 변경 탭(`runState.ts` 의 `reviews` 에서 `blocking > 0`)과 같은 규칙이다:
+/// 대화로 이어 갔으면 그 뒤의 기록만(`chat.continued`), 되돌린 구간을 뺀 기록(`effective_events`)에서
+/// 게이트(`step_id`)마다 마지막 `review.checked` 를 보고, 그 `blocking` 이 0 보다 크면 남은 것이다.
+/// 사람의 확인 표시 없이 커밋하지 않게 하는 데만 쓴다. 통과나 완료의 근거로 쓰지 않는다.
+pub fn open_p1(events: &[RunEvent]) -> Vec<OpenP1> {
+    let scoped = match events.iter().rposition(|e| matches!(e.body, EventBody::ChatContinued { .. })) {
+        Some(cut) => events[cut + 1..].to_vec(),
+        None => events.to_vec(),
+    };
+    let mut last: Vec<OpenP1> = Vec::new();
+    for event in crate::engine::effective_events(&scoped) {
+        if let EventBody::ReviewChecked { step_id, role, findings, blocking, .. } = event.body {
+            let review = OpenP1 { step_id, role, blocking, findings };
+            match last.iter_mut().find(|r| r.step_id == review.step_id) {
+                Some(slot) => *slot = review,
+                None => last.push(review),
+            }
+        }
+    }
+    last.retain(|r| r.blocking > 0);
+    last
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Finding, Priority};
+
+    fn event(seq: u64, body: EventBody) -> RunEvent {
+        RunEvent { seq, ts: 0, run_id: "r".into(), body }
+    }
+
+    fn checked(seq: u64, step: &str, blocking: usize) -> RunEvent {
+        let findings = (0..blocking)
+            .map(|i| Finding { priority: Priority::P1, path: None, line: None, message: format!("p1-{seq}-{i}"), rule: None })
+            .collect();
+        event(seq, EventBody::ReviewChecked { step_id: step.into(), role: "reviewer".into(), findings, blocking, round: 1, max_rounds: 2 })
+    }
+
+    #[test]
+    fn open_p1_takes_the_last_result_of_each_gate() {
+        assert!(open_p1(&[]).is_empty());
+        // 다시 리뷰해 통과한 게이트는 남지 않고, 마지막에 P1 이 나온 게이트만 남는다.
+        let events = [checked(1, "review", 1), checked(2, "security", 0), checked(3, "review", 0), checked(4, "security", 2)];
+        let open = open_p1(&events);
+        assert_eq!(open.len(), 1);
+        assert_eq!((open[0].step_id.as_str(), open[0].blocking), ("security", 2));
+        assert_eq!(open[0].findings[0].message, "p1-4-0");
+
+        // 되돌린 구간의 결과는 보지 않는다.
+        let saved = event(2, EventBody::CheckpointSaved { step_id: "plan".into(), role: "o".into(), hash: "h".into(), files: 0, snapshot: None, safety: true });
+        let restored = event(4, EventBody::CheckpointRestored { step_id: "plan".into(), role: "o".into(), hash: "h".into(), files: 0, to_seq: 2 });
+        assert!(open_p1(&[checked(1, "review", 0), saved, checked(3, "review", 1), restored]).is_empty());
+
+        // 대화로 이어 간 실행은 그 뒤의 기록만 본다(Studio 의 대화 화면은 리뷰를 보이지 않는다).
+        let continued = event(2, EventBody::ChatContinued { sop_id: "chat".into(), engine: "e".into() });
+        assert!(open_p1(&[checked(1, "review", 1), continued]).is_empty());
+    }
 
     #[test]
     fn folder_diff_shows_added_changed_and_removed_text_only_where_it_differs() {

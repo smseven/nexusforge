@@ -934,3 +934,26 @@ async fn goal_text_is_escaped() {
     assert!(!page.body.contains("<img"), "{}", page.body);
     app.built.control.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_member_lowered_to_viewer_cannot_approve() {
+    let app = remote_app("page-viewer");
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = waiting_run(&app, &kim, sop_args("역할이 바뀐다")).await;
+    let page = open_page(&mut browser, &app, &id).await;
+    app.gate().admin().set_role("kim", "viewer").unwrap();
+
+    // 자기 실행이라 읽을 수는 있지만 승인·반려 폼이 없고, 보내면 403 이다.
+    let shown = open_page(&mut browser, &app, &id).await;
+    assert!(shown.body.contains("보는 사람(viewer)") && shown.body.contains("역할이 바뀐다"), "{}", shown.body);
+    assert!(!shown.body.contains(r#"value="approve""#), "{}", shown.body);
+    let public = app.public();
+    let done = browser.submit(&public, &approve_path(&id), &page.body, &[("decision", "approve")]).await;
+    assert_eq!(done.status, StatusCode::FORBIDDEN, "{}", done.body);
+    let rework = browser.submit(&public, &format!("{}/rework", approve_path(&id)), &page.body, &[]).await;
+    assert_eq!(rework.status, StatusCode::FORBIDDEN, "{}", rework.body);
+    // 승인한 기록이 남지 않았다.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!audit_of(&app, &id).iter().any(|e| e["type"] == "approval.resolved"));
+    app.built.control.shutdown().await;
+}
