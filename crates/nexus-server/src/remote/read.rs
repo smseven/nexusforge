@@ -33,7 +33,7 @@ fn find(state: &Shared, id: &str) -> Result<Arc<Run>, String> {
 }
 
 /// 실행이 시작할 때 고정한 하네스(저장소를 연결했으면 `.git` 보호를 더한 것). 읽을 수 없으면 파일을 읽지 않는다.
-fn harness_of(run: &Run) -> Result<HarnessConfig, String> {
+pub(crate) fn harness_of(run: &Run) -> Result<HarnessConfig, String> {
     let snapshot = RunSnapshot::load(run.dir()).map_err(|e| {
         eprintln!("원격 읽기: 실행 {} 의 설정 스냅샷을 읽지 못했습니다: {e:#}", run.id);
         "이 실행의 하네스 설정을 읽을 수 없어 파일을 보여 줄 수 없습니다".to_string()
@@ -224,7 +224,7 @@ pub(crate) fn report(state: &Shared, run: &Run, after_seq: u64) -> String {
 }
 
 /// 엔진 없이 시작한 SOP 실행(시뮬레이션 에이전트). 근거는 시작할 때 고정한 설정 스냅샷이다.
-fn is_simulated(run: &Run) -> bool {
+pub(crate) fn is_simulated(run: &Run) -> bool {
     RunSnapshot::load(run.dir()).is_ok_and(|snapshot| snapshot.settings.kind == RunKind::Sop && snapshot.settings.engine.is_none())
 }
 
@@ -361,7 +361,7 @@ pub(crate) async fn get_changes(state: &Shared, id: &str) -> Reply {
 
 /// 저장소를 연결한 실행이면 그 원본 경로를 글에서 지운다. 실행을 다루는 네 도구(`get_run`, `list_files`, `read_file`,
 /// `get_changes`)가 모두 거친다. 원본이 `remote.toml` 에서 빠진 프로젝트여도 `scrub` 과 상관없이 지워진다.
-fn hide_source(text: String, run: &Run) -> String {
+pub(crate) fn hide_source(text: String, run: &Run) -> String {
     match run.repo() {
         Some(link) => super::hide_path(text, &link.source),
         None => text,

@@ -230,6 +230,12 @@ fn totp_now(secret: &str) -> String {
 /// 계정을 만들고(관리 함수), 그 계정으로 OAuth 흐름(등록 → 첫 로그인과 계정 설정 → 동의 → 코드 + PKCE 교환)을
 /// 공개 라우터에서 끝까지 거쳐 진짜 액세스 토큰을 받는다. 이름은 `이름-<account_id>` 다.
 pub async fn token_for(app: &RemoteApp, account_id: &str, role: &str) -> String {
+    token_and_browser(app, account_id, role).await.0
+}
+
+/// `token_for` 와 같고, 그 흐름에서 로그인을 마친 브라우저(세션 쿠키)도 돌려준다.
+/// TOTP 코드는 한 번만 받으므로 같은 계정으로 곧바로 다시 로그인하지 않고 이 브라우저를 쓴다.
+async fn token_and_browser(app: &RemoteApp, account_id: &str, role: &str) -> (String, Browser) {
     let public = app.public();
     let name = format!("이름-{account_id}");
     let temporary = app.gate().admin().add_account(account_id, &name, &format!("{account_id}@example.com"), role).unwrap();
@@ -301,7 +307,8 @@ pub async fn token_for(app: &RemoteApp, account_id: &str, role: &str) -> String 
         .unwrap();
     let reply = send_request(&public, request).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    serde_json::from_str::<serde_json::Value>(&reply.body).unwrap()["access_token"].as_str().unwrap().to_string()
+    let token = serde_json::from_str::<serde_json::Value>(&reply.body).unwrap()["access_token"].as_str().unwrap().to_string();
+    (token, browser)
 }
 
 // ---- MCP ----
@@ -1202,5 +1209,247 @@ async fn list_runs_shows_fresh_chats_and_everything_to_viewers() {
         assert!(text.contains(&chat) && text.contains(&sop), "{text}");
         assert_no_local_paths(&app, &text);
     }
+    app.built.control.shutdown().await;
+}
+
+// ---- 승인 페이지 ----
+
+fn approve_path(id: &str) -> String {
+    format!("/approve/{id}")
+}
+
+/// 원격으로 SOP 를 시작해 승인 대기까지 간 실행의 id
+async fn waiting_run(app: &RemoteApp, token: &str, args: serde_json::Value) -> String {
+    let (id, _) = start_remote_sop(app, token, args).await;
+    until_status(app, token, &id, "waiting_approval").await;
+    id
+}
+
+/// 승인 페이지를 연다. 200 이어야 한다.
+async fn open_page(browser: &mut Browser, app: &RemoteApp, id: &str) -> Reply {
+    let page = browser.get(&app.public(), &approve_path(id)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    page
+}
+
+/// `get_run` 의 지금 상태(기다리지 않는다)
+async fn status_now(app: &RemoteApp, token: &str, id: &str) -> String {
+    let (text, error) = tool_text(&mcp_call(app, token, "get_run", serde_json::json!({ "run_id": id, "wait_seconds": 0 })).await);
+    assert!(!error, "{text}");
+    field(&text, "status").unwrap()
+}
+
+/// 폼 본문을 그대로 보낸다(브라우저의 쿠키를 붙이지 않는다).
+async fn post_form(app: &RemoteApp, uri: &str, headers: &[(&str, &str)], pairs: &[(&str, &str)]) -> Reply {
+    let mut request = Request::post(uri).header("host", PUBLIC_HOST).header("content-type", "application/x-www-form-urlencoded");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    send_request(&app.public(), request.body(Body::from(encode(pairs))).unwrap()).await
+}
+
+#[tokio::test]
+async fn approving_on_the_page_finishes_the_run() {
+    let app = remote_app("page-approve");
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = waiting_run(&app, &kim, sop_args("페이지로 승인")).await;
+    let page = open_page(&mut browser, &app, &id).await;
+    // 목표, 승인을 요청한 단계, 시뮬레이션 표시, 승인과 반려 폼
+    for needle in ["페이지로 승인", "설계 승인", "시뮬레이션 에이전트", r#"value="approve""#, r#"value="reject""#, r#"name="reason""#] {
+        assert!(page.body.contains(needle), "{needle}: {}", page.body);
+    }
+    assert_no_local_paths(&app, &page.body);
+
+    let done = browser.submit(&app.public(), &approve_path(&id), &page.body, &[("decision", "approve")]).await;
+    assert_eq!(done.location(), approve_path(&id));
+    until_status(&app, &kim, &id, "completed").await;
+    let resolved = audit_of(&app, &id).into_iter().find(|e| e["type"] == "approval.resolved").unwrap();
+    assert_eq!(resolved["approved"], true, "{resolved}");
+    assert_eq!(resolved["by"]["accountId"], "kim", "{resolved}");
+    // 끝난 실행의 페이지는 지금 상태를 보여 주고 승인 폼이 없다.
+    let page = open_page(&mut browser, &app, &id).await;
+    assert!(page.body.contains("완료") && !page.body.contains(r#"value="approve""#), "{}", page.body);
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn bearer_tokens_cannot_approve() {
+    let app = remote_app("page-bearer");
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = waiting_run(&app, &kim, sop_args("토큰으로 승인")).await;
+    let page = open_page(&mut browser, &app, &id).await;
+    let csrf = hidden_fields(&page.body).into_iter().find(|(name, _)| name == "csrf").unwrap().1;
+    let bearer = format!("Bearer {kim}");
+    let form = [("csrf", csrf.as_str()), ("step_id", "approve"), ("decision", "approve")];
+    let reply = post_form(&app, &approve_path(&id), &[("authorization", &bearer)], &form).await;
+    assert!(reply.location().starts_with("/login?"), "{:?}", reply.headers);
+    let request = Request::get(approve_path(&id)).header("host", PUBLIC_HOST).header("authorization", &bearer).body(Body::empty()).unwrap();
+    let reply = send_request(&app.public(), request).await;
+    assert!(reply.location().starts_with("/login?"), "{:?}", reply.headers);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(status_now(&app, &kim, &id).await, "waiting_approval");
+    assert!(!audit_of(&app, &id).iter().any(|e| e["type"] == "approval.resolved"));
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn csrf_is_required() {
+    let app = remote_app("page-csrf");
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = waiting_run(&app, &kim, sop_args("CSRF")).await;
+    let page = open_page(&mut browser, &app, &id).await;
+    let public = app.public();
+    // 토큰 없이, 틀린 토큰으로 보내면 403 페이지다.
+    let without = browser.submit(&public, &approve_path(&id), "", &[("step_id", "approve"), ("decision", "approve")]).await;
+    assert_eq!(without.status, StatusCode::FORBIDDEN, "{}", without.body);
+    let wrong = browser.submit(&public, &approve_path(&id), "", &[("csrf", "x"), ("step_id", "approve"), ("decision", "approve")]).await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{}", wrong.body);
+    let rework = browser.submit(&public, &format!("{}/rework", approve_path(&id)), "", &[]).await;
+    assert_eq!(rework.status, StatusCode::FORBIDDEN, "{}", rework.body);
+    // 다른 출처에서 보낸 폼은 토큰이 맞아도 받지 않는다.
+    let csrf = hidden_fields(&page.body).into_iter().find(|(name, _)| name == "csrf").unwrap().1;
+    let cookies: Vec<String> = browser.jar.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let cookie = cookies.join("; ");
+    let form = [("csrf", csrf.as_str()), ("step_id", "approve"), ("decision", "approve")];
+    let foreign = post_form(&app, &approve_path(&id), &[("cookie", &cookie), ("origin", "https://evil.example")], &form).await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN, "{}", foreign.body);
+    assert_eq!(status_now(&app, &kim, &id).await, "waiting_approval");
+    assert!(!audit_of(&app, &id).iter().any(|e| e["type"] == "approval.resolved"));
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn another_member_cannot_approve() {
+    let app = remote_app("page-other");
+    let kim = token_for(&app, "kim", "member").await;
+    let (_, mut lee) = token_and_browser(&app, "lee", "member").await;
+    let id = waiting_run(&app, &kim, sop_args("김의 승인")).await;
+    let public = app.public();
+    let page = lee.get(&public, &approve_path(&id)).await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN, "{}", page.body);
+    assert!(page.body.contains("시작한 사람") && !page.body.contains("김의 승인"), "{}", page.body);
+    // 이의 세션 토큰(계정 화면의 것)으로 보내도 거절된다.
+    let account = lee.get(&public, "/account").await;
+    let done = lee.submit(&public, &approve_path(&id), &account.body, &[("step_id", "approve"), ("decision", "approve")]).await;
+    assert_eq!(done.status, StatusCode::FORBIDDEN, "{}", done.body);
+    let rework = lee.submit(&public, &format!("{}/rework", approve_path(&id)), &account.body, &[]).await;
+    assert_eq!(rework.status, StatusCode::FORBIDDEN, "{}", rework.body);
+    assert_eq!(status_now(&app, &kim, &id).await, "waiting_approval");
+    assert!(!audit_of(&app, &id).iter().any(|e| e["type"] == "approval.resolved"));
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_runs_have_no_page() {
+    let app = remote_app("page-local");
+    let (_, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let local = start_local_run(&app).await;
+    let public = app.public();
+    for id in [local.as_str(), "0123456789ab", "nope"] {
+        let page = browser.get(&public, &approve_path(id)).await;
+        assert_eq!(page.status, StatusCode::NOT_FOUND, "{id}: {}", page.body);
+        assert!(page.body.contains("찾을 수 없"), "{}", page.body);
+    }
+    let account = browser.get(&public, "/account").await;
+    let done = browser.submit(&public, &approve_path(&local), &account.body, &[("step_id", "approve"), ("decision", "approve")]).await;
+    assert_eq!(done.status, StatusCode::NOT_FOUND, "{}", done.body);
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn approve_page_is_behind_the_host_guard() {
+    let app = remote_app("page-host");
+    let public = app.public();
+    for host in [Some("evil.example"), Some(LOCAL_HOST), Some("localhost:4788"), None] {
+        for method in ["GET", "POST"] {
+            let (status, _) = send(&public, method, "/approve/0123456789ab", host).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {host:?}");
+        }
+        let (status, _) = send(&public, "POST", "/approve/0123456789ab/rework", host).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{host:?}");
+    }
+    // 세션이 없으면 로그인으로 보내고, 로그인한 뒤 이 페이지로 돌아온다.
+    let (status, _) = send(&public, "GET", "/approve/0123456789ab", Some(PUBLIC_HOST)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn reject_then_rework_resumes() {
+    let app = remote_app("page-rework");
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = waiting_run(&app, &kim, sop_args("반려 뒤 다시")).await;
+    let public = app.public();
+    let page = open_page(&mut browser, &app, &id).await;
+    // 사유는 로컬과 같이 2,000자까지다.
+    let long = "가".repeat(2_001);
+    let refused = browser.submit(&public, &approve_path(&id), &page.body, &[("decision", "reject"), ("reason", &long)]).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert!(refused.body.contains("2,000"), "{}", refused.body);
+    assert_eq!(status_now(&app, &kim, &id).await, "waiting_approval");
+
+    let reason = "<i>캐시</i> 설명을 더하세요";
+    let done = browser.submit(&public, &approve_path(&id), &page.body, &[("decision", "reject"), ("reason", reason)]).await;
+    assert_eq!(done.location(), approve_path(&id));
+    until_status(&app, &kim, &id, "failed").await;
+    let resolved = audit_of(&app, &id).into_iter().find(|e| e["type"] == "approval.resolved").unwrap();
+    assert_eq!((resolved["approved"].clone(), resolved["reason"].clone()), (serde_json::json!(false), serde_json::json!(reason)));
+    assert_eq!(resolved["by"]["accountId"], "kim", "{resolved}");
+
+    // 반려로 끝난 실행을 다시 열면 사유와 "다시 시키기" 버튼이 있다.
+    let page = open_page(&mut browser, &app, &id).await;
+    assert!(page.body.contains("반려 사유를 반영해 다시 시키기"), "{}", page.body);
+    assert!(page.body.contains("&lt;i&gt;캐시&lt;/i&gt;") && !page.body.contains("<i>캐시"), "{}", page.body);
+    let again = browser.submit(&public, &format!("{}/rework", approve_path(&id)), &page.body, &[]).await;
+    assert_eq!(again.location(), approve_path(&id));
+    until_status(&app, &kim, &id, "waiting_approval").await;
+    let resumed = audit_of(&app, &id).into_iter().find(|e| e["type"] == "run.resumed").expect("재개해야 한다");
+    assert_eq!(resumed["by"]["accountId"], "kim", "{resumed}");
+    // 다시 요청한 승인이면 반려 사유를 함께 보여 준다. 진행 중인 실행은 다시 시키지 않는다.
+    let page = open_page(&mut browser, &app, &id).await;
+    assert!(page.body.contains(r#"value="approve""#) && page.body.contains("&lt;i&gt;캐시"), "{}", page.body);
+    let twice = browser.submit(&public, &format!("{}/rework", approve_path(&id)), &page.body, &[]).await;
+    assert_eq!(twice.status, StatusCode::CONFLICT, "{}", twice.body);
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn design_previews_are_shown_as_escaped_source() {
+    let app = remote_app("page-preview");
+    let sop = std::fs::read_to_string(app.root.join("sops/fullstack-feature.yaml")).unwrap();
+    let sop = sop.replacen("id: fullstack-feature", "id: preview-feature", 1).replacen(
+        "    gate: approval\n",
+        "    gate: approval\n    design_previews:\n      - { title: 메인 화면, path: docs/design/main.html }\n",
+        1,
+    );
+    std::fs::write(app.root.join("sops/preview-feature.yaml"), sop).unwrap();
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = waiting_run(&app, &kim, serde_json::json!({ "sop_id": "preview-feature", "goal": "시안 보기" })).await;
+    let design = app.data.join("runs").join(&id).join("workspace/docs/design");
+    std::fs::create_dir_all(&design).unwrap();
+    std::fs::write(design.join("main.html"), "<h1>시안</h1><script>alert(document.cookie)</script>").unwrap();
+
+    let page = open_page(&mut browser, &app, &id).await;
+    assert!(page.body.contains("메인 화면") && page.body.contains("docs/design/main.html"), "{}", page.body);
+    assert!(page.body.contains("&lt;script&gt;alert(document.cookie)&lt;/script&gt;"), "{}", page.body);
+    assert!(!page.body.contains("<script") && !page.body.contains("<h1>시안"), "{}", page.body);
+    assert!(page.body.contains("그린 화면은 이 PC 의 Studio 에서만 볼 수 있습니다"), "{}", page.body);
+    assert!(page.body.contains("<pre>"), "{}", page.body);
+    // 응답 CSP 는 authgate 의 페이지(로그인)와 같다.
+    let login = browser.get(&app.public(), "/login").await;
+    let csp = |reply: &Reply| reply.headers.get("content-security-policy").map(|v| v.to_str().unwrap().to_string());
+    assert!(csp(&login).is_some());
+    assert_eq!(csp(&page), csp(&login));
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn goal_text_is_escaped() {
+    let app = remote_app("page-goal");
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let goal = r#"<img src=x onerror="alert(1)"> & '목표'"#;
+    let id = waiting_run(&app, &kim, sop_args(goal)).await;
+    let page = open_page(&mut browser, &app, &id).await;
+    assert!(page.body.contains("&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &#39;목표&#39;"), "{}", page.body);
+    assert!(!page.body.contains("<img"), "{}", page.body);
     app.built.control.shutdown().await;
 }

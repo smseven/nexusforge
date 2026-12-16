@@ -1,5 +1,5 @@
 //! 원격 접속의 공개 라우터. `remote.toml` 이 있고 `enabled = true` 일 때만 열린다.
-//! 이 라우터에는 적힌 경로(authgate 의 OAuth·로그인 경로, bearer 로 지키는 `/mcp`, 이후 승인·올리기 페이지)만 올린다.
+//! 이 라우터에는 적힌 경로(authgate 의 OAuth·로그인 경로, bearer 로 지키는 `/mcp`, 쿠키 세션으로 여는 승인 페이지)만 올린다.
 //! Studio 정적 파일과 `/api/*` 는 올리지 않고, 없는 경로는 404 다. `guard_local` 대신 `Gate::host_guard`
 //! 가 `Host`·`Origin`·본문 한도를 본다. CORS 층은 두지 않는다.
 
@@ -17,6 +17,7 @@ use nexus_core::snapshot::RunSnapshot;
 use super::{find_run, run_busy, AppConfig, Shared};
 
 mod mcp;
+mod pages;
 mod read;
 mod run;
 mod summary;
@@ -96,7 +97,11 @@ pub(crate) fn router(state: Shared) -> Router {
     let Some(remote) = &state.remote else { return Router::new() };
     let gate = &remote.gate;
     let mcp = gate.protect(mcp::service(state.clone()));
-    let routes = Router::new().merge(gate.router()).route(RESOURCE_PATH, axum::routing::any_service(mcp));
+    // 승인 페이지는 쿠키 세션만 받는다. bearer 로 지키는 `/mcp` 와 달리 `protect` 아래에 두지 않는다.
+    let routes = Router::new()
+        .merge(gate.router())
+        .route(RESOURCE_PATH, axum::routing::any_service(mcp))
+        .merge(pages::router(state.clone(), gate.clone()));
     gate.host_guard(routes)
 }
 
@@ -130,6 +135,11 @@ pub(crate) fn scrub(state: &Shared, text: String) -> String {
 /// 토큰의 계정을 실행 기록에 남길 요청자로 바꾼다.
 pub(crate) fn actor(identity: &authgate::Identity) -> Actor {
     Actor { account_id: identity.account_id.clone(), name: identity.name.clone() }
+}
+
+/// 브라우저 세션의 계정을 실행 기록에 남길 사람으로 바꾼다(승인 페이지).
+pub(crate) fn account_actor(account: &authgate::accounts::AccountView) -> Actor {
+    Actor { account_id: account.id.clone(), name: account.name.clone() }
 }
 
 /// 원격으로 시작한 실행과 그 요청자를 찾는다. 요청자는 실행 설정 스냅샷(`run.json`)의 `requested_by` 다.

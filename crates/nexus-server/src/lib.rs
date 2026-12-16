@@ -614,10 +614,16 @@ async fn stop_run(State(state): State<Shared>, Path(id): Path<String>) -> Result
 
 /// 멈췄거나 실패한 SOP 실행을 끝내지 못한 단계부터 다시 시작한다. 같은 작업 폴더와 이벤트 기록을 이어 쓴다.
 async fn resume_run(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    let (run, ctx) = find_sop_run(&state, &id)?;
-    let from = run.prepare_resume(&ctx.sop).map_err(|e| api_error(StatusCode::CONFLICT, e))?;
-    tokio::spawn(async move { ctx.engine.resume(run, ctx.sop, ctx.goal, from).await });
+    begin_resume(&state, &id, None)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// 로컬 재개와 원격 승인 페이지의 "다시 시키기"가 함께 쓰는 재개. `by` 는 원격으로 재개한 계정이고, 로컬이면 None.
+pub(crate) fn begin_resume(state: &Shared, id: &str, by: Option<Actor>) -> Result<(), ApiError> {
+    let (run, ctx) = find_sop_run(state, id)?;
+    let from = run.prepare_resume(&ctx.sop).map_err(|e| api_error(StatusCode::CONFLICT, e))?;
+    tokio::spawn(async move { ctx.engine.resume_by(run, ctx.sop, ctx.goal, from, by).await });
+    Ok(())
 }
 
 /// 이 서버가 기억하는 실행을 찾고, 없으면 디스크에 남은 지난 실행을 다시 연다.
@@ -713,11 +719,20 @@ async fn approve(
     Json(req): Json<Approval>,
 ) -> Result<Json<Value>, ApiError> {
     let run = find_run(&state, &id)?;
-    if req.reason.as_deref().is_some_and(|r| r.chars().count() > 2_000) {
+    answer_approval(&run, &req.step_id, req.approved, req.reason, None)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 반려 사유의 최대 글자 수
+pub(crate) const REASON_LIMIT: usize = 2_000;
+
+/// 로컬 승인과 원격 승인 페이지가 함께 쓰는 답하기. `by` 는 원격으로 답한 계정이고, 로컬이면 None.
+pub(crate) fn answer_approval(run: &Run, step_id: &str, approved: bool, reason: Option<String>, by: Option<Actor>) -> Result<(), ApiError> {
+    if reason.as_deref().is_some_and(|r| r.chars().count() > REASON_LIMIT) {
         return Err(api_error(StatusCode::BAD_REQUEST, "사유가 너무 깁니다. 2,000자 이하로 줄이세요"));
     }
-    if run.resolve_approval_with(&req.step_id, req.approved, req.reason) {
-        Ok(Json(json!({ "ok": true })))
+    if run.resolve_approval_by(step_id, approved, reason, by) {
+        Ok(())
     } else {
         Err(api_error(StatusCode::CONFLICT, "대기 중인 승인 요청이 없습니다"))
     }
