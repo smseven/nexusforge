@@ -29,7 +29,7 @@
 - 원본 저장소의 현재 브랜치와 작업 트리는 건드리지 않는다. 결과는 `nexus/<실행 id>` 브랜치로만 돌려보낸다.
 - 원격 창구는 공개 라우터(`crates/nexus-server/src/remote/`)에 적힌 경로뿐이다: authgate 의 OAuth·로그인 경로, bearer 로 지키는 `/mcp`, 쿠키 세션으로 여는 `/approve/{id}`·`/publish/{id}`. 로컬 API(`/api/*`, 원격 관리 `/api/remote/*` 포함)와 Studio 정적 파일을 공개 라우터에 올리거나 `guard_local` 을 풀지 않는다. 공개 라우터는 `remote.toml` 이 있고 `enabled = true` 일 때만 연다.
 - 원격 요청은 이 PC 의 경로와 하네스 설정을 정하지 못한다. 저장소, 하네스(`preset`), 올릴 remote(`push_remote`)는 `remote.toml` 의 프로젝트 id 로만 고르고, `remote.toml` 은 화면에서 고치지 않는다. 원격에서는 자료 붙이기와 참조 문서 폴더를 받지 않는다. 원격 도구는 원격으로 시작한 실행(`run.json` 의 `requested_by`)만 다룬다.
-- 승인·반려·커밋·push·삭제·되돌리기를 MCP 도구로 만들지 않는다(도구는 `remote/mcp.rs` 의 `TOOL_SCOPES` 열두 개뿐이고 테스트로 고정한다). 승인 페이지와 올리기 페이지는 쿠키 세션과 CSRF 토큰만 받는다. bearer 토큰으로는 닿지 않아, 토큰만 가진 에이전트는 스스로 승인하거나 올리지 못한다. 답하고 올리는 것은 그 실행을 시작한 `member` 계정뿐이다.
+- 승인·반려·커밋·push·삭제·되돌리기를 MCP 도구로 만들지 않는다(도구는 `remote/mcp.rs` 의 `TOOL_SCOPES` 열두 개뿐이고 테스트로 고정한다). 승인 페이지와 올리기 페이지는 쿠키 세션과 CSRF 토큰만 받는다. bearer 토큰으로는 닿지 않아, 토큰만 가진 에이전트는 스스로 승인하거나 올리지 못한다. 원격에서는 그 실행을 시작한 `member` 계정만 답하고 올린다(이 PC 의 주인은 로컬 Studio 에서 승인할 수 있다).
 - "push 를 대신 하는 경로를 만들지 않는다"의 예외는 하나다: 실행을 시작한 원격 팀원이 올리기 페이지에서 변경을 확인하고 요청했을 때만, 하네스가 그 팀원을 작성자로 커밋한 뒤 `repo.rs` 의 `push_result` 가 그 실행의 결과 브랜치(`nexus/<실행 id>`) 하나를 그 프로젝트의 `push_remote` 로 올린다. refspec 은 코드가 실행 id 로 만들고 `--force` 를 쓰지 않는다. 다른 브랜치, 강제 push, 병합, PR 생성은 하지 않고, MCP 도구와 로컬 Studio 에는 push 경로를 두지 않는다.
 - 비밀번호·액세스 토큰·갱신 토큰·인가 코드·TOTP 코드를 평문으로 저장하거나 로그·이벤트·감사 기록·서버 출력에 싣지 않는다(토큰과 코드는 SHA-256 해시로만 저장). 평문으로 남는 것은 TOTP 비밀키(`accounts.json`)뿐이다. 임시 비밀번호는 관리 API 의 응답에만 한 번 싣는다.
 - `crates/authgate` 는 다른 앱에도 붙이는 크레이트다. nexus 크레이트와 `rmcp` 에 의존하지 않고, 코드와 문서에 NexusForge 고유의 낱말을 넣지 않는다(`grep -rniE "nexus|sop" crates/authgate` 가 비어야 한다).

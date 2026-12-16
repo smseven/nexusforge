@@ -176,7 +176,7 @@ MCP 인가 스펙(2025-06-18 판 이후)을 따른다. 구현 전에 `rmcp` 3.x 
 ### 로그인과 페이지 (서버가 그리는 HTML)
 
 - `authgate` 의 페이지: `/login`, `/account`(비밀번호 변경, TOTP 등록), `/oauth/authorize` 의 동의 화면. NexusForge 의 `/approve/{run_id}`, `/publish/{run_id}` 는 같은 틀과 세션을 빌려 쓴다.
-- Studio 번들을 쓰지 않는 작은 HTML 이다. 스크립트 없이 폼만으로 동작하게 만든다. 모든 응답에 `Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`.
+- Studio 번들을 쓰지 않는 작은 HTML 이다. 스크립트 없이 폼만으로 동작하게 만든다. 모든 응답에 `Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`. (`no-referrer` 로 두면 Chrome 이 같은 출처의 폼 POST 에도 `Origin: null` 을 붙여, 아래의 `Origin` 검사에 모든 폼이 막힌다. 다른 출처로는 `same-origin` 도 Referer 를 보내지 않는다.)
 - 화면에 넣는 모든 값(클라이언트 이름, 실행 목표, 파일 이름, 변경 내용)은 HTML 이스케이프한다.
 - **세션 쿠키**: `__Host-nexus_session`, `Secure; HttpOnly; SameSite=Lax; Path=/`, 8시간. 값은 256비트 무작위, 서버 메모리에 해시로 둔다. (`public_url` 이 시험용 `http://` 일 때만 `__Host-` 접두사와 `Secure` 를 뺀다.)
 - **CSRF**: 상태를 바꾸는 모든 폼에 세션에 묶인 토큰을 숨은 칸으로 넣고 검사한다. `Origin` 헤더가 있으면 `public_url` 과 같아야 한다.

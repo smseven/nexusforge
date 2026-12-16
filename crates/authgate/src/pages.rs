@@ -15,6 +15,7 @@
 //! 시작해도 로그인만 다시 하면 이어진다.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::body::to_bytes;
 use axum::extract::{FromRef, FromRequestParts, OriginalUri, Request, State};
@@ -27,7 +28,7 @@ use axum::Router;
 
 use crate::accounts::{AccountView, LoginError, LoginStep, TotpSetup, MIN_PASSWORD_CHARS};
 use crate::http::{blocking, Gate};
-use crate::oauth::{AuthRequest, Checked};
+use crate::oauth::{AuthRequest, Checked, OAuth};
 use crate::secret::{random_token, same};
 use crate::session::{
     current, established, load_account, login_cookie, usable, with_cookie, with_login_cookie,
@@ -327,9 +328,35 @@ fn locked_message(until: u64, now: u64) -> String {
 /// 로그인 실패 글. 아이디가 있는지, 비활성인지는 드러내지 않는다.
 fn login_failure(error: LoginError, now: u64) -> String {
     match error {
-        LoginError::Locked { until } => locked_message(until, now),
+        LoginError::Locked { until, .. } => locked_message(until, now),
         LoginError::Invalid | LoginError::Disabled => "아이디나 비밀번호가 맞지 않습니다.".into(),
     }
+}
+
+/// 로그인 확인이 실패한 것을 감사 기록에 남긴다. `detail` 은 정해진 짧은 이유(`password`, `totp`,
+/// `disabled`, `unknown_account`)뿐이고, 받은 비밀번호·코드는 넣지 않는다. 없는 아이디면 받은 글을
+/// 계정 id 로 적지 않는다(아이디 칸에 비밀번호를 적는 사람이 있다). 잠긴 동안의 거절은 적지 않고,
+/// 이 시도로 잠금이 시작됐으면 `login_locked` 를 한 번 더 적는다.
+fn audit_failure(oauth: &OAuth, error: LoginError, account_id: Option<&str>, check: &str, addr: &str) {
+    let reason = match (account_id, error) {
+        (None, _) => "unknown_account",
+        (Some(_), LoginError::Disabled) => "disabled",
+        (Some(_), _) => check,
+    };
+    if matches!(error, LoginError::Locked { started: false, .. }) {
+        return;
+    }
+    oauth.audit("login_failed", account_id, None, Some(addr), Some(reason));
+    if matches!(error, LoginError::Locked { started: true, .. }) {
+        oauth.audit("login_locked", account_id, None, Some(addr), Some(reason));
+    }
+}
+
+/// 로그인 절차를 모두 마쳐 세션이 로그인한 상태가 된 것을 감사 기록에 남긴다.
+async fn audit_signed_in(gate: &Gate, account_id: &str, addr: &str) {
+    let oauth: Arc<OAuth> = gate.oauth().clone();
+    let (id, addr) = (account_id.to_string(), addr.to_string());
+    blocking(move || oauth.audit("login_succeeded", Some(&id), None, Some(&addr), None)).await;
 }
 
 // ---------------------------------------------------------------- 로그인
@@ -389,8 +416,20 @@ async fn login_post(State(gate): State<Gate>, request: Request) -> Response {
     let id = field(&form, "id").trim().to_string();
     let password = field(&form, "password").to_string();
     let accounts = gate.accounts().clone();
-    let who = id.clone();
-    let Some(result) = blocking(move || accounts.check_password(&who, &password)).await else {
+    let oauth = gate.oauth().clone();
+    let (who, from) = (id.clone(), addr.clone());
+    let Some(result) = blocking(move || {
+        let result = accounts.check_password(&who, &password);
+        // 계정이 있는지는 기록에만 쓴다. 맞든 틀리든, 있든 없든 같은 일(조회 한 번, 기록 한 줄)을 해
+        // 응답과 응답 시간으로는 드러나지 않게 한다.
+        let known = accounts.exists(&who);
+        if let Err(error) = result {
+            audit_failure(&oauth, error, known.then_some(who.as_str()), "password", &from);
+        }
+        result
+    })
+    .await
+    else {
         return busy(&gate);
     };
     // 비밀번호 변경이 남았어도 TOTP 가 있으면 코드부터 받는다(관리자가 비밀번호만 재설정한 계정).
@@ -463,19 +502,31 @@ async fn totp_post(State(gate): State<Gate>, request: Request) -> Response {
         return forbidden(&gate);
     }
     let accounts = gate.accounts().clone();
-    let id = entry.account_id.clone();
+    let oauth = gate.oauth().clone();
+    let (id, from) = (entry.account_id.clone(), addr.clone());
     let code = field(&form, "code").to_string();
-    let Some(result) = blocking(move || accounts.check_totp(&id, &code)).await else {
+    let Some(result) = blocking(move || {
+        let result = accounts.check_totp(&id, &code);
+        if let Err(error) = result {
+            audit_failure(&oauth, error, Some(&id), "totp", &from);
+        }
+        result
+    })
+    .await
+    else {
         return busy(&gate);
     };
     if let Err(error) = result {
         let text = match error {
-            LoginError::Locked { until } => locked_message(until, gate.clock().now()),
+            LoginError::Locked { until, .. } => locked_message(until, gate.clock().now()),
             LoginError::Invalid | LoginError::Disabled => "코드가 맞지 않습니다.".to_string(),
         };
         return totp_form(&gate, &entry.csrf, &next, Some(&text));
     }
     let stage = if then_setup { Stage::Setup } else { Stage::Done };
+    if !then_setup {
+        audit_signed_in(&gate, &entry.account_id, &addr).await;
+    }
     let now = gate.clock().now();
     let fresh = gate.sessions().start(Some(&value), Entry::new(&gate, &entry.account_id, stage), now);
     let target = if then_setup { with_next("/account", &next) } else { next };
@@ -591,6 +642,7 @@ async fn account_get(State(gate): State<Gate>, uri: Uri, headers: HeaderMap) -> 
 
 async fn account_post(State(gate): State<Gate>, request: Request) -> Response {
     let headers = request.headers().clone();
+    let addr = gate.addr_of(&headers, request.extensions());
     if !origin_ok(&gate, &headers) {
         return forbidden(&gate);
     }
@@ -608,12 +660,12 @@ async fn account_post(State(gate): State<Gate>, request: Request) -> Response {
     let result = if form.contains_key("code") {
         enroll(&gate, &value, &entry, &account, field(&form, "code")).await
     } else if form.contains_key("new_password") {
-        change_password(&gate, &value, &entry, &account, &form).await
+        change_password(&gate, &value, &entry, &account, &form, &addr).await
     } else {
         return bad_request(&gate);
     };
     match result {
-        Ok(()) => finish(&gate, &value, &entry, &next).await,
+        Ok(()) => finish(&gate, &value, &entry, &next, &addr).await,
         Err(text) => account_page(&gate, &value, &entry, &account, &next, Some(&text)).await,
     }
 }
@@ -626,6 +678,7 @@ async fn change_password(
     entry: &Entry,
     account: &AccountView,
     form: &HashMap<String, String>,
+    addr: &str,
 ) -> Result<(), String> {
     let new = field(form, "new_password").to_string();
     if new != field(form, "confirm_password") {
@@ -636,11 +689,17 @@ async fn change_password(
     let accounts = gate.accounts().clone();
     let id = account.id.clone();
     let now = gate.clock().now();
+    let oauth = gate.oauth().clone();
+    let from = addr.to_string();
     let result = blocking(move || {
         if need_current {
             if let Err(error) = accounts.check_password(&id, &current) {
+                // 로그인이 아니므로 실패는 적지 않지만, 이 실패로 계정이 잠겼으면 잠금은 적는다.
+                if matches!(error, LoginError::Locked { started: true, .. }) {
+                    oauth.audit("login_locked", Some(&id), None, Some(&from), Some("password"));
+                }
                 return Err(match error {
-                    LoginError::Locked { until } => locked_message(until, now),
+                    LoginError::Locked { until, .. } => locked_message(until, now),
                     _ => "지금 비밀번호가 맞지 않습니다.".to_string(),
                 });
             }
@@ -678,7 +737,7 @@ async fn enroll(
 }
 
 /// 설정을 하나 마친 뒤. 처음 설정이 모두 끝났으면 로그인을 마친 세션으로 바꾸고 `next` 로 간다.
-async fn finish(gate: &Gate, value: &str, entry: &Entry, next: &str) -> Response {
+async fn finish(gate: &Gate, value: &str, entry: &Entry, next: &str, addr: &str) -> Response {
     if entry.stage != Stage::Setup {
         return see_other("/account");
     }
@@ -688,6 +747,7 @@ async fn finish(gate: &Gate, value: &str, entry: &Entry, next: &str) -> Response
     }
     let done = Entry::new(gate, &entry.account_id, Stage::Done);
     let fresh = gate.sessions().start(Some(value), done, gate.clock().now());
+    audit_signed_in(gate, &entry.account_id, addr).await;
     with_cookie(see_other(next), gate, Some(&fresh))
 }
 
@@ -872,6 +932,7 @@ async fn authorize_get(State(gate): State<Gate>, uri: Uri, headers: HeaderMap) -
 
 async fn authorize_post(State(gate): State<Gate>, request: Request) -> Response {
     let headers = request.headers().clone();
+    let addr = gate.addr_of(&headers, request.extensions());
     if !origin_ok(&gate, &headers) {
         return forbidden(&gate);
     }
@@ -896,13 +957,19 @@ async fn authorize_post(State(gate): State<Gate>, request: Request) -> Response 
         Ok(checked) => checked,
         Err(response) => return response,
     };
-    if !allow {
-        return back(&gate, &req, &[("error", "access_denied")], true);
-    }
     let oauth = gate.oauth().clone();
     let account_id = found.account.id.clone();
+    if !allow {
+        let client_id = req.client_id.clone();
+        let denied = blocking(move || {
+            oauth.audit("consent_denied", Some(&account_id), Some(&client_id), Some(&addr), None)
+        });
+        denied.await;
+        return back(&gate, &req, &[("error", "access_denied")], true);
+    }
     let issued = blocking(move || {
         let code = oauth.issue_code(&req, &account_id, &checked.scopes);
+        oauth.audit("consent_granted", Some(&account_id), Some(&req.client_id), Some(&addr), None);
         (req, code)
     })
     .await;

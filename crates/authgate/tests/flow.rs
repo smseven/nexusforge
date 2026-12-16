@@ -864,3 +864,134 @@ async fn admin_password_reset_keeps_totp_and_forces_change() {
     let after = kim(&w);
     assert!(after.has_totp && !after.must_change_password);
 }
+
+/// 감사 기록(`audit.jsonl`)의 줄들.
+fn audit_lines(dir: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
+    text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+/// 그 종류의 감사 기록들.
+fn audit_of<'a>(lines: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    lines.iter().filter(|line| line["kind"] == kind).collect()
+}
+
+#[tokio::test]
+async fn audit_records_logins_lockout_and_consent_without_secrets() {
+    let w = world();
+    let mut a = authorized(&w).await;
+    let lines = audit_lines(w.dir.path());
+    // 처음 설정까지 마친 때 로그인 성공을 한 번 적고, 동의를 적는다. 접속 주소가 함께 남는다.
+    let signed_in = audit_of(&lines, "login_succeeded");
+    assert_eq!(signed_in.len(), 1, "{lines:?}");
+    assert_eq!(signed_in[0]["account_id"], "kim");
+    assert_eq!(signed_in[0]["addr"], "unknown");
+    let granted = audit_of(&lines, "consent_granted");
+    assert_eq!(granted.len(), 1, "{lines:?}");
+    assert_eq!((&granted[0]["account_id"], &granted[0]["client_id"]), (&"kim".into(), &a.client_id.clone().into()));
+    assert!(granted[0]["addr"].is_string());
+
+    // 동의 거부
+    let other = register(&w.app, "다른 앱").await;
+    let page = a.browser.get(&w.app, &authorize_path(&other)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let denied = a.browser.post(&w.app, "/oauth/authorize", &form_of(&page.body, &[("decision", "deny")])).await;
+    assert!(leave_target(&denied.body).contains("error=access_denied"));
+    let lines = audit_lines(w.dir.path());
+    let denied = audit_of(&lines, "consent_denied");
+    assert_eq!(denied.len(), 1, "{lines:?}");
+    assert_eq!((&denied[0]["account_id"], &denied[0]["client_id"]), (&"kim".into(), &other.clone().into()));
+
+    // 틀린 비밀번호, 없는 아이디(받은 글은 적지 않는다), 틀린 TOTP
+    const WRONG: &str = "wrong password typed";
+    const TYPED_ID: &str = "my-password-in-the-id-field";
+    let mut b = Browser::default();
+    let page = b.get(&w.app, "/login").await;
+    let attempt = |id: &str, password: &str| form_of(&page.body, &[("id", id), ("password", password)]);
+    b.post(&w.app, "/login", &attempt("kim", WRONG)).await;
+    b.post(&w.app, "/login", &attempt(TYPED_ID, WRONG)).await;
+    w.clock.advance(30);
+    let location = b.post(&w.app, "/login", &attempt("kim", NEW_PASSWORD)).await.location();
+    let totp_page = b.get(&w.app, &location).await;
+    let good = totp_code(&a.secret, w.clock.step()).unwrap();
+    let bad = format!("{:06}", (good.parse::<u32>().unwrap() + 1) % 1_000_000);
+    let reply = b.post(&w.app, "/login/totp", &form_of(&totp_page.body, &[("code", &bad)])).await;
+    assert!(reply.body.contains("코드가 맞지 않습니다"), "{}", reply.body);
+    let lines = audit_lines(w.dir.path());
+    let failed: Vec<(Value, Value)> =
+        audit_of(&lines, "login_failed").iter().map(|l| (l["account_id"].clone(), l["detail"].clone())).collect();
+    assert_eq!(
+        failed,
+        [
+            ("kim".into(), "password".into()),
+            (Value::Null, "unknown_account".into()),
+            ("kim".into(), "totp".into()),
+        ]
+    );
+    assert!(audit_of(&lines, "login_failed").iter().all(|l| l["addr"].is_string()));
+    assert_eq!(audit_of(&lines, "login_succeeded").len(), 1, "비밀번호만 맞힌 것은 로그인 성공이 아니다");
+
+    // 연속 다섯 번째 실패가 잠금을 한 번 적고, 잠긴 동안의 거절은 적지 않는다.
+    w.clock.advance(60);
+    let mut b = Browser::default();
+    let page = b.get(&w.app, "/login").await;
+    let attempt = |password: &str| form_of(&page.body, &[("id", "kim"), ("password", password)]);
+    for _ in 0..2 {
+        b.post(&w.app, "/login", &attempt(WRONG)).await;
+    }
+    let before = audit_lines(w.dir.path()).len();
+    let fifth = b.post(&w.app, "/login", &attempt(WRONG)).await;
+    assert!(fifth.body.contains("잠겼습니다"), "{}", fifth.body);
+    let lines = audit_lines(w.dir.path());
+    assert_eq!(lines.len(), before + 2, "{lines:?}");
+    let locked = audit_of(&lines, "login_locked");
+    assert_eq!(locked.len(), 1, "{lines:?}");
+    assert_eq!((&locked[0]["account_id"], &locked[0]["detail"]), (&"kim".into(), &"password".into()));
+    for password in [WRONG, NEW_PASSWORD] {
+        let reply = b.post(&w.app, "/login", &attempt(password)).await;
+        assert!(reply.body.contains("잠겼습니다"), "{}", reply.body);
+    }
+    let lines = audit_lines(w.dir.path());
+    assert_eq!(lines.len(), before + 2, "잠긴 동안의 거절을 적었다: {lines:?}");
+
+    // 비밀번호, 받은 아이디 글, 코드, 세션·토큰 값은 어디에도 없다.
+    let text = std::fs::read_to_string(w.dir.path().join("audit.jsonl")).unwrap();
+    let cookie = a.browser.session().unwrap();
+    for secret in [
+        w.temporary.as_str(),
+        NEW_PASSWORD,
+        WRONG,
+        TYPED_ID,
+        cookie.as_str(),
+        a.tokens.access.as_str(),
+        a.tokens.refresh.as_str(),
+        a.code.as_str(),
+    ] {
+        assert!(!text.contains(secret), "감사 기록에 받은 값이나 비밀값이 있다");
+    }
+    let strings: Vec<&str> = lines
+        .iter()
+        .flat_map(|l| l.as_object().unwrap().values())
+        .filter_map(Value::as_str)
+        .collect();
+    for code in [good.as_str(), bad.as_str()] {
+        assert!(!strings.iter().any(|s| s.contains(code)), "감사 기록에 TOTP 코드가 있다");
+    }
+}
+
+#[tokio::test]
+async fn throttled_login_attempts_are_not_each_recorded() {
+    let w = world();
+    let mut b = Browser::default();
+    let page = b.get(&w.app, "/login").await;
+    let attempt = |n: usize| form_of(&page.body, &[("id", &format!("ghost{n}")), ("password", "nope nope nope")]);
+    for n in 0..10 {
+        b.post(&w.app, "/login", &attempt(n)).await;
+    }
+    let before = audit_lines(w.dir.path()).len();
+    for n in 10..30 {
+        let reply = b.post(&w.app, "/login", &attempt(n)).await;
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(audit_lines(w.dir.path()).len(), before, "한도로 막힌 시도마다 기록을 남겼다");
+}

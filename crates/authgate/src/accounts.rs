@@ -47,8 +47,8 @@ pub enum LoginStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginError {
     Invalid,
-    /// 이 시각(unix 초)까지 잠겼다.
-    Locked { until: u64 },
+    /// 이 시각(unix 초)까지 잠겼다. `started` 면 이 시도의 실패로 잠금이 시작됐다(잠긴 동안의 거절은 false).
+    Locked { until: u64, started: bool },
     /// 비밀번호는 맞지만 비활성 계정이다.
     Disabled,
 }
@@ -118,7 +118,7 @@ impl Attempt<'_> {
             }
             f.count = 0;
             f.until = now + LOCK_SECS;
-            LoginError::Locked { until: f.until }
+            LoginError::Locked { until: f.until, started: true }
         })
     }
 
@@ -296,6 +296,11 @@ impl Accounts {
         self.find(id).filter(|a| !a.disabled).map(|a| AccountView::from(&a))
     }
 
+    /// 그 id 의 계정이 있는가(비활성 포함). 감사 기록에 받은 글을 계정 id 로 적을지 정할 때만 쓴다.
+    pub(crate) fn exists(&self, id: &str) -> bool {
+        self.find(id).is_some()
+    }
+
     fn find(&self, id: &str) -> Option<Account> {
         let all = self.ledger.store.accounts().ok()?;
         all.into_iter().find(|a| a.id == id)
@@ -322,10 +327,10 @@ impl Accounts {
         }
         let entry = failures.entry(id.to_string()).or_default();
         if entry.until > now {
-            return Err(LoginError::Locked { until: entry.until });
+            return Err(LoginError::Locked { until: entry.until, started: false });
         }
         if entry.count + entry.pending >= MAX_FAILURES {
-            return Err(LoginError::Locked { until: now + LOCK_SECS });
+            return Err(LoginError::Locked { until: now + LOCK_SECS, started: false });
         }
         entry.pending += 1;
         Ok(Attempt { accounts: self, id, open: true })
@@ -735,8 +740,10 @@ mod tests {
             let wrong = f.accounts.check_password("kim", "wrong password!");
             assert_eq!(wrong, Err(LoginError::Invalid));
         }
-        let locked = Err(LoginError::Locked { until: START + 900 });
-        assert_eq!(f.accounts.check_password("kim", "wrong password!"), locked);
+        // 다섯 번째 실패가 잠금을 시작하고, 잠긴 동안의 거절은 시작이 아니다.
+        let started = Err(LoginError::Locked { until: START + 900, started: true });
+        let locked = Err(LoginError::Locked { until: START + 900, started: false });
+        assert_eq!(f.accounts.check_password("kim", "wrong password!"), started);
         assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), locked);
         f.clock.advance(899);
         assert_eq!(f.accounts.check_password("kim", NEW_PASSWORD), locked);
