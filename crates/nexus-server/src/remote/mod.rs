@@ -1,5 +1,5 @@
 //! 원격 접속의 공개 라우터. `remote.toml` 이 있고 `enabled = true` 일 때만 열린다.
-//! 이 라우터에는 적힌 경로(authgate 의 OAuth·로그인 경로, 이후 `/mcp`·승인·올리기 페이지)만 올린다.
+//! 이 라우터에는 적힌 경로(authgate 의 OAuth·로그인 경로, bearer 로 지키는 `/mcp`, 이후 승인·올리기 페이지)만 올린다.
 //! Studio 정적 파일과 `/api/*` 는 올리지 않고, 없는 경로는 404 다. `guard_local` 대신 `Gate::host_guard`
 //! 가 `Host`·`Origin`·본문 한도를 본다. CORS 층은 두지 않는다.
 
@@ -15,13 +15,16 @@ use nexus_core::snapshot::RunSnapshot;
 
 use super::{find_run, AppConfig, Shared};
 
+mod mcp;
+mod read;
+mod summary;
+
 /// 토큰의 대상(audience)이 되는 MCP 경로
 const RESOURCE_PATH: &str = "/mcp";
 
 /// 열린 원격 창구: 인증 서버와, 서버를 시작할 때 읽은 설정.
 pub struct Remote {
     pub gate: authgate::Gate,
-    #[allow(dead_code)] // 프로젝트 목록과 한도(이후 작업)가 쓴다.
     pub config: RemoteConfig,
     /// 공개 라우터를 열 주소(`bind`, `port`)
     pub addr: SocketAddr,
@@ -29,7 +32,7 @@ pub struct Remote {
 
 /// 원격 요청을 받을 수 없는 이유
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // NotFound 밖의 이유는 원격 도구(이후 작업)가 쓴다.
+#[allow(dead_code)] // NotFound 밖의 이유는 실행 도구와 페이지(이후 작업)가 만든다.
 pub enum RemoteError {
     /// 없거나 원격에서 볼 수 없는 것(로컬에서 시작한 실행 포함)
     NotFound,
@@ -71,10 +74,42 @@ pub(crate) fn open(cfg: &AppConfig) -> anyhow::Result<Option<Remote>> {
 }
 
 /// 공개 라우터. 원격 창구가 닫혀 있으면 모든 경로가 404 인 빈 라우터다.
+/// authgate 의 층은 씌울 때 있던 경로에만 걸리므로, 모든 경로를 합친 뒤 마지막에 `host_guard` 를 씌운다.
+/// `Gate::protect` 는 `Router::layer` 라서 그 라우터의 폴백에도 걸린다. 그대로 합치면 없는 경로가 404 대신 401 이
+/// 되므로, 지킨 라우터를 `/mcp` 한 경로의 서비스(`any_service`)로만 올린다. 경로와 `Host` 는 그대로 넘어간다.
 pub(crate) fn router(state: Shared) -> Router {
     let Some(remote) = &state.remote else { return Router::new() };
     let gate = &remote.gate;
-    gate.host_guard(Router::new().merge(gate.router()))
+    let mcp = gate.protect(mcp::service(state.clone()));
+    let routes = Router::new().merge(gate.router()).route(RESOURCE_PATH, axum::routing::any_service(mcp));
+    gate.host_guard(routes)
+}
+
+/// 글에서 이 PC 의 경로 하나를 지운다(`\` 와 `/` 두 표기 모두). 너무 짧은 값은 건드리지 않는다.
+pub(crate) fn hide_path(text: String, path: &str) -> String {
+    let path = path.trim_end_matches(['/', '\\']);
+    if path.chars().count() < 4 {
+        return text;
+    }
+    let mut text = text;
+    for form in [path.to_string(), path.replace('\\', "/"), path.replace('/', "\\")] {
+        if text.contains(&form) {
+            text = text.replace(&form, "<이 PC 의 경로>");
+        }
+    }
+    text
+}
+
+/// 원격 도구의 결과와 오류에서 이 PC 의 경로(데이터 폴더, 콘텐츠 폴더, 프로젝트 원본)를 지운다.
+/// 결과를 만들 때 경로를 넣지 않는 것이 먼저이고, 이것은 에이전트의 글이나 오류에 섞여 든 경로를 위한 그물이다.
+pub(crate) fn scrub(state: &Shared, text: String) -> String {
+    let mut paths = vec![state.cfg.data.to_string_lossy().into_owned(), state.cfg.root.to_string_lossy().into_owned()];
+    let projects = state.remote.iter().flat_map(|r| r.config.projects.iter().cloned());
+    let current = remote::projects(&state.cfg.root).unwrap_or_default();
+    paths.extend(projects.chain(current).map(|p| p.repo_path.to_string_lossy().into_owned()));
+    // 긴 경로부터 지워 안쪽 경로가 바깥 경로의 일부만 남기지 않게 한다.
+    paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    paths.into_iter().fold(text, |text, path| hide_path(text, &path))
 }
 
 /// 토큰의 계정을 실행 기록에 남길 요청자로 바꾼다.
@@ -86,7 +121,6 @@ pub(crate) fn actor(identity: &authgate::Identity) -> Actor {
 /// 원격으로 시작한 실행과 그 요청자를 찾는다. 요청자는 실행 설정 스냅샷(`run.json`)의 `requested_by` 다.
 /// 로컬에서 시작한 실행(요청자 없음), 스냅샷을 읽을 수 없는 실행, 없는 실행은 모두 NotFound 다.
 /// 요청자를 먼저 확인하므로, 원격 호출로 로컬 실행을 서버의 기억에 올리거나 되살리지 않는다.
-#[allow(dead_code)] // 원격 도구와 페이지(이후 작업)가 쓴다.
 pub(crate) fn remote_run(state: &Shared, id: &str) -> Result<(Arc<Run>, Actor), RemoteError> {
     // 실행 id 는 16진수 12자리다(`Run::open` 과 같은 규칙). 그 밖의 값은 경로로 쓰지 않는다.
     if id.len() != 12 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -148,6 +182,15 @@ mod tests {
 
         built.control.shutdown().await;
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn hide_path_removes_both_spellings() {
+        let text = "열 수 없음: D:\\work\\shop\\a.txt 또는 D:/work/shop/b.txt".to_string();
+        let hidden = hide_path(text, "D:\\work\\shop\\");
+        assert_eq!(hidden, "열 수 없음: <이 PC 의 경로>\\a.txt 또는 <이 PC 의 경로>/b.txt");
+        // 너무 짧은 값은 글을 망가뜨리므로 건드리지 않는다.
+        assert_eq!(hide_path("C:/x".into(), "C:/"), "C:/x");
     }
 
     #[test]

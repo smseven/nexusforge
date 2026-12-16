@@ -11,7 +11,9 @@ authgate = { version = "0.1.0", path = "../authgate" }
 axum = "0.8.9"
 futures = "0.3.34"
 nexus-core = { version = "0.1.0", path = "../nexus-core" }
-serde = { version = "1.0.229", features = ["derive"] }
+rmcp = { version = "3.14.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+schemars = "1.2.3"
+serde ={ version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
