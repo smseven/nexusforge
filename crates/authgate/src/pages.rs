@@ -37,6 +37,9 @@ use crate::session::{
 /// 모든 페이지 응답의 Content-Security-Policy.
 const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; \
                    frame-ancestors 'none'; base-uri 'none'";
+/// 다른 출처에는 Referer 를 보내지 않는다. `no-referrer` 로 두면 브라우저가 같은 출처의 폼 POST 에도
+/// `Origin: null` 을 붙여, 공개 주소와 같은 `Origin` 만 받는 검사에 모든 폼이 막힌다.
+pub(crate) const REFERRER_POLICY: &str = "same-origin";
 /// 페이지 폼 본문의 최대 크기(바이트).
 const FORM_LIMIT: usize = 64 * 1024;
 /// 인가 요청의 매개변수. 동의 화면의 숨은 칸으로 다시 받는다.
@@ -130,7 +133,7 @@ pub fn escape(text: &str) -> String {
 impl Gate {
     /// 공통 틀에 넣은 페이지. `title` 은 이스케이프하고 `body_html` 은 그대로 넣는다(넣는 값은
     /// 부르는 쪽이 [`escape`] 한다). CSP, `X-Content-Type-Options: nosniff`,
-    /// `Referrer-Policy: no-referrer`, `Cache-Control: no-store` 를 붙인다.
+    /// `Referrer-Policy: same-origin`, `Cache-Control: no-store` 를 붙인다.
     pub fn page(&self, title: &str, body_html: &str) -> Response {
         self.shell(title, "", body_html)
     }
@@ -179,7 +182,7 @@ fn secure(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static(REFERRER_POLICY));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }

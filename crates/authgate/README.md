@@ -20,7 +20,7 @@ use authgate::{escape, Config, Gate, Identity, Session};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any_service, get};
 use axum::{Extension, Form, Router};
 
 let gate = Gate::open(Config {
@@ -40,20 +40,24 @@ let gate = Gate::open(Config {
     ..Default::default()                            // 토큰·세션 수명은 기본값
 })?;
 
-let api = Router::new().route("/mcp", get(api));    // tower 서비스면 nest_service 로 넣는다
+let api = Router::new().route("/mcp", get(api));    // tower 서비스면 route_service 로 넣는다
 let pages = Router::new()
     .route("/hello", get(hello).post(hello_post))
     .with_state(gate.clone());
 let public = gate.host_guard(
     Router::new()
         .merge(gate.router())                       // /.well-known/*, /oauth/*, /login, /account
-        .merge(gate.protect(api))                   // bearer 검사, 401 + WWW-Authenticate
+        .route("/mcp", any_service(gate.protect(api))) // bearer 검사, 401 + WWW-Authenticate
         .merge(pages),                              // 앱의 페이지: Session 추출기와 CSRF
 );
 
 let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
 axum::serve(listener, public.into_make_service_with_connect_info::<SocketAddr>()).await?;
 ```
+
+`protect` 는 `Router::layer` 라서 그 라우터의 폴백에도 걸린다. `merge` 로 합치면 앱의 없는 경로가 모두
+404 대신 401 이 되므로, 지킨 라우터는 위처럼 경로 하나의 서비스(`any_service`)로 올린다. 경로는 그대로 넘어가므로
+안쪽 라우터도 같은 경로(`/mcp`)를 쓴다. `host_guard` 는 모든 경로를 합친 뒤 마지막에 씌운다.
 
 `into_make_service_with_connect_info::<SocketAddr>()` 로 띄워야 접속 주소별 한도가 주소를 안다.
 그러지 않으면 모든 요청이 한 주소(`unknown`)로 세어진다. 앞단 프록시 뒤라면 `trusted_proxy: true`
@@ -87,9 +91,10 @@ TOTP 등록)가 남았거나 계정이 비활성이면 `/login?next=<지금 경�
 같은지도 본다. `Gate::page(title, body_html)` 은 authgate 의 페이지와 같은 틀과 보안 헤더
 (`Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self';
 frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`,
-`Referrer-Policy: no-referrer`, `Cache-Control: no-store`)로 응답을 만든다. `title` 은 이스케이프하고
+`Referrer-Policy: same-origin`, `Cache-Control: no-store`)로 응답을 만든다. `title` 은 이스케이프하고
 `body_html` 은 그대로 넣으므로, 넣는 값은 모두 `escape` 를 거친다. 스크립트와 인라인 스타일은
-CSP 가 막는다.
+CSP 가 막는다. `Referrer-Policy` 를 `no-referrer` 로 두지 않는 것은, 그러면 브라우저가 같은 출처의 폼
+POST 에도 `Origin: null` 을 붙여 `Origin` 검사에 모든 폼이 막히기 때문이다. 다른 출처로는 Referer 가 나가지 않는다.
 
 ```rust
 async fn hello(State(gate): State<Gate>, session: Session) -> Response {

@@ -123,7 +123,7 @@ impl Gate {
     }
 
     /// `Host`·`Origin` 이 공개 주소와 같은지 보고, 1MB 넘는 본문을 413 으로 막고, 모든 응답에
-    /// `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` 를 붙인다.
+    /// `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin` 을 붙인다.
     pub fn host_guard(&self, inner: Router) -> Router {
         inner.layer(middleware::from_fn_with_state(self.clone(), boundary))
     }
@@ -515,7 +515,7 @@ async fn boundary(State(gate): State<Gate>, request: Request, next: Next) -> Res
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(
         HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static(pages::REFERRER_POLICY),
     );
     response
 }
@@ -874,7 +874,7 @@ mod tests {
             let reply = send(&app, build(host, origin)).await;
             assert_eq!(reply.status, want, "{host:?} {origin:?}");
             assert_eq!(reply.header("x-content-type-options"), "nosniff");
-            assert_eq!(reply.header("referrer-policy"), "no-referrer");
+            assert_eq!(reply.header("referrer-policy"), "same-origin");
             assert!(reply.headers.get("access-control-allow-origin").is_none());
         }
 

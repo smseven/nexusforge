@@ -432,7 +432,7 @@ async fn authorized(w: &World) -> Authorized {
 fn assert_page_headers(reply: &Reply) {
     assert_eq!(reply.header("content-security-policy"), CSP);
     assert_eq!(reply.header("x-content-type-options"), "nosniff");
-    assert_eq!(reply.header("referrer-policy"), "no-referrer");
+    assert_eq!(reply.header("referrer-policy"), "same-origin");
     assert_eq!(reply.header("cache-control"), "no-store");
 }
 

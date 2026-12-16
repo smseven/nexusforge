@@ -121,8 +121,10 @@ try {
   await page.getByRole('button', { name: '다시 불러오기', exact: true }).click();
   await page.getByText(/시안 파일이 너무 큽니다/).waitFor();
   await page.unroute(subFile);
-  const leaked = [];
-  page.on('request', (request) => { if (request.url().includes('design-probe')) leaked.push(request.url()); });
+  const probes = [];
+  page.on('request', (request) => { if (request.url().includes('design-probe')) probes.push(request); });
+  // Chrome 은 CSP 가 막을 CSS 배경 그림에도 request 이벤트를 낸다. CSP 로 막혀 나가지 않은 것('csp')만 빼고 모두 새어 나간 것으로 본다.
+  const leakedProbes = () => probes.filter((request) => request.failure()?.errorText !== 'csp').map((request) => request.url());
   await page.route(subFile, (route) => route.fulfill({ json: { path: 'sub.html', truncated: false, content:
     '<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://design-probe.invalid"><style>body{background-image:url(https://design-probe.invalid/css)}</style></head><body><h1>Safe fixture</h1><script>parent.document.body.innerHTML="owned"</script><img src="https://design-probe.invalid/image" onerror="alert(1)"><iframe src="https://design-probe.invalid/frame"></iframe><a href="https://design-probe.invalid/link">Link</a><form action="https://design-probe.invalid/post"><button>Send</button></form></body></html>' } }));
   await page.getByRole('button', { name: '다시 불러오기', exact: true }).click();
@@ -133,7 +135,7 @@ try {
   await safeFrame.getByText('Link', { exact: true }).click();
   await safeFrame.getByRole('button', { name: 'Send', exact: true }).click();
   await page.waitForTimeout(500);
-  assert.deepEqual(leaked, []);
+  assert.deepEqual(leakedProbes(), []);
   await page.unroute(subFile);
   await page.getByRole('button', { name: '메인 시안', exact: true }).click();
   assert.equal(await page.locator('.st-pending').count(), 2);

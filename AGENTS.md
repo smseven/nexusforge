@@ -27,6 +27,12 @@
 - 엔진 인증은 CLI 에 로그인된 구독 계정을 그대로 쓴다. 인증 토큰을 꺼내 API 를 직접 호출하는 코드를 넣지 않는다.
 - 기존 저장소를 다루는 git 은 `crates/nexus-core/src/repo.rs` 에서만 실행한다. 하네스 자신의 동작이므로 `sandbox::exec` 를 거치지 않지만, 인자는 고정하고 셸을 거치지 않으며 에이전트가 준 문자열을 명령으로 쓰지 않는다. 저장소의 git 훅은 끈 채로 실행한다.
 - 원본 저장소의 현재 브랜치와 작업 트리는 건드리지 않는다. 결과는 `nexus/<실행 id>` 브랜치로만 돌려보낸다.
+- 원격 창구는 공개 라우터(`crates/nexus-server/src/remote/`)에 적힌 경로뿐이다: authgate 의 OAuth·로그인 경로, bearer 로 지키는 `/mcp`, 쿠키 세션으로 여는 `/approve/{id}`·`/publish/{id}`. 로컬 API(`/api/*`, 원격 관리 `/api/remote/*` 포함)와 Studio 정적 파일을 공개 라우터에 올리거나 `guard_local` 을 풀지 않는다. 공개 라우터는 `remote.toml` 이 있고 `enabled = true` 일 때만 연다.
+- 원격 요청은 이 PC 의 경로와 하네스 설정을 정하지 못한다. 저장소, 하네스(`preset`), 올릴 remote(`push_remote`)는 `remote.toml` 의 프로젝트 id 로만 고르고, `remote.toml` 은 화면에서 고치지 않는다. 원격에서는 자료 붙이기와 참조 문서 폴더를 받지 않는다. 원격 도구는 원격으로 시작한 실행(`run.json` 의 `requested_by`)만 다룬다.
+- 승인·반려·커밋·push·삭제·되돌리기를 MCP 도구로 만들지 않는다(도구는 `remote/mcp.rs` 의 `TOOL_SCOPES` 열두 개뿐이고 테스트로 고정한다). 승인 페이지와 올리기 페이지는 쿠키 세션과 CSRF 토큰만 받는다. bearer 토큰으로는 닿지 않아, 토큰만 가진 에이전트는 스스로 승인하거나 올리지 못한다. 답하고 올리는 것은 그 실행을 시작한 `member` 계정뿐이다.
+- "push 를 대신 하는 경로를 만들지 않는다"의 예외는 하나다: 실행을 시작한 원격 팀원이 올리기 페이지에서 변경을 확인하고 요청했을 때만, 하네스가 그 팀원을 작성자로 커밋한 뒤 `repo.rs` 의 `push_result` 가 그 실행의 결과 브랜치(`nexus/<실행 id>`) 하나를 그 프로젝트의 `push_remote` 로 올린다. refspec 은 코드가 실행 id 로 만들고 `--force` 를 쓰지 않는다. 다른 브랜치, 강제 push, 병합, PR 생성은 하지 않고, MCP 도구와 로컬 Studio 에는 push 경로를 두지 않는다.
+- 비밀번호·액세스 토큰·갱신 토큰·인가 코드·TOTP 코드를 평문으로 저장하거나 로그·이벤트·감사 기록·서버 출력에 싣지 않는다(토큰과 코드는 SHA-256 해시로만 저장). 평문으로 남는 것은 TOTP 비밀키(`accounts.json`)뿐이다. 임시 비밀번호는 관리 API 의 응답에만 한 번 싣는다.
+- `crates/authgate` 는 다른 앱에도 붙이는 크레이트다. nexus 크레이트와 `rmcp` 에 의존하지 않고, 코드와 문서에 NexusForge 고유의 낱말을 넣지 않는다(`grep -rniE "nexus|sop" crates/authgate` 가 비어야 한다).
 - 역할의 읽기 전용(`access: read`)과 리뷰 게이트는 프롬프트가 아니라 가드레일(`read_only_role`)로 강제한다. 읽기 전용 단계에서 쓰기·부분 수정·명령 실행이 되는 경로를 만들지 않는다.
 - 단계를 건너뛸지(`optional`, `when`)는 사람의 선택과 하네스의 결정론적 판정으로만 정한다. 모델의 판단으로 단계를 건너뛰게 하지 않고, 승인·완료 게이트는 건너뛸 수 없게 둔다.
 - 저장소 지침(AGENTS.md, CLAUDE.md)은 실행을 시작할 때 하네스가 한 번 읽어 실행 기록 폴더(`instructions.json`)에 고정한다. 에이전트가 실행 도중 고친 지침을 규칙으로 쓰지 않으며, 내용을 이벤트나 감사 로그에 싣지 않는다.
@@ -55,6 +61,7 @@
 - 미리보기(`preview.rs`, `sandbox::serve`, 미리보기 탭)를 바꿨으면 `crates/nexus-server/tests/api.rs` 의 미리보기 테스트를 돌리고, 서버를 띄워 미리보기 탭에서 시작·화면 표시·멈춤까지 확인한다. Docker 미리보기를 고쳤으면 Docker 를 켜고 확인한다.
 - 프로젝트 설정 화면이나 브리프 템플릿(`templates/brief`)을 바꿨으면 `node scripts/verify-brief.mjs` 를 돌린다. 엔진을 호출하지 않아 금방 끝난다. AI 초안(`brief::draft`, `POST /api/brief/draft`, "AI 로 나머지 채우기")을 바꿨으면 `node scripts/verify-brief-ai.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - AI 초안은 화면의 칸만 채운다. 사람이 읽고 적용하기 전에는 실행에 쓰이지 않게 두고, 사용자가 고친 칸(`keep`)을 엔진의 답으로 덮어쓰는 경로를 만들지 않는다.
+- 원격 접속(`crates/authgate`, `crates/nexus-server/src/remote/`, `remote_admin.rs`, `crates/nexus-core/src/remote.rs`, `repo.rs` 의 `push_result`, Studio 의 원격 접속 화면)을 바꿨으면 `cargo test -p authgate`, `cargo test -p nexus-server --test remote --test remote_publish`(관리 API 는 `--test api`)를 돌리고 `node scripts/verify-remote.mjs` 로 실제 엔진과 브라우저 검증을 다시 돌린다.
 - Claude Code 안에서 서버를 띄워 `claude` 엔진을 시험할 때는 `CLAUDECODE` 환경 변수를 지우고 띄운다(`env -u CLAUDECODE ...`).
 
 ## 이 PC 의 빌드 환경
@@ -74,4 +81,4 @@
 - 폴더 둘러보기(`folders.rs`, `POST /api/folders`)는 폴더 이름과 git 저장소 여부만 돌려준다. 파일 이름이나 내용을 돌려주게 넓히지 않는다.
 - 시크릿 경고가 있는 변경을 사람의 확인 표시 없이 커밋하는 경로를 만들지 않는다. 커밋 전 시크릿 스캔(`RepoLink::commit`)을 건너뛰는 옵션을 넣지 않는다.
 - 실행 삭제(`POST /api/runs/{id}/delete`)는 사람이 지난 실행 목록에서 요청했을 때만 한다(한꺼번에 정리도 사람이 묶음을 고르고 확인한 뒤 하나씩 지운다). 고정한 실행은 지우지 않는다. 자동 정리, 진행 중인 실행 삭제, 결과 브랜치(`nexus/<실행 id>`)를 지우는 경로를 만들지 않는다. worktree 는 `repo.rs` 의 `detach` 로만 떼어 낸다.
-- 에이전트가 커밋·브랜치 변경·push 를 하게 만들지 않는다. 커밋은 사람이 변경을 확인하고 요청했을 때만 하네스가 한다. 자동 커밋, 확인한 내용과 다른 내용을 커밋하는 경로, push 나 병합을 대신 하는 경로를 만들지 않는다.
+- 에이전트가 커밋·브랜치 변경·push 를 하게 만들지 않는다. 커밋은 사람이 변경을 확인하고 요청했을 때만 하네스가 한다. 자동 커밋, 확인한 내용과 다른 내용을 커밋하는 경로, push 나 병합을 대신 하는 경로를 만들지 않는다. 예외는 구조 원칙에 적은 원격 올리기 페이지의 결과 브랜치 push 하나다.

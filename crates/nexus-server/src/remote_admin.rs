@@ -18,28 +18,8 @@ const ROLES: [&str; 2] = ["member", "viewer"];
 const NAME_LIMIT: usize = 80;
 const EMAIL_LIMIT: usize = 200;
 
-/// 원격 창구가 꺼져 있을 때 Studio 가 보여 줄 `remote.toml` 예시
-const EXAMPLE: &str = r#"# NEXUS_ROOT 폴더의 remote.toml
-enabled = true
-# 앞단 프록시가 내주는 HTTPS 주소. 끝에 / 없음
-public_url = "https://forge.example.com"
-# 공개 창구의 포트와 주소. 프록시가 다른 기기에 있으면 그 인터페이스 주소
-port = 4788
-bind = "127.0.0.1"
-# 프록시가 X-Forwarded-For 를 붙일 때만 true
-trusted_proxy = true
-# 원격으로 시작해 일하는 중인 실행의 최대 수
-max_active_runs = 3
-
-[[project]]
-id = "shop-api"
-name = "쇼핑몰 API"
-repo_path = "D:/work/shop-api"
-# templates/harness 의 프리셋 id. 없으면 루트의 harness.toml
-preset = "spring-boot"
-# 결과 브랜치를 올릴 git remote. 없으면 올리기를 쓸 수 없다
-push_remote = "origin"
-"#;
+/// 원격 창구가 꺼져 있을 때 Studio 가 보여 줄 `remote.toml` 예시. 저장소 루트의 `remote.toml.example` 하나를 정본으로 쓴다.
+const EXAMPLE: &str = include_str!("../../../remote.toml.example");
 
 /// 열린 원격 창구의 인증 서버. 꺼져 있으면 409.
 fn gate(state: &Shared) -> Result<&authgate::Gate, ApiError> {
@@ -265,8 +245,8 @@ mod tests {
 
     use super::*;
 
-    /// 화면에 보여 주는 예시는 그대로 붙여 넣어도 읽히는 `remote.toml` 이다. 예시의 `repo_path` 는 Windows 경로라
-    /// 다른 OS 에서는 절대 경로가 아니다.
+    /// 화면에 보여 주는 예시(`remote.toml.example`)는 그대로 복사해도 읽히는 `remote.toml` 이다. 예시의 `repo_path` 는
+    /// Windows 경로라 다른 OS 에서는 절대 경로가 아니다.
     #[cfg(windows)]
     #[test]
     fn the_example_is_a_valid_remote_toml() {

@@ -8,3 +8,6 @@ studio/next-env.d.ts
 
 # Tauri 빌드가 만드는 파일
 desktop/src-tauri/gen/
+
+# 이 PC 의 원격 접속 설정(경로가 들어 있다). 예시는 remote.toml.example
+/remote.toml
