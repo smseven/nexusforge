@@ -3,6 +3,7 @@
 
 mod control;
 mod remote;
+mod remote_admin;
 mod tools;
 mod work;
 
@@ -75,6 +76,8 @@ struct AppState {
     previews: tokio::sync::Mutex<HashMap<String, Arc<PreviewServer>>>,
     /// 원격 창구(`remote.toml`). 웹 서버 실행 파일이 `build_all` 로 열 때만 있다.
     remote: Option<remote::Remote>,
+    /// `remote.toml` 이 켜져 있지만 원격 창구를 열 수 없었던 이유(`Built::remote_error` 와 같다). 관리 화면이 보여 준다.
+    remote_error: Option<String>,
     /// 참이 되면 공개 리스너가 닫힌다(`Control::shutdown`).
     closing: tokio::sync::watch::Sender<bool>,
 }
@@ -217,6 +220,8 @@ async fn bootstrap(State(state): State<Shared>) -> Result<Json<Value>, ApiError>
         "harness": harness,
         "harnessPresets": templates,
         "briefTemplates": briefs,
+        // 원격 접속이 켜졌는지와 MCP 주소(화면의 "원격 접속" 버튼)
+        "remote": remote_admin::summary(&state),
     })))
 }
 
@@ -1529,7 +1534,7 @@ pub fn router(cfg: AppConfig) -> Router {
 
 /// 로컬 라우터와, 서버를 품은 프로그램이 쓰는 손잡이를 만든다. 원격 창구는 열지 않는다(데스크톱 앱).
 pub fn build(cfg: AppConfig, notifier: Option<Notifier>) -> (Router, Control) {
-    let state = new_state(cfg, notifier, None);
+    let state = new_state(cfg, notifier, None, None);
     (local_router(state.clone()), Control(state))
 }
 
@@ -1551,17 +1556,18 @@ pub fn build_all(cfg: AppConfig, notifier: Option<Notifier>) -> anyhow::Result<B
         Ok(remote) => (remote, None),
         Err(e) => (None, Some(format!("{e:#}"))),
     };
-    let state = new_state(cfg, notifier, remote);
+    let state = new_state(cfg, notifier, remote, remote_error.clone());
     let public = state.remote.as_ref().map(|r| (remote::router(state.clone()), r.addr));
     Ok(Built { local: local_router(state.clone()), public, control: Control(state), remote_error })
 }
 
-fn new_state(cfg: AppConfig, notifier: Option<Notifier>, remote: Option<remote::Remote>) -> Shared {
+fn new_state(cfg: AppConfig, notifier: Option<Notifier>, remote: Option<remote::Remote>, remote_error: Option<String>) -> Shared {
     Arc::new(AppState {
         notifier,
         cfg, runs: Mutex::new(HashMap::new()), chats: Mutex::new(HashMap::new()), sop_runs: Mutex::new(HashMap::new()), builds: Mutex::new(HashMap::new()),
         previews: tokio::sync::Mutex::new(HashMap::new()),
         remote,
+        remote_error,
         closing: tokio::sync::watch::channel(false).0,
     })
 }
@@ -1619,6 +1625,14 @@ fn local_router(state: Shared) -> Router {
         .route("/api/chat", post(start_chat))
         .route("/api/chat/{id}/messages", post(chat_message).layer(DefaultBodyLimit::max(MESSAGE_BODY_LIMIT)))
         .route("/api/chat/{id}/stop", post(chat_stop))
+        // 원격 접속 관리. 로컬 라우터에만 있다(공개 라우터에는 올리지 않는다).
+        .route("/api/remote", get(remote_admin::overview))
+        .route("/api/remote/accounts", post(remote_admin::add_account))
+        .route("/api/remote/accounts/{id}/password", post(remote_admin::reset_password))
+        .route("/api/remote/accounts/{id}/totp", post(remote_admin::reset_totp))
+        .route("/api/remote/accounts/{id}/disabled", post(remote_admin::set_disabled))
+        .route("/api/remote/accounts/{id}/role", post(remote_admin::set_role))
+        .route("/api/remote/grants/{id}/revoke", post(remote_admin::revoke_grant))
         .with_state(state)
         .fallback_service(ServeDir::new(&studio).fallback(ServeFile::new(studio.join("index.html"))))
         // 다른 사이트 주소로 부른 요청과 다른 웹사이트가 보낸 요청은 어떤 경로든 받지 않는다.

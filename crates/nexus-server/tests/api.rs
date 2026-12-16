@@ -228,3 +228,199 @@ async fn only_optional_steps_can_be_left_out_and_the_choice_is_pinned_with_the_s
     assert!(review["references"].as_array().unwrap().iter().any(|f| f["name"] == "severity.md"));
     let _ = status(&app, request("POST", &format!("/api/runs/{id}/stop"), &local, None)).await;
 }
+
+// ---- 원격 접속 관리(`/api/remote/*`): 이 PC 의 Studio 에서만 ----
+
+mod common;
+
+/// 이 PC 의 Host 로 로컬 라우터를 부른다.
+async fn local_json(app: &common::RemoteApp, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+    let body = body.map(|b| b.to_string());
+    json(&app.built.local, request(method, uri, &[("host", common::LOCAL_HOST)], body.as_deref())).await
+}
+
+#[tokio::test]
+async fn remote_admin_adds_resets_and_disables_members() {
+    let app = common::remote_app("admin-members");
+    let member = serde_json::json!({ "id": "lee", "name": "이영희", "email": "lee@example.com", "role": "viewer" });
+    let (code, added) = local_json(&app, "POST", "/api/remote/accounts", Some(member.clone())).await;
+    assert_eq!(code, StatusCode::OK, "{added}");
+    let first = added["password"].as_str().unwrap().to_string();
+    assert_eq!(first.chars().count(), 16, "임시 비밀번호는 16자");
+    // 같은 id, 없는 역할, 빈 이름은 받지 않는다.
+    let (code, body) = local_json(&app, "POST", "/api/remote/accounts", Some(member)).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    for bad in [
+        serde_json::json!({ "id": "park", "name": "박", "email": "park@example.com", "role": "admin" }),
+        serde_json::json!({ "id": "park", "name": " ", "email": "park@example.com", "role": "member" }),
+        serde_json::json!({ "id": "park", "name": "박", "email": "메일 아님", "role": "member" }),
+        serde_json::json!({ "id": "Park!", "name": "박", "email": "park@example.com", "role": "member" }),
+    ] {
+        let (code, body) = local_json(&app, "POST", "/api/remote/accounts", Some(bad.clone())).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+    let (code, reset) = local_json(&app, "POST", "/api/remote/accounts/lee/password", Some(serde_json::json!({}))).await;
+    assert_eq!(code, StatusCode::OK, "{reset}");
+    let second = reset["password"].as_str().unwrap().to_string();
+    assert_eq!(second.chars().count(), 16);
+    assert_ne!(first, second);
+
+    // 연결(토큰 묶음)이 있는 팀원
+    let _token = common::token_for(&app, "kim", "member").await;
+    let (code, view) = local_json(&app, "GET", "/api/remote", None).await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert_eq!(view["enabled"], true);
+    assert_eq!(view["publicUrl"], common::PUBLIC_URL);
+    assert_eq!(view["mcpUrl"], format!("{}/mcp", common::PUBLIC_URL));
+    assert!(view.get("error").is_none_or(|e| e.is_null()), "{view}");
+    let accounts = view["accounts"].as_array().unwrap();
+    let lee = accounts.iter().find(|a| a["id"] == "lee").unwrap();
+    assert_eq!((lee["name"].as_str(), lee["role"].as_str()), (Some("이영희"), Some("viewer")));
+    assert_eq!(lee["mustChangePassword"], true);
+    let kim = accounts.iter().find(|a| a["id"] == "kim").unwrap();
+    assert_eq!((kim["hasTotp"].as_bool(), kim["disabled"].as_bool()), (Some(true), Some(false)));
+    assert!(kim["lastLoginTs"].as_u64().is_some(), "{kim}");
+    let grants = view["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1, "{view}");
+    assert_eq!(grants[0]["accountId"], "kim");
+    assert_eq!(grants[0]["clientName"], "시험 클라이언트");
+
+    // 비밀번호·해시·TOTP 비밀키는 목록에 없다.
+    let stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(app.data.join("remote").join("accounts.json")).unwrap()).unwrap();
+    let kim_secret = stored.as_array().unwrap().iter().find(|a| a["id"] == "kim").and_then(|a| a["totp_secret"].as_str()).expect("kim 의 TOTP 비밀키").to_string();
+    let text = view.to_string();
+    for secret in [first.as_str(), second.as_str(), kim_secret.as_str(), "$argon2", "password_hash", "passwordHash", "totp_secret", "totpSecret"] {
+        assert!(!text.contains(secret), "목록에 비밀값이 있다: {secret}");
+    }
+
+    // 역할 바꾸기와 OTP 재설정
+    let (code, body) = local_json(&app, "POST", "/api/remote/accounts/lee/role", Some(serde_json::json!({ "role": "member" }))).await;
+    assert_eq!((code, body["ok"].as_bool()), (StatusCode::OK, Some(true)), "{body}");
+    let (code, body) = local_json(&app, "POST", "/api/remote/accounts/lee/role", Some(serde_json::json!({ "role": "owner" }))).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    let (code, body) = local_json(&app, "POST", "/api/remote/accounts/kim/totp", Some(serde_json::json!({}))).await;
+    assert_eq!((code, body["ok"].as_bool()), (StatusCode::OK, Some(true)), "{body}");
+    let (_, view) = local_json(&app, "GET", "/api/remote", None).await;
+    let find = |view: &serde_json::Value, id: &str| view["accounts"].as_array().unwrap().iter().find(|a| a["id"] == id).cloned().unwrap();
+    assert_eq!(find(&view, "lee")["role"], "member");
+    assert_eq!(find(&view, "kim")["hasTotp"], false);
+
+    // 비활성화하면 그 계정의 연결이 목록에서 사라진다.
+    let (code, body) = local_json(&app, "POST", "/api/remote/accounts/kim/disabled", Some(serde_json::json!({ "disabled": true }))).await;
+    assert_eq!((code, body["ok"].as_bool()), (StatusCode::OK, Some(true)), "{body}");
+    let (_, view) = local_json(&app, "GET", "/api/remote", None).await;
+    assert_eq!(find(&view, "kim")["disabled"], true);
+    assert_eq!(view["grants"], serde_json::json!([]), "{view}");
+    let (code, _) = local_json(&app, "POST", "/api/remote/accounts/kim/disabled", Some(serde_json::json!({ "disabled": false }))).await;
+    assert_eq!(code, StatusCode::OK);
+
+    // 없는 계정과 없는 연결은 404 다.
+    for uri in ["/api/remote/accounts/nobody/password", "/api/remote/accounts/nobody/totp", "/api/remote/grants/nothing/revoke"] {
+        let (code, body) = local_json(&app, "POST", uri, Some(serde_json::json!({}))).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{uri}: {body}");
+    }
+    // 계정 변경은 계정 감사 기록에 남고, 임시 비밀번호는 남지 않는다.
+    let audit = std::fs::read_to_string(app.data.join("remote").join("audit.jsonl")).unwrap();
+    assert!(audit.contains("account.added") && audit.contains("account.disabled"), "{audit}");
+    assert!(!audit.contains(&first) && !audit.contains(&second));
+}
+
+#[tokio::test]
+async fn remote_admin_revokes_a_connection() {
+    let app = common::remote_app("admin-revoke");
+    let _token = common::token_for(&app, "kim", "member").await;
+    let (_, view) = local_json(&app, "GET", "/api/remote", None).await;
+    let grant = view["grants"][0]["id"].as_str().expect("연결 id").to_string();
+    let (code, body) = local_json(&app, "POST", &format!("/api/remote/grants/{grant}/revoke"), Some(serde_json::json!({}))).await;
+    assert_eq!((code, body["ok"].as_bool()), (StatusCode::OK, Some(true)), "{body}");
+    let (_, view) = local_json(&app, "GET", "/api/remote", None).await;
+    assert_eq!(view["grants"], serde_json::json!([]));
+    // 계정은 그대로다.
+    assert_eq!(view["accounts"][0]["disabled"], false);
+}
+
+#[tokio::test]
+async fn remote_admin_is_local_only() {
+    let app = common::remote_app("admin-local");
+    let add = serde_json::json!({ "id": "lee", "name": "이영희", "email": "lee@example.com", "role": "viewer" }).to_string();
+    // 다른 Host(공개 주소 포함)로, 또는 다른 웹사이트에서 부르면 403
+    for headers in [
+        vec![("host", "forge.example.com")],
+        vec![("host", "evil.example:4777")],
+        vec![("host", common::LOCAL_HOST), ("origin", "https://evil.example")],
+    ] {
+        assert_eq!(status(&app.built.local, request("GET", "/api/remote", &headers, None)).await, StatusCode::FORBIDDEN, "{headers:?}");
+        assert_eq!(status(&app.built.local, request("POST", "/api/remote/accounts", &headers, Some(&add))).await, StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    // 공개 라우터에는 관리 경로가 없다.
+    let public = app.public();
+    let host = [("host", common::PUBLIC_HOST)];
+    assert_eq!(status(&public, request("GET", "/api/remote", &host, None)).await, StatusCode::NOT_FOUND);
+    assert_eq!(status(&public, request("POST", "/api/remote/accounts", &host, Some(&add))).await, StatusCode::NOT_FOUND);
+    assert_eq!(status(&public, request("POST", "/api/remote/accounts/lee/password", &host, Some("{}"))).await, StatusCode::NOT_FOUND);
+    // 아무 계정도 생기지 않았다.
+    assert!(app.gate().admin().accounts().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn remote_admin_conflicts_when_remote_is_off() {
+    let off = common::app_with("admin-off", None);
+    let broken = common::app_with("admin-broken", Some("enabled = true\npublic_url = \"http://forge.example.com\"\n"));
+    for (app, error) in [(&off, false), (&broken, true)] {
+        let (code, view) = local_json(app, "GET", "/api/remote", None).await;
+        assert_eq!(code, StatusCode::OK, "{view}");
+        assert_eq!(view["enabled"], false);
+        assert!(view["example"].as_str().unwrap().contains("enabled = true"), "{view}");
+        assert_eq!(view["accounts"], serde_json::json!([]));
+        assert_eq!(view.get("error").is_some_and(|e| e.is_string()), error, "{view}");
+        let (_, boot) = local_json(app, "GET", "/api/bootstrap", None).await;
+        assert_eq!(boot["remote"]["enabled"], false, "{}", boot["remote"]);
+        for (uri, body) in [
+            ("/api/remote/accounts", serde_json::json!({ "id": "lee", "name": "이영희", "email": "lee@example.com", "role": "viewer" })),
+            ("/api/remote/accounts/lee/password", serde_json::json!({})),
+            ("/api/remote/accounts/lee/totp", serde_json::json!({})),
+            ("/api/remote/accounts/lee/disabled", serde_json::json!({ "disabled": true })),
+            ("/api/remote/accounts/lee/role", serde_json::json!({ "role": "member" })),
+            ("/api/remote/grants/g/revoke", serde_json::json!({})),
+        ] {
+            let (code, body) = local_json(app, "POST", uri, Some(body)).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{uri}: {body}");
+        }
+    }
+    // 데스크톱 앱(원격 창구를 열지 않는 `build`)도 같다.
+    let (desktop, _) = app("admin-desktop");
+    let (code, view) = json(&desktop, request("GET", "/api/remote", &[("host", common::LOCAL_HOST)], None)).await;
+    assert_eq!((code, view["enabled"].as_bool()), (StatusCode::OK, Some(false)), "{view}");
+    // 켜진 서버의 bootstrap 에는 MCP 주소가 있다.
+    let on = common::remote_app("admin-on");
+    let (_, boot) = local_json(&on, "GET", "/api/bootstrap", None).await;
+    assert_eq!(boot["remote"]["enabled"], true);
+    assert_eq!(boot["remote"]["mcpUrl"], format!("{}/mcp", common::PUBLIC_URL));
+}
+
+#[tokio::test]
+async fn history_marks_remote_runs() {
+    let app = common::remote_app("admin-history");
+    let remote = common::remote_run(&app, "kim").await;
+    let local = common::start_local_run(&app).await;
+    // 목록은 실행 기록(감사 로그)에서 만든다. 두 실행이 첫 줄을 남길 때까지 기다린다.
+    let mut body = serde_json::Value::Null;
+    for _ in 0..100 {
+        let (code, listed) = local_json(&app, "GET", "/api/runs", None).await;
+        assert_eq!(code, StatusCode::OK, "{listed}");
+        body = listed;
+        if body["runs"].as_array().is_some_and(|runs| runs.len() == 2) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let runs = body["runs"].as_array().unwrap();
+    let find = |id: &str| runs.iter().find(|r| r["id"] == id).cloned().unwrap_or_else(|| panic!("{id}: {body}"));
+    assert_eq!(find(&remote)["requestedBy"]["name"], "이름-kim");
+    assert_eq!(find(&remote)["requestedBy"]["accountId"], "kim");
+    assert!(find(&local).get("requestedBy").is_none(), "로컬 실행에는 요청자가 없다");
+    for id in [remote, local] {
+        let _ = local_json(&app, "POST", &format!("/api/runs/{id}/stop"), Some(serde_json::json!({}))).await;
+    }
+}

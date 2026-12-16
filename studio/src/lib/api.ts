@@ -14,6 +14,8 @@ import type {
   PreviewInfo,
   Proposal,
   ReferenceCheck,
+  RemoteOverview,
+  RemoteRole,
   RepoChanges,
   RepoLink,
   RunConfig,
@@ -156,6 +158,18 @@ export const api = {
   sandboxPull: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/pull', { harnessToml }),
   /** 하네스의 이미지를 templates/images 의 정의로 만들기 시작한다. 진행은 sandboxStatus 의 build 로 본다. */
   sandboxBuild: (harnessToml?: string) => request<SandboxStatus>('/api/sandbox/build', { harnessToml }),
+  /** 원격 접속 상태, 팀원, 연결, 프로젝트(remote.toml). 꺼져 있으면 켜는 방법의 예시 */
+  remote: () => request<RemoteOverview>('/api/remote'),
+  /** 팀원을 더한다. 임시 비밀번호는 이 응답에만 한 번 온다. */
+  addRemoteAccount: (account: { id: string; name: string; email: string; role: RemoteRole }) =>
+    request<{ password: string }>('/api/remote/accounts', account),
+  /** 임시 비밀번호로 바꾼다. 그 팀원의 연결은 모두 끊긴다. */
+  resetRemotePassword: (id: string) => request<{ password: string }>(`/api/remote/accounts/${encodeURIComponent(id)}/password`, {}),
+  resetRemoteTotp: (id: string) => request<{ ok: boolean }>(`/api/remote/accounts/${encodeURIComponent(id)}/totp`, {}),
+  setRemoteDisabled: (id: string, disabled: boolean) =>
+    request<{ ok: boolean }>(`/api/remote/accounts/${encodeURIComponent(id)}/disabled`, { disabled }),
+  setRemoteRole: (id: string, role: RemoteRole) => request<{ ok: boolean }>(`/api/remote/accounts/${encodeURIComponent(id)}/role`, { role }),
+  revokeRemoteGrant: (id: string) => request<{ ok: boolean }>(`/api/remote/grants/${encodeURIComponent(id)}/revoke`, {}),
   /** 이 PC 의 폴더를 둘러본다. `path` 가 없으면 홈 폴더에서 시작한다. */
   folders: (path?: string) => request<FolderListing>('/api/folders', { path }),
   /** 연결하려는 저장소를 시작 전에 확인한다. 저장소가 아니면 이유와 함께 실패한다. */

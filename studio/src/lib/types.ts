@@ -371,6 +371,56 @@ export interface Bootstrap {
   harness: HarnessConfig;
   harnessPresets: HarnessPreset[];
   briefTemplates: BriefTemplate[];
+  /** 원격 접속(remote.toml)이 켜졌는지. 켜졌으면 MCP 주소, 켜지 못했으면 그 이유 */
+  remote?: { enabled: boolean; mcpUrl?: string; error?: string | null };
+}
+
+/** 원격 접속 팀원(authgate 계정). 비밀번호 해시와 TOTP 비밀키는 서버가 내주지 않는다. */
+export interface RemoteAccount {
+  id: string;
+  name: string;
+  email: string;
+  role: RemoteRole;
+  disabled: boolean;
+  hasTotp: boolean;
+  /** 다음 로그인에서 임시 비밀번호를 바꿔야 한다 */
+  mustChangePassword: boolean;
+  lastLoginTs: number | null;
+}
+
+export type RemoteRole = 'member' | 'viewer';
+
+/** 팀원의 MCP 클라이언트 연결(갱신할 수 있는 토큰 묶음) */
+export interface RemoteGrant {
+  id: string;
+  accountId: string;
+  /** 클라이언트가 등록할 때 적은 이름(확인되지 않은 이름) */
+  clientName: string;
+  scopes: string[];
+  createdTs: number;
+  lastUsedTs: number;
+}
+
+/** remote.toml 의 프로젝트. 이 PC 의 Studio 에만 경로를 보여 준다. */
+export interface RemoteProject {
+  id: string;
+  name: string;
+  repoPath: string;
+  preset: string | null;
+  pushRemote: string | null;
+}
+
+export interface RemoteOverview {
+  enabled: boolean;
+  publicUrl?: string;
+  mcpUrl?: string;
+  /** 켜지 못한 이유, 또는 remote.toml 을 다시 읽지 못한 이유 */
+  error?: string | null;
+  /** 꺼져 있을 때 보여 줄 remote.toml 예시 */
+  example?: string;
+  accounts: RemoteAccount[];
+  grants: RemoteGrant[];
+  projects: RemoteProject[];
 }
 
 export interface Generated {

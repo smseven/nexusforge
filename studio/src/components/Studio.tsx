@@ -23,6 +23,7 @@ import { HarnessGenerator, type AppliedHarness } from './HarnessGenerator';
 import { History } from './History';
 import { Insights } from './Insights';
 import { Memory } from './Memory';
+import { RemoteAccess } from './RemoteAccess';
 import { Preview } from './Preview';
 import { DesignReview } from './DesignReview';
 import { FlowBadge } from './FlowBadge';
@@ -218,6 +219,7 @@ export function Studio() {
   const [checkingSandbox, setCheckingSandbox] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [enginesOpen, setEnginesOpen] = useState(false);
+  const [remoteOpen, setRemoteOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   // 승인 카드에서 열어 달라고 한 산출물. 산출물 탭이 이것을 연다.
@@ -1178,6 +1180,13 @@ export function Studio() {
         <button className="btn" onClick={() => setEnginesOpen(true)} title="엔진 CLI 설치·로그인을 점검하고, 고를 수 있는 모델을 추가합니다.">
           엔진 점검
         </button>
+        <button
+          className={`btn${boot.remote?.enabled ? ' is-applied' : ''}`}
+          onClick={() => setRemoteOpen(true)}
+          title={boot.remote?.enabled ? `팀원이 MCP 클라이언트로 붙는 원격 접속이 켜져 있습니다: ${boot.remote.mcpUrl ?? ''}` : '팀원이 MCP 클라이언트로 붙는 원격 접속(remote.toml)을 켜는 방법과 팀원 계정을 봅니다.'}
+        >
+          원격 접속
+        </button>
         {!boot.desktop && (
           <button
             className={`btn${notify ? ' is-applied' : ''}`}
@@ -1383,6 +1392,11 @@ export function Studio() {
       <div className="stepper">
         <ElapsedTime events={events} interactive={isChat} frozen={archived} />
         {!archived && <CallStatus call={run.call} progress={progress} />}
+        {run.requestedBy && (
+          <span className="badge-remote" title={`팀원 ${run.requestedBy.name}(${run.requestedBy.accountId}) 이 원격(MCP)으로 시작한 실행입니다. 승인은 그 팀원이 승인 페이지에서 하거나, 이 PC 에서 할 수 있습니다.`}>
+            원격 · {run.requestedBy.name}
+          </span>
+        )}
         {archived && (
           <span className="badge-archived" role="status" title="실행 설정이 남아 있지 않아(또는 그 엔진을 쓸 수 없어) 이어 갈 수 없는 지난 실행입니다. 기록과 파일을 볼 수 있고 저장소 변경은 커밋할 수 있지만, 이어서 실행하거나 지시할 수는 없습니다.">
             지난 실행 · 읽기 전용
@@ -1674,6 +1688,7 @@ export function Studio() {
           onClose={() => setReferenceFolderOpen(false)}
         />
       )}
+      {remoteOpen && <RemoteAccess onClose={() => setRemoteOpen(false)} />}
       {enginesOpen && <EngineManager engines={boot.engines} onChanged={reloadBoot} onClose={() => setEnginesOpen(false)} />}
       {statsOpen && <Dashboard onClose={() => setStatsOpen(false)} />}
       {exportOpen && activeRunId && (

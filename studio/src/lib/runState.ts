@@ -1,4 +1,4 @@
-import type { DesignPreview, ExitItem, Finding, HandoffKind, InstructionFile, RepoLink, RunEvent, Sop } from './types';
+import type { Actor, DesignPreview, ExitItem, Finding, HandoffKind, InstructionFile, RepoLink, RunEvent, Sop } from './types';
 
 export type RoleStatus = 'idle' | 'active' | 'waiting' | 'done' | 'failed';
 export type StepStatus = 'pending' | 'active' | 'done' | 'failed' | 'skipped';
@@ -49,6 +49,8 @@ export interface RunView {
   instructions: InstructionFile[];
   /** 지금 답을 기다리는 엔진 호출 */
   call: { stepId: string; iteration: number; maxIterations: number; ts: number; engine: string } | null;
+  /** 원격(MCP)으로 시작한 실행이면 그 팀원: SOP 는 `run.started` 의 요청자, 대화는 첫 원격 지시의 사람 */
+  requestedBy: Actor | null;
 }
 
 /**
@@ -128,11 +130,23 @@ export function deriveRun(sop: Sop, all: RunEvent[]): RunView {
     reviews: [],
     instructions: [],
     call: null,
+    requestedBy: null,
   };
   const role = (id: string) => (view.roles[id] ??= emptyRole());
   const harnessId = sop.roles.find((r) => r.kind === 'harness')?.id;
 
   for (const e of scoped) if (e.type === 'repo.committed') view.commits.push({ commit: e.commit, files: e.files, message: e.message });
+  // 누가 시작했는지는 되돌려도 바뀌지 않는다. SOP 는 시작 이벤트가, 대화(시작 이벤트가 없다)는 첫 원격 지시가 정한다.
+  for (const e of all) {
+    if (e.type === 'run.started') {
+      view.requestedBy = e.requestedBy ?? null;
+      break;
+    }
+    if (e.type === 'chat.user' && e.by) {
+      view.requestedBy = e.by;
+      break;
+    }
+  }
   for (const e of events) {
     if (e.type !== 'engine.started' && e.type !== 'handoff' && e.type !== 'skill.loaded') {
       if (view.call && ('stepId' in e ? e.stepId === view.call.stepId : true)) {
