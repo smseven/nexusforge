@@ -182,15 +182,21 @@ impl Sessions {
         }
     }
 
-    /// `account_id` 의 세션 중 `keep` 말고 모두 지운다.
-    pub(crate) fn remove_others(&self, account_id: &str, keep: &str) {
+    /// 세션 `keep` 이 남아 있고 만료되지 않았으며 `account_id` 의 것이면, 그 계정의 다른 세션을 모두 지우고 참이다.
+    /// 아니면 아무것도 지우지 않고 거짓이다. 확인과 지우기는 한 잠금 안에서 한다. 비밀번호 변경과 TOTP 등록이 계정
+    /// 잠금을 쥔 채 저장 직전에 부른다(세션 표는 마지막 잠금이다): 그 뒤로 옛 비밀번호로 들어온 다른 세션은 남지 않는다.
+    pub(crate) fn keep_only(&self, keep: &str, account_id: &str, now: u64) -> bool {
         let keep = sha256_hex(keep);
         let mut table = self.lock();
-        for k in table.by_account.get(account_id).cloned().unwrap_or_default() {
-            if k != keep {
-                table.remove(&k);
+        let live = table.entries.get(&keep).is_some_and(|e| e.account_id == account_id && e.expires > now);
+        if live {
+            for k in table.by_account.get(account_id).cloned().unwrap_or_default() {
+                if k != keep {
+                    table.remove(&k);
+                }
             }
         }
+        live
     }
 
     /// 로그인 쿠키 값에 묶인 로그인 폼의 CSRF 토큰.

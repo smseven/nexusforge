@@ -445,17 +445,19 @@ impl Accounts {
     }
 
     /// 비밀번호 변경의 뒤 절반. 계정 잠금을 쥔 채, 계정이 활성이고 비밀번호 해시가 확인한 것 그대로이며
-    /// `still_signed_in()`(부르는 쪽 세션이 남았는가. 계정 잠금 안에서 부르고, 세션 표 말고 다른 잠금을 쥐지 않는다)일
-    /// 때만 저장하고 첫 로그인 표시를 지운다. 아니면 아무것도 쓰지 않고 [`ChangeError::Stale`].
+    /// `claim_session()` 이 참일 때만 저장하고 첫 로그인 표시를 지운다. 아니면 아무것도 쓰지 않고 [`ChangeError::Stale`].
+    /// `claim_session` 은 다른 검사를 모두 통과한 뒤 저장 직전에 계정 잠금 안에서 한 번 부른다. 페이지는 "부르는 쪽 세션이
+    /// 남았으면 그 계정의 다른 세션을 지우고 참"([`Sessions::keep_only`])을 넘긴다. 그래서 같은 비밀번호로 들어온 다른
+    /// 세션은 이 저장 뒤에 남지 않아, 그 세션이 준비해 둔 변경은 저장되지 못한다. 세션 표 말고 다른 잠금을 쥐지 않는다.
     pub(crate) fn commit_password_change(
         &self,
         change: PasswordChange,
-        still_signed_in: impl FnOnce() -> bool,
+        claim_session: impl FnOnce() -> bool,
     ) -> Result<(), ChangeError> {
         let _held = self.ledger.hold_accounts();
         let mut all = self.ledger.store.accounts().map_err(|_| ChangeError::Failed)?;
         let account = all.iter_mut().find(|a| a.id == change.id).ok_or(ChangeError::Stale)?;
-        if account.disabled || account.password_hash != change.verified_hash || !still_signed_in() {
+        if account.disabled || account.password_hash != change.verified_hash || !claim_session() {
             return Err(ChangeError::Stale);
         }
         account.password_hash = change.new_hash;
@@ -488,15 +490,16 @@ impl Accounts {
         self.confirm_totp_while(id, secret, code, || true)
     }
 
-    /// [`Accounts::confirm_totp`] 와 같고, 계정 잠금을 쥔 채 `still_signed_in()`(등록을 시작한 세션이 남았는가.
-    /// 세션 표 말고 다른 잠금을 쥐지 않는다)일 때만 저장한다. 관리자가 그 사이 계정을 멈추거나 재설정했으면
-    /// 그 세션은 지워졌으므로 등록하지 않는다.
+    /// [`Accounts::confirm_totp`] 와 같고, 계정 잠금을 쥔 채 `claim_session()` 이 참일 때만 저장한다. `claim_session` 은
+    /// 다른 검사(활성, 비밀키 없음, 코드)를 모두 통과한 뒤 저장 직전에 한 번 부른다. 페이지는 "등록을 시작한 세션이
+    /// 남았으면 그 계정의 다른 세션을 지우고 참"을 넘긴다. 관리자가 그 사이 계정을 멈추거나 재설정했으면 그 세션은
+    /// 지워졌으므로 등록하지 않는다. 세션 표 말고 다른 잠금을 쥐지 않는다.
     pub(crate) fn confirm_totp_while(
         &self,
         id: &str,
         secret: &str,
         code: &str,
-        still_signed_in: impl FnOnce() -> bool,
+        claim_session: impl FnOnce() -> bool,
     ) -> Result<()> {
         if base32_decode(secret)?.len() < 16 {
             bail!("TOTP 비밀키가 너무 짧다");
@@ -506,15 +509,16 @@ impl Accounts {
             if account.disabled {
                 bail!("비활성 계정이다: {id}");
             }
-            if !still_signed_in() {
-                bail!("등록을 시작한 세션이 끝났다");
-            }
             if account.totp_secret.is_some() {
                 bail!("이미 TOTP 가 등록된 계정이다: {id}");
             }
             let Some(step) = matching_step(secret, code, now, 0) else {
                 bail!("OTP 코드가 맞지 않는다");
             };
+            // 틀린 코드로는 다른 세션을 지우지 않는다.
+            if !claim_session() {
+                bail!("등록을 시작한 세션이 끝났다");
+            }
             account.totp_secret = Some(secret.to_string());
             account.totp_last_step = step;
             account.last_login_at = Some(now);

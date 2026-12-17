@@ -749,16 +749,21 @@ async fn change_password(
                 return Err(Refused::Retry(format!("비밀번호를 바꾸지 못했습니다. {MIN_PASSWORD_CHARS}자 이상으로 정하세요.")))
             }
         };
-        let still_signed_in = || held.sessions().holds(&session, &id, held.clock().now());
-        accounts.commit_password_change(change, still_signed_in).map_err(|error| match error {
+        // 이 세션이 남았으면 같은 계정 잠금 안에서 다른 세션을 지우고 저장한다(옛 비밀번호로 들어온 세션이 뒤이어 덮어쓰지 못한다).
+        accounts.commit_password_change(change, || claim_session(&held, &session, &id)).map_err(|error| match error {
             ChangeError::Stale => Refused::Relogin,
             _ => Refused::Retry("비밀번호를 바꾸지 못했습니다. 잠시 뒤 다시 시도하세요.".to_string()),
         })
     })
     .await;
     result.unwrap_or_else(|| Err(Refused::Retry("잠시 뒤 다시 시도하세요.".into())))?;
-    gate.sessions().remove_others(&account.id, value);
     Ok(())
+}
+
+/// 계정 잠금 안에서 저장 직전에 부른다: 세션 `session` 이 남았으면 그 계정의 다른 세션을 지우고 참.
+/// 지우기를 저장과 같은 잠금 안에서 해야, 옛 비밀번호로 들어온 다른 세션이 그 사이에 변경을 저장하지 못한다.
+fn claim_session(gate: &Gate, session: &str, account_id: &str) -> bool {
+    gate.sessions().keep_only(session, account_id, gate.clock().now())
 }
 
 /// 세션에 둔 비밀키로 TOTP 를 등록한다. 저장은 계정 잠금 안에서 이 세션이 남았을 때만 한다.
@@ -778,8 +783,8 @@ async fn enroll(
     let held = gate.clone();
     let session = value.to_string();
     let confirmed = blocking(move || {
-        let still_signed_in = || held.sessions().holds(&session, &id, held.clock().now());
-        accounts.confirm_totp_while(&id, &totp.secret, &code, still_signed_in).is_ok()
+        // 새 OTP 로 등록을 마친 세션 말고, 이 계정의 다른 세션(관리자가 OTP 를 초기화하기 전의 것)은 같은 잠금 안에서 지운다.
+        accounts.confirm_totp_while(&id, &totp.secret, &code, || claim_session(&held, &session, &id)).is_ok()
     })
     .await;
     if confirmed != Some(true) {
@@ -789,8 +794,6 @@ async fn enroll(
         return Err(Refused::Retry("코드가 맞지 않습니다. 앱에 지금 나온 코드를 적으세요.".into()));
     }
     gate.sessions().set_totp(value, None);
-    // 새 OTP 로 등록을 마친 세션 말고, 이 계정의 다른 세션(관리자가 OTP 를 초기화하기 전의 것)은 지운다.
-    gate.sessions().remove_others(&account.id, value);
     Ok(())
 }
 
@@ -1160,6 +1163,52 @@ mod tests {
         let reply = send(&router, post("/login/totp", &session, &form)).await;
         assert_eq!(reply.status, StatusCode::SEE_OTHER);
         assert_eq!(reply.headers[header::LOCATION], "/account");
+    }
+
+    /// 같은 계정의 두 세션이 비밀번호를 바꾸거나 TOTP 를 등록할 때, 먼저 저장한 쪽이 같은 계정 잠금 안에서 다른 세션을
+    /// 지운다. 그래서 뒤의 세션이 그 저장 뒤에 준비한 변경(옛 화면에서 "첫 로그인"으로 본 것)은 저장되지 않는다.
+    /// 틀린 OTP 코드로는 다른 세션을 지우지 않는다.
+    #[test]
+    fn the_first_saved_change_ends_the_accounts_other_sessions_in_the_same_step() {
+        use crate::accounts::{ChangeError, HashSlot, LoginStep};
+        use crate::session::{Entry, Stage};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileStore::new(dir.path()).unwrap());
+        let clock = Arc::new(TestClock::new(1_000_000_020));
+        let config = Config {
+            app_name: "Demo".into(),
+            public_url: "https://h.example".into(),
+            resource_path: "/mcp".into(),
+            roles: vec![("member".into(), Vec::new())],
+            ..Default::default()
+        };
+        let gate = Gate::open_with(config, store, clock.clone()).unwrap();
+        gate.admin().add_account("kim", "김", "kim@h.example", "member").unwrap();
+        let start = |stage| gate.sessions().start(None, Entry::new(&gate, "kim", stage), clock.now());
+        let (first, second) = (start(Stage::Setup), start(Stage::Setup));
+        let slot = || HashSlot::acquire_blocking().unwrap();
+        let accounts = gate.accounts();
+
+        let change = accounts.prepare_password_change(&slot(), "kim", None, "first long password").unwrap();
+        accounts.commit_password_change(change, || claim_session(&gate, &first, "kim")).unwrap();
+        assert!(gate.sessions().holds(&first, "kim", clock.now()));
+        assert!(!gate.sessions().holds(&second, "kim", clock.now()), "다른 세션이 저장과 함께 지워지지 않았다");
+        // 두 번째 세션이 그 뒤에 지금 비밀번호를 묻지 않는 변경을 준비해도 저장되지 않는다.
+        let late = accounts.prepare_password_change(&slot(), "kim", None, "second long password").unwrap();
+        assert_eq!(accounts.commit_password_change(late, || claim_session(&gate, &second, "kim")), Err(ChangeError::Stale));
+        assert_eq!(accounts.check_password("kim", "first long password"), Ok(LoginStep::NeedSetup));
+        assert_eq!(accounts.check_password("kim", "second long password"), Err(crate::accounts::LoginError::Invalid));
+
+        // TOTP 등록: 틀린 코드는 다른 세션을 남기고, 맞는 코드로 등록하면 같은 단계에서 지운다.
+        let other = start(Stage::Setup);
+        let setup = accounts.begin_totp("kim").unwrap();
+        let wrong = if totp_code(&setup.secret, clock.now() / 30).unwrap() == "000000" { "111111" } else { "000000" };
+        assert!(accounts.confirm_totp_while("kim", &setup.secret, wrong, || claim_session(&gate, &first, "kim")).is_err());
+        assert!(gate.sessions().holds(&other, "kim", clock.now()), "틀린 코드로 다른 세션을 지웠다");
+        let code = totp_code(&setup.secret, clock.now() / 30).unwrap();
+        accounts.confirm_totp_while("kim", &setup.secret, &code, || claim_session(&gate, &first, "kim")).unwrap();
+        assert!(!gate.sessions().holds(&other, "kim", clock.now()));
+        assert!(gate.sessions().holds(&first, "kim", clock.now()));
     }
 
     #[test]
