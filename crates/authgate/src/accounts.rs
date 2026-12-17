@@ -6,6 +6,7 @@
 //!
 //! argon2 는 한 번에 약 19 MiB 를 쓴다. 비밀번호를 해시하거나 확인하는 일은 프로세스 전체에서
 //! [`HASH_SLOTS`] 개까지만 동시에 하고([`HashSlot`]), 자리를 기다리는 시간도 [`HASH_WAIT`] 로 묶는다.
+//! 그 가운데 [`NETWORK_HASH_SLOTS`] 개는 네트워크 요청과 계정 본인의 호출이, 나머지는 관리 함수만 쓴다.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,16 +39,20 @@ const TEMPORARY_PASSWORD_CHARS: usize = 16;
 const MAX_TRACKED_IDS: usize = 4096;
 /// 계정 id 의 최대 길이(바이트). 더 긴 아이디는 실패 기록에 넣지 않는다.
 const MAX_ID_LEN: usize = 32;
-/// 동시에 할 수 있는 비밀번호 해시·확인의 수.
+/// 동시에 할 수 있는 비밀번호 해시·확인의 수(모두 합친 것).
 pub const HASH_SLOTS: usize = 4;
+/// 그 가운데 네트워크 요청(로그인·비밀번호 변경 페이지)과 계정 본인의 동기 호출이 쓰는 자리. 나머지 하나는
+/// 관리 함수(계정 추가, 비밀번호 초기화)만 쓴다. 로그인 요청이 몰려도 관리 작업은 그 자리에서 차례를 기다린다.
+pub const NETWORK_HASH_SLOTS: usize = 3;
 /// 로그인 페이지가 해시 자리를 기다리는 최대 시간. 넘으면 그 요청은 503 으로 끝난다.
 pub const HASH_WAIT: Duration = Duration::from_secs(3);
-/// 동기 호출(관리 함수 등)이 해시 자리를 기다리는 최대 시간. 익명 요청은 [`HASH_WAIT`] 를 넘겨
-/// 기다리지 않으므로, 자리는 이 시간 안에 난다.
+/// 동기 호출(관리 함수 등)이 해시 자리를 기다리는 최대 시간.
 pub const BLOCKING_HASH_WAIT: Duration = Duration::from_secs(60);
 
-/// 비밀번호 해시·확인의 자리.
-static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HASH_SLOTS);
+/// 네트워크 요청과 계정 본인의 동기 호출이 쓰는 해시 자리.
+static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(NETWORK_HASH_SLOTS);
+/// 관리 함수만 쓰는 해시 자리. 네트워크 요청이 닿는 함수는 이 자리를 잡지 않는다.
+static RESERVED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HASH_SLOTS - NETWORK_HASH_SLOTS);
 /// 지금 해시하고 있는 수와 지금까지 가장 많았던 수(시험에서 한도를 확인한다).
 static HASHING_NOW: AtomicUsize = AtomicUsize::new(0);
 static HASHING_PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -58,24 +63,53 @@ pub struct HashSlot {
 }
 
 impl HashSlot {
-    /// 자리가 날 때까지 [`HASH_WAIT`] 만큼 기다린다(블로킹 스레드를 쓰지 않는다). 넘으면 `None`.
+    /// 네트워크 요청의 자리가 날 때까지 [`HASH_WAIT`] 만큼 기다린다(블로킹 스레드를 쓰지 않는다). 넘으면 `None`.
     pub async fn acquire() -> Option<HashSlot> {
         let permit = tokio::time::timeout(HASH_WAIT, HASHING.acquire()).await.ok()?.ok()?;
         Some(HashSlot { _permit: permit })
     }
 
-    /// 동기 코드에서 자리를 잡는다. [`BLOCKING_HASH_WAIT`] 가 지나도록 자리가 나지 않으면 `None`.
+    /// 동기 코드에서 네트워크 요청과 같은 자리를 잡는다(계정 본인의 동기 호출). [`BLOCKING_HASH_WAIT`] 가 지나도록
+    /// 자리가 나지 않으면 `None`. 관리 함수의 자리는 잡지 않는다.
     pub fn acquire_blocking() -> Option<HashSlot> {
-        let deadline = Instant::now() + BLOCKING_HASH_WAIT;
-        loop {
-            if let Ok(permit) = HASHING.try_acquire() {
-                return Some(HashSlot { _permit: permit });
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        wait_for(&HASHING, BLOCKING_HASH_WAIT).map(|permit| HashSlot { _permit: permit })
+    }
+
+    /// 관리 함수의 자리를 잡는다. [`BLOCKING_HASH_WAIT`] 가 지나도록 나지 않으면 `None`.
+    fn acquire_reserved() -> Option<HashSlot> {
+        wait_for(&RESERVED, BLOCKING_HASH_WAIT).map(|permit| HashSlot { _permit: permit })
+    }
+}
+
+/// 동기 코드에서 `slots` 의 자리를 `limit` 만큼 기다린다. tokio 런타임 없이 이 스레드를 재우고 깨우며 기다리고,
+/// 기다리는 차례는 세마포어의 줄(먼저 기다린 쪽이 먼저)을 따른다. 시간이 지나면 줄에서 빠진다.
+fn wait_for(slots: &'static tokio::sync::Semaphore, limit: Duration) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
         }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut acquire = std::pin::pin!(slots.acquire());
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Poll::Ready(permit) = acquire.as_mut().poll(&mut cx) {
+            return permit.ok();
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::park_timeout(deadline - now);
     }
 }
 
@@ -777,9 +811,9 @@ fn hash_password(slot: &HashSlot, password: &str) -> Result<String> {
     })
 }
 
-/// 자리를 기다려 잡은 뒤 해시한다(관리 함수).
+/// 관리 함수의 자리를 기다려 잡은 뒤 해시한다(계정 추가, 비밀번호 초기화).
 fn hash_with_wait(password: &str) -> Result<String> {
-    let slot = HashSlot::acquire_blocking().ok_or_else(|| anyhow!("비밀번호를 해시할 자리가 나지 않았다"))?;
+    let slot = HashSlot::acquire_reserved().ok_or_else(|| anyhow!("비밀번호를 해시할 자리가 나지 않았다"))?;
     hash_password(&slot, password)
 }
 

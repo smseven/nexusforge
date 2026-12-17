@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use authgate::accounts::{HashSlot, HASH_SLOTS, HASH_WAIT};
+use authgate::accounts::{HashSlot, HASH_WAIT, NETWORK_HASH_SLOTS};
 use authgate::secret::SystemClock;
 use authgate::store::FileStore;
 use authgate::{Config, Gate};
@@ -31,7 +31,7 @@ async fn a_full_hashing_pool_answers_503_after_a_bounded_wait() {
     let csrf = body.split_once(r#"name="csrf" value=""#).unwrap().1.split_once('"').unwrap().0.to_string();
 
     let mut held = Vec::new();
-    for _ in 0..HASH_SLOTS {
+    for _ in 0..NETWORK_HASH_SLOTS {
         held.push(HashSlot::acquire().await.expect("빈 자리"));
     }
     let form = serde_urlencoded::to_string([("csrf", csrf.as_str()), ("id", "kim"), ("password", "wrong password!!")]).unwrap();
