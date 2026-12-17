@@ -76,8 +76,11 @@ pub struct RepoLink {
 /// 실행 기록 폴더에 worktree 관리 폴더의 경로를 남기는 파일. 작업 폴더 밖이라 에이전트가 바꿀 수 없다.
 pub const ADMIN_FILE: &str = "worktree-admin";
 
-/// 하네스의 git 이 물려받지 않는 환경 변수. 저장소·작업 트리·인덱스·설정을 다른 곳으로 돌릴 수 있다.
-const GIT_ENV_CLEARED: [&str; 18] = [
+/// 하네스의 git 이 물려받지 않는 환경 변수. 저장소·작업 트리·인덱스·설정을 다른 곳으로 돌리거나, 고정한 명령의 뜻을
+/// 바꾼다: 경로 패턴 해석(`:(exclude,literal)` 로 빼는 자리를 글자 그대로의 파일 이름으로 읽게 한다), 속성을 읽는 곳,
+/// 허용할 전송 방식(`protocol.ext.allow=never` 를 덮어쓴다), Windows 에서 표준 입출력을 파일로 돌리기, 추적 출력의
+/// 자격 증명 가리기. 소유자 자신의 설정 파일(`GIT_CONFIG_GLOBAL` 등), 작성자, ssh·자격 증명 도우미는 그대로 쓴다.
+const GIT_ENV_CLEARED: [&str; 28] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -96,6 +99,16 @@ const GIT_ENV_CLEARED: [&str; 18] = [
     "GIT_QUARANTINE_PATH",
     "GIT_SHALLOW_FILE",
     "GIT_PREFIX",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_ATTR_SOURCE",
+    "GIT_ALLOW_PROTOCOL",
+    "GIT_REDIRECT_STDIN",
+    "GIT_REDIRECT_STDOUT",
+    "GIT_REDIRECT_STDERR",
+    "GIT_TRACE_REDACT",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1524,6 +1537,29 @@ mod tests {
         let index = [entry("cur"), entry("plain.txt"), entry("real")];
         assert_eq!(replaced_files(&workspace, &index), ["real"]);
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// 고정한 명령의 뜻을 바꾸는 환경 변수는 물려주지 않는다(동작은 `tests/repo_env.rs` 가 실제 git 으로 본다).
+    #[test]
+    fn git_environment_that_changes_fixed_commands_is_cleared() {
+        for name in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+            "GIT_ATTR_SOURCE",
+            "GIT_ALLOW_PROTOCOL",
+            "GIT_REDIRECT_STDIN",
+            "GIT_REDIRECT_STDOUT",
+            "GIT_REDIRECT_STDERR",
+            "GIT_TRACE_REDACT",
+        ] {
+            assert!(GIT_ENV_CLEARED.contains(&name), "{name}");
+        }
+        // 소유자 자신의 설정 파일과 ssh·자격 증명 도우미는 그대로 쓴다.
+        for kept in ["GIT_CONFIG_GLOBAL", "GIT_SSH_COMMAND", "GIT_ASKPASS"] {
+            assert!(!GIT_ENV_CLEARED.contains(&kept), "{kept}");
+        }
     }
 
     #[test]
