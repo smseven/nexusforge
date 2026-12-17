@@ -63,7 +63,7 @@ port = 4793
 bind = "127.0.0.1"
 trusted_proxy = false
 max_active_runs = 3
-
+${runtime === 'host' ? '# --host: Docker 없는 PC 에서만. 호스트 실행 하네스를 원격으로 쓰려면 명시적으로 허용해야 한다.\nallow_host_runtime = true\n' : ''}
 [[project]]
 id = "demo"
 name = "원격 검증 프로젝트"

@@ -19,9 +19,10 @@ type Pending = { key: string; text: string; label: string; run: () => Promise<vo
 /** 서버가 만든 임시 비밀번호. 이 대화상자에서 한 번만 보여 주고, 닫으면 화면에서도 지운다. */
 function PasswordDialog({ shown, loginUrl, onClose }: { shown: { id: string; password: string; reason: string }; loginUrl: string | null; onClose: () => void }) {
   const dialog = useDialog<HTMLDivElement>(onClose);
-  const [copied, setCopied] = useState(false);
+  const [copy, setCopy] = useState<'idle' | 'done' | 'failed'>('idle');
+  // 바깥을 눌러도 닫지 않는다. 한 번만 보이는 비밀번호라, 실수로 닫으면 다시 재설정해야 한다.
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-backdrop">
       <div ref={dialog} className="modal modal-narrow" role="dialog" aria-modal="true" aria-label="임시 비밀번호">
         <header className="modal-head">
           <div>
@@ -34,11 +35,21 @@ function PasswordDialog({ shown, loginUrl, onClose }: { shown: { id: string; pas
             <code aria-label="임시 비밀번호">{shown.password}</code>
             <button
               className="btn"
-              onClick={() => void navigator.clipboard.writeText(shown.password).then(() => setCopied(true))}
+              onClick={() =>
+                void navigator.clipboard.writeText(shown.password).then(
+                  () => setCopy('done'),
+                  () => setCopy('failed'),
+                )
+              }
             >
-              {copied ? '복사했습니다' : '복사'}
+              {copy === 'done' ? '복사했습니다' : '복사'}
             </button>
           </div>
+          {copy === 'failed' && (
+            <p className="panel-note" role="alert">
+              복사하지 못했습니다(브라우저가 클립보드 쓰기를 막았습니다). 위의 비밀번호를 직접 선택해 복사하세요.
+            </p>
+          )}
           <p className="panel-note">
             팀원은 첫 로그인에서 이 비밀번호를 새 비밀번호(12자 이상)로 바꾸고 OTP 앱을 등록해야 다음으로 넘어갑니다.
             {loginUrl && (

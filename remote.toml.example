@@ -2,13 +2,16 @@
 enabled = true
 # 앞단 프록시가 내주는 HTTPS 주소. 끝에 / 없음. 시험용으로만 http://127.0.0.1:포트 를 받는다
 public_url = "https://forge.example.com"
-# 공개 창구의 포트와 주소. 프록시가 다른 기기에 있으면 그 인터페이스 주소
+# 공개 창구의 포트와 주소. 프록시가 다른 기기에 있으면 그 인터페이스 주소(루프백이 아니면 시작할 때 경고한다)
 port = 4788
 bind = "127.0.0.1"
-# 프록시가 X-Forwarded-For 를 붙일 때만 true
+# 프록시가 X-Forwarded-For 를 붙일 때만 true. bind 가 루프백이 아니면 방화벽으로 프록시만 이 포트에 닿게 한다
 trusted_proxy = true
 # 원격으로 시작해 일하는 중인 실행의 최대 수(승인을 기다리는 SOP 포함)
 max_active_runs = 3
+# 호스트 실행 하네스(runtime = "host")의 원격 시작·지시·재작업을 허용할지. 원격 지시가 이 PC 에서 그대로 실행된다.
+# Docker 를 쓸 수 없는 PC 에서 위험을 알고 쓸 때만 true
+allow_host_runtime = false
 
 # 원격에서 고를 수 있는 프로젝트. 이 PC 의 경로는 이 파일로만 정한다(요청마다 다시 읽는다)
 [[project]]
