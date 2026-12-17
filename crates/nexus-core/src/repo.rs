@@ -987,10 +987,11 @@ impl RepoLink {
         // 지금 있는 파일을 모두 인덱스에 올려야, 체크포인트 뒤에 생긴 파일까지 지워진다.
         let (_, excluded) = self.stage_listing_excluded(workspace)?;
         // 스테이징에서 뺀 자리(작업 폴더 안 저장소, 저장소로 바뀐 파일, 빌드 캐시)에 체크포인트의 파일이 있으면
-        // git 이 그 폴더를 덮어쓰다 중간에 실패할 수 있다. 작업 폴더를 바꾸기 전에 거절한다.
+        // git 이 그 폴더를 덮어쓰다 중간에 실패할 수 있다. 그 자리를 품은 파일이 체크포인트에 있으면 git 이 그 폴더를
+        // 알림 없이 지운다(체크포인트에 담기지 않아 되살릴 수 없다). 둘 다 작업 폴더를 바꾸기 전에 거절한다.
         if let Some((place, path)) = self.collision(workspace, &full, &excluded)? {
             bail!(
-                "되돌릴 체크포인트의 '{path}' 자리에 지금은 스테이징하지 않는 폴더('{place}', 작업 폴더 안의 다른 git 저장소이거나 빌드 캐시)가 있어 \
+                "되돌릴 체크포인트의 '{path}' 자리(또는 그 안)에 지금은 스테이징하지 않는 폴더('{place}', 작업 폴더 안의 다른 git 저장소이거나 빌드 캐시)가 있어 \
 되돌리지 않았습니다. 작업 폴더는 그대로입니다. 그 폴더를 지우거나 옮긴 뒤 다시 되돌리세요"
             );
         }
@@ -1000,19 +1001,21 @@ impl RepoLink {
         Ok(())
     }
 
-    /// `tree` 의 경로 가운데 `excluded` 의 자리와 같거나 그 아래인 첫 경로: (자리, 경로). Windows 에서는 대소문자를
-    /// 가리지 않는다(파일 시스템이 가리지 않는다).
+    /// `tree` 의 경로 가운데 `excluded` 의 자리와 같거나, 그 아래이거나, 그 위(자리를 품은 파일 자리)인 첫 경로:
+    /// (자리, 경로). 파일이 폴더가 된 자리에 스테이징하지 않는 폴더가 들었으면, 그 파일을 되돌릴 때 git 이 폴더를 통째로
+    /// 지운다. Windows 에서는 대소문자를 가리지 않는다(파일 시스템이 가리지 않는다).
     fn collision(&self, workspace: &Path, tree: &str, excluded: &[String]) -> Result<Option<(String, String)>> {
         if excluded.is_empty() {
             return Ok(None);
         }
         let fold = |text: &str| if cfg!(windows) { text.to_lowercase() } else { text.to_string() };
         let places: Vec<(String, String)> = excluded.iter().map(|place| (fold(place), place.clone())).collect();
+        let under = |inner: &str, outer: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'));
         let mut cmd = self.git(workspace)?;
         cmd.args(["ls-tree", "-r", "-z", "--full-tree", "--name-only", tree]);
         for path in paths(cmd)? {
             let folded = fold(&path);
-            let hit = places.iter().find(|(place, _)| folded == *place || folded.strip_prefix(place.as_str()).is_some_and(|rest| rest.starts_with('/')));
+            let hit = places.iter().find(|(place, _)| folded == *place || under(&folded, place) || under(place, &folded));
             if let Some((_, place)) = hit {
                 return Ok(Some((place.clone(), path)));
             }

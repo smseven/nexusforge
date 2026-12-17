@@ -512,6 +512,39 @@ fn restore_over_a_file_replaced_by_a_repository_succeeds_or_changes_nothing() {
     }
 }
 
+/// 추적하던 파일이 같은 이름의 폴더가 되고 그 안에 추적하지 않는 저장소가 생기면, 그 파일이 있던 체크포인트로
+/// 되돌리기는 작업 폴더를 바꾸기 전에 거절한다(되돌리면 안쪽 저장소가 지워지고, 체크포인트로도 살릴 수 없다).
+/// 다른 곳에 있는 저장소는 되돌리기를 막지 않는다.
+#[test]
+fn restore_never_removes_a_repository_under_a_file_it_would_bring_back() {
+    let source = source_repo("underfile");
+    let data = temp("underfile-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    let marker = temp("underfile-marker").join("ran");
+    let (clean, clean_tree) = save(&run);
+
+    write(&workspace, "src/add.mjs", "changed\n");
+    std::fs::remove_file(workspace.join("tracked.txt")).unwrap();
+    hostile_repo(&workspace.join("tracked.txt/sub"), &marker);
+    hostile_repo(&workspace.join("elsewhere/repo"), &marker);
+    let before_hash = run.checkpoint_hash().unwrap().0;
+    let error = run.restore_checkpoint(clean).unwrap_err().to_string();
+    assert_no_marker(&marker, "restore");
+    assert!(error.contains("tracked.txt/sub") && error.contains("tracked.txt"), "{error}");
+    assert!(workspace.join("tracked.txt/sub/.git").exists() && workspace.join("tracked.txt/sub/inner.txt").is_file(), "안쪽 저장소가 지워졌다");
+    assert_eq!(std::fs::read_to_string(workspace.join("src/add.mjs")).unwrap(), "changed\n", "거절하기 전에 작업 폴더를 바꿨다");
+    assert_eq!(run.checkpoint_hash().unwrap().0, before_hash);
+
+    // 그 저장소를 옮기면 되돌릴 수 있고, 다른 곳의 저장소(`elsewhere/repo`)는 막지 않고 그대로 남는다.
+    std::fs::rename(workspace.join("tracked.txt/sub"), temp("underfile-moved").join("sub")).unwrap();
+    run.restore_checkpoint(clean).unwrap();
+    assert_no_marker(&marker, "restore after moving");
+    assert_eq!(std::fs::read_to_string(workspace.join("tracked.txt")).unwrap(), "tracked\n");
+    assert!(workspace.join("elsewhere/repo/.git").exists() && workspace.join("elsewhere/repo/inner.txt").is_file());
+    assert_eq!(run.checkpoint_hash().unwrap().0, clean_tree);
+}
+
 /// 이름이 UTF-8 이 아닌 파일이 인덱스에 들어가 있어도(새 폴더에서 `add -A` 가 넣었다) 그 파일이 작업 폴더에서
 /// 없어지면 다음 호출은 된다.
 #[test]
