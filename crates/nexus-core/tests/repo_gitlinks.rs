@@ -62,7 +62,9 @@ fn hostile_repo(dir: &Path, marker: &Path) {
     git(dir, &["config", "filter.x.clean", &command]);
     git(dir, &["config", "filter.x.smudge", &command]);
     git(dir, &["config", "core.fsmonitor", &command]);
-    write(dir, ".gitattributes", "* filter=x\n");
+    git(dir, &["config", "diff.evil.command", &command]);
+    git(dir, &["config", "diff.evil.textconv", &command]);
+    write(dir, ".gitattributes", "* filter=x diff=evil\n");
 }
 
 /// 내용은 그대로 두고 수정 시각만 바꾼다. git 이 파일을 다시 읽어 해시하게(필터를 거치게) 만든다.
@@ -97,7 +99,22 @@ fn stage_repeatedly(run: &Run, link: &RepoLink, touch: &[PathBuf], marker: &Path
         assert_no_marker(marker, &format!("checkpoint {round}"));
         last = Some(changes.unwrap());
     }
+    assert_stable(run, link, marker);
     last.unwrap()
+}
+
+/// 작업 폴더를 건드리지 않고 변경 조회와 체크포인트를 세 번 하면 트리와 목록이 같다.
+fn assert_stable(run: &Run, link: &RepoLink, marker: &Path) {
+    let workspace = run.workspace();
+    let seen: Vec<(String, Vec<String>, String)> = (0..3)
+        .map(|_| {
+            let changes = link.changes(&workspace).unwrap();
+            let hash = run.checkpoint_hash().unwrap().0;
+            (changes.tree.clone(), listing(&changes), hash)
+        })
+        .collect();
+    assert_no_marker(marker, "stable");
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "같은 작업 폴더인데 결과가 바뀐다: {seen:?}");
 }
 
 /// 보인 변경으로 커밋하고, 커밋의 실제 변경(`git diff-tree`, 서브모듈 포함)이 보인 목록과 같은지 본다.
@@ -142,20 +159,30 @@ fn repositories_replacing_tracked_files_and_folders_are_never_staged() {
         .map(|p| workspace.join(p).join("inner.txt"))
         .collect();
     let changes = stage_repeatedly(&run, &link, &touch, &marker);
-    // 바뀐 자리는 지워진 것으로 보이고, 저장소 안의 파일은 들어가지 않는다. 새로 만든 `x` 는 아예 없다.
+    // 저장소로 바뀐 파일 자리는 지워진 것으로 보이고 그 저장소의 파일은 들어가지 않는다. 새로 만든 `x` 는 아예 없다.
+    // 추적하던 폴더를 바꾼 저장소는 git 이 보통 폴더로 본다(아래에 인덱스 항목이 있다): 그 파일은 보통 파일로
+    // 보이고 커밋된다. `.git` 자체는 들어가지 않는다.
     assert_eq!(
         listing(&changes),
-        ["D\tdeep/er/still/file.txt", "D\tlib/a.js", "D\tlib/b.js", "A\tsrc/sub.mjs", "D\ttracked.txt"]
+        [
+            "D\tdeep/er/still/file.txt",
+            "A\tlib/.gitattributes",
+            "D\tlib/a.js",
+            "D\tlib/b.js",
+            "A\tlib/inner.txt",
+            "A\tsrc/sub.mjs",
+            "D\ttracked.txt"
+        ]
     );
     let files = run.files().unwrap();
-    assert_eq!(files, ["src/add.mjs", "src/sub.mjs"], "저장소 안의 파일은 파일 목록에 없다");
+    assert_eq!(files, ["lib/.gitattributes", "lib/inner.txt", "src/add.mjs", "src/sub.mjs"]);
 
     let gitlinks = commit_shown(&source, &link, &workspace, &changes, &marker);
     assert!(gitlinks.is_empty(), "gitlink 가 커밋됐다: {gitlinks:?}");
 }
 
 #[test]
-fn a_tracked_folder_turned_into_a_repository_in_place_is_not_staged() {
+fn a_tracked_folder_turned_into_a_repository_in_place_stays_a_plain_folder() {
     let source = source_repo("inplace");
     let data = temp("inplace-data");
     let run = Run::with_repo("interactive", &data, &source).unwrap();
@@ -163,10 +190,11 @@ fn a_tracked_folder_turned_into_a_repository_in_place_is_not_staged() {
     let workspace = run.workspace();
     let marker = temp("inplace-marker").join("ran");
 
-    // 파일을 지우지 않고 추적 중인 폴더 안에서 바로 저장소를 만든다(`git init` 과 같다).
+    // 파일을 지우지 않고 추적 중인 폴더 안에서 바로 저장소를 만든다(`git init` 과 같다). git 은 그 폴더를 보통
+    // 폴더로 본다: 새 파일은 보통 파일로 들어가고 추적하던 파일은 그대로다. gitlink 는 생기지 않는다.
     hostile_repo(&workspace.join("deep/er"), &marker);
     let changes = stage_repeatedly(&run, &link, &[workspace.join("deep/er/still/file.txt")], &marker);
-    assert_eq!(listing(&changes), ["D\tdeep/er/still/file.txt"]);
+    assert_eq!(listing(&changes), ["A\tdeep/er/.gitattributes", "A\tdeep/er/inner.txt"]);
     let gitlinks = commit_shown(&source, &link, &workspace, &changes, &marker);
     assert!(gitlinks.is_empty(), "gitlink 가 커밋됐다: {gitlinks:?}");
 }
@@ -287,4 +315,274 @@ fn a_repository_whose_name_is_not_utf8_is_refused_not_staged() {
     std::fs::remove_dir_all(&top).unwrap();
     std::fs::remove_dir_all(workspace.join("plain")).unwrap();
     assert!(link.changes(&workspace).unwrap().files.is_empty());
+}
+
+use nexus_core::model::EventBody;
+
+/// 체크포인트를 남기고 (이벤트 번호, 트리 해시)를 돌려준다.
+fn save(run: &Run) -> (u64, String) {
+    run.save_checkpoint("s1", "developer", false).unwrap();
+    run.events()
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::CheckpointSaved { hash, .. } => Some((e.seq, hash.clone())),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// 마지막 되돌리기 직전에 하네스가 자동으로 남긴 체크포인트의 번호
+fn safety_checkpoint(run: &Run) -> u64 {
+    let events = run.events();
+    let restored = events.iter().rposition(|e| matches!(e.body, EventBody::CheckpointRestored { .. })).unwrap();
+    events[..restored].iter().rev().find(|e| matches!(e.body, EventBody::CheckpointSaved { .. })).unwrap().seq
+}
+
+/// 원본 저장소 소유자의 설정 가운데 git 이 서브모듈 안으로 들어가거나 거기서 프로그램을 띄우게 할 수 있는 것
+fn owner_submodule_config(source: &Path, diff_mode: &str) {
+    git(source, &["config", "diff.submodule", diff_mode]);
+    git(source, &["config", "submodule.recurse", "true"]);
+    git(source, &["config", "status.submoduleSummary", "true"]);
+    git(source, &["config", "diff.ignoreSubmodules", "none"]);
+}
+
+/// 공개된 RepoLink 동작을 모두(커밋·되돌리기는 부르는 쪽이) 두 번씩 부르고 표식이 없는지 본다.
+fn every_operation(run: &Run, link: &RepoLink, touch: &[PathBuf], tree: &str, marker: &Path) {
+    let workspace = run.workspace();
+    for round in 0..2 {
+        for path in touch {
+            retouch(path);
+        }
+        let _ = run.files();
+        let _ = link.files(&workspace);
+        let _ = link.checkpoint(&workspace);
+        let _ = link.changed_paths(&workspace);
+        let _ = link.uncommitted(&workspace);
+        let _ = link.changes(&workspace);
+        let _ = link.diff_from_tree(&workspace, tree);
+        assert_no_marker(marker, &format!("operations {round}"));
+    }
+}
+
+/// 소유자 설정이 서브모듈 diff(`diff.submodule=diff|log`), 재귀, 요약을 켜 두었고, 원본의 서브모듈 자리에 기록된
+/// 커밋을 가진 에이전트 저장소가, 그 위 폴더에도 저장소가 있어도 어느 동작도 그 저장소에서 git 을 띄우지 않는다.
+#[test]
+fn owner_submodule_settings_never_start_git_in_a_nested_repository() {
+    for mode in ["diff", "log"] {
+        let source = source_repo(&format!("ownercfg-{mode}"));
+        let recorded = git(&source, &["rev-parse", "HEAD"]);
+        git(&source, &["update-index", "--add", "--cacheinfo", &format!("160000,{recorded},vendor/lib")]);
+        git(&source, &["commit", "-q", "-m", "submodule"]);
+        owner_submodule_config(&source, mode);
+        let data = temp(&format!("ownercfg-{mode}-data"));
+        let run = Run::with_repo("interactive", &data, &source).unwrap();
+        let link = run.repo().unwrap().clone();
+        let workspace = run.workspace();
+        let marker = temp(&format!("ownercfg-{mode}-marker")).join("ran");
+        let (first, first_tree) = save(&run);
+
+        // 서브모듈 자리에 원본을 복제해 기록된 커밋을 꺼내고, 설정에 명령을 적고, 작업 트리를 더럽힌다.
+        let lib = workspace.join("vendor/lib");
+        let out = Command::new("git").arg("clone").arg("-q").arg(&source).arg(&lib).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        git(&lib, &["checkout", "-q", "--detach", &recorded]);
+        let command = marker_command(&marker);
+        for (key, value) in [("filter.x.clean", &command), ("filter.x.smudge", &command), ("core.fsmonitor", &command), ("diff.evil.command", &command), ("diff.evil.textconv", &command)] {
+            git(&lib, &["config", key, value]);
+        }
+        write(&lib, ".gitattributes", "* filter=x diff=evil\n");
+        write(&lib, "src/add.mjs", "dirty\n");
+        // 그 위 폴더도 저장소로 만든다.
+        hostile_repo(&workspace.join("vendor"), &marker);
+        write(&workspace, "src/add.mjs", "export const add = (a, b) => b + a;\n");
+
+        let touch = [lib.join("src/add.mjs"), workspace.join("vendor/inner.txt")];
+        every_operation(&run, &link, &touch, &first_tree, &marker);
+        let changes = stage_repeatedly(&run, &link, &touch, &marker);
+        // `vendor` 는 아래에 인덱스 항목(서브모듈)이 있어 git 이 보통 폴더로 본다. `.git` 은 들어가지 않는다.
+        assert_eq!(listing(&changes), ["M\tsrc/add.mjs", "A\tvendor/.gitattributes", "A\tvendor/inner.txt"]);
+        let gitlinks = commit_shown(&source, &link, &workspace, &changes, &marker);
+        assert_eq!(gitlinks.len(), 1, "{gitlinks:?}");
+        assert!(gitlinks[0].contains(&recorded) && gitlinks[0].ends_with("\tvendor/lib"), "{gitlinks:?}");
+        every_operation(&run, &link, &touch, &first_tree, &marker);
+
+        let restored = run.restore_checkpoint(first);
+        assert_no_marker(&marker, "restore");
+        restored.unwrap();
+        let safety = safety_checkpoint(&run);
+        run.restore_checkpoint(safety).unwrap();
+        assert_no_marker(&marker, "restore back");
+        every_operation(&run, &link, &touch, &first_tree, &marker);
+        run.remove().unwrap();
+        assert_no_marker(&marker, "remove");
+    }
+}
+
+/// 예전 실행의 체크포인트 트리에 에이전트의 gitlink 가 들어 있어도, 그 트리와의 diff 나 되돌리기가 그 저장소에서
+/// git 을 띄우지 않는다(소유자가 `diff.submodule=diff` 를 켜 두었어도).
+#[test]
+fn a_checkpoint_tree_holding_an_agent_gitlink_never_starts_git_inside_it() {
+    let source = source_repo("cptree");
+    owner_submodule_config(&source, "diff");
+    let data = temp("cptree-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let link = run.repo().unwrap().clone();
+    let workspace = run.workspace();
+    let marker = temp("cptree-marker").join("ran");
+    let agent = workspace.join("agent");
+    hostile_repo(&agent, &marker);
+    let nested_head = git(&agent, &["rev-parse", "HEAD"]);
+
+    // 예전 하네스가 남겼을 트리: 지금 HEAD 에 gitlink `agent` 와 `tracked.txt` 자리의 gitlink 를 더한 것
+    let admin = std::fs::read_to_string(run.dir().join("worktree-admin")).unwrap();
+    let index = temp("cptree-index").join("index");
+    let plain = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg(format!("--git-dir={}", admin.trim()))
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    plain(&["read-tree", "HEAD"]);
+    plain(&["update-index", "--add", "--cacheinfo", &format!("160000,{nested_head},agent")]);
+    let tree = plain(&["write-tree"]);
+
+    let touch = [agent.join("inner.txt")];
+    every_operation(&run, &link, &touch, &tree, &marker);
+    let before = std::fs::read(agent.join("inner.txt")).unwrap();
+    let restored = link.restore_tree(&workspace, &tree);
+    assert_no_marker(&marker, "restore_tree");
+    if restored.is_err() {
+        assert_eq!(std::fs::read(agent.join("inner.txt")).unwrap(), before, "거절하기 전에 작업 폴더를 바꿨다");
+    }
+    every_operation(&run, &link, &touch, &tree, &marker);
+    let changes = stage_repeatedly(&run, &link, &touch, &marker);
+    assert!(!listing(&changes).iter().any(|l| l.ends_with("\tagent")), "{:?}", listing(&changes));
+}
+
+/// 추적 중인 폴더 안에서 `git init` 을 한 뒤에도 되돌리기와 되돌리기 취소가 고친 내용을 잃지 않는다.
+#[test]
+fn restore_keeps_edits_after_git_init_in_a_tracked_folder() {
+    let source = source_repo("initrestore");
+    let data = temp("initrestore-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    let marker = temp("initrestore-marker").join("ran");
+    let (clean, _) = save(&run);
+
+    write(&workspace, "deep/er/still/file.txt", "edited\n");
+    hostile_repo(&workspace.join("deep/er"), &marker);
+    run.restore_checkpoint(clean).unwrap();
+    assert_no_marker(&marker, "restore");
+    assert_eq!(std::fs::read_to_string(workspace.join("deep/er/still/file.txt")).unwrap(), "deep\n");
+    let safety = safety_checkpoint(&run);
+    run.restore_checkpoint(safety).unwrap();
+    assert_no_marker(&marker, "restore back");
+    assert_eq!(std::fs::read_to_string(workspace.join("deep/er/still/file.txt")).unwrap(), "edited\n", "고친 내용이 사라졌다");
+    assert!(workspace.join("deep/er/inner.txt").is_file());
+}
+
+/// 추적하던 파일을 저장소로 바꾼 뒤 그 파일이 있던 체크포인트로 되돌리면, 되돌리거나 작업 폴더를 바꾸기 전에 거절한다.
+#[test]
+fn restore_over_a_file_replaced_by_a_repository_succeeds_or_changes_nothing() {
+    let source = source_repo("filerestore");
+    let data = temp("filerestore-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    let marker = temp("filerestore-marker").join("ran");
+    let (clean, clean_tree) = save(&run);
+
+    write(&workspace, "src/add.mjs", "changed\n");
+    std::fs::remove_file(workspace.join("tracked.txt")).unwrap();
+    hostile_repo(&workspace.join("tracked.txt"), &marker);
+    let before_hash = run.checkpoint_hash().unwrap().0;
+    let result = run.restore_checkpoint(clean);
+    assert_no_marker(&marker, "restore");
+    match result {
+        Ok(()) => assert_eq!(run.checkpoint_hash().unwrap().0, clean_tree),
+        Err(error) => {
+            assert_eq!(std::fs::read_to_string(workspace.join("src/add.mjs")).unwrap(), "changed\n", "{error}");
+            assert!(workspace.join("tracked.txt/inner.txt").is_file() && workspace.join("tracked.txt/.git").exists(), "{error}");
+            assert_eq!(run.checkpoint_hash().unwrap().0, before_hash, "{error}");
+        }
+    }
+}
+
+/// 이름이 UTF-8 이 아닌 파일이 인덱스에 들어가 있어도(새 폴더에서 `add -A` 가 넣었다) 그 파일이 작업 폴더에서
+/// 없어지면 다음 호출은 된다.
+#[test]
+fn a_non_utf8_name_left_in_the_index_does_not_block_the_run() {
+    let source = source_repo("badindex");
+    let data = temp("badindex-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let link = run.repo().unwrap().clone();
+    let workspace = run.workspace();
+    write(&workspace, "src/sub.mjs", "export const sub = 1;\n");
+    std::fs::write(source.join("blob.tmp"), "x\n").unwrap();
+    let blob = git(&source, &["hash-object", "-w", "blob.tmp"]);
+    let admin = std::fs::read_to_string(run.dir().join("worktree-admin")).unwrap();
+    let mut child = Command::new("git")
+        .arg(format!("--git-dir={}", admin.trim()))
+        .args(["update-index", "--add", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut entry = format!("100644 {blob}\tnew/").into_bytes();
+    entry.extend_from_slice(b"bad\xffname.txt\n");
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), &entry).unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let changes = link.changes(&workspace).unwrap();
+    assert_eq!(listing(&changes), ["A\tsrc/sub.mjs"]);
+    assert!(run.checkpoint_hash().is_ok());
+    assert_stable(&run, &link, &temp("badindex-marker").join("ran"));
+}
+
+/// Windows 에서 추적하던 `lib/` 를 지우고 대소문자만 다른 `LIB/` 저장소를 만들어도 결과가 오락가락하지 않는다.
+#[test]
+fn a_repository_differing_only_in_case_gives_a_stable_listing() {
+    let source = source_repo("case");
+    let data = temp("case-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let link = run.repo().unwrap().clone();
+    let workspace = run.workspace();
+    let marker = temp("case-marker").join("ran");
+    std::fs::remove_dir_all(workspace.join("lib")).unwrap();
+    hostile_repo(&workspace.join("LIB"), &marker);
+    let changes = stage_repeatedly(&run, &link, &[workspace.join("LIB/inner.txt")], &marker);
+    let gitlinks = commit_shown(&source, &link, &workspace, &changes, &marker);
+    assert!(gitlinks.is_empty(), "gitlink 가 커밋됐다: {gitlinks:?}");
+}
+
+/// 추적하던 파일을 작업 폴더 자신을 가리키는 링크로 바꿔도 결과가 한결같고 gitlink 가 생기지 않는다.
+#[test]
+fn a_link_is_never_taken_for_a_nested_repository() {
+    let source = source_repo("link");
+    let data = temp("link-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let link = run.repo().unwrap().clone();
+    let workspace = run.workspace();
+    let marker = temp("link-marker").join("ran");
+    std::fs::remove_file(workspace.join("tracked.txt")).unwrap();
+    // 심볼릭 링크를 만들 권한이 없으면 권한 없이 만들 수 있는 디렉터리 연결(junction)을 쓴다. 둘 다 링크다.
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(".", workspace.join("tracked.txt")).or_else(|_| {
+        let out = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(workspace.join("tracked.txt")).arg(&workspace).output()?;
+        if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned())) }
+    });
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(".", workspace.join("tracked.txt"));
+    if let Err(error) = made {
+        println!("SKIPPED a_link_is_never_taken_for_a_nested_repository: 링크를 만들 수 없다({error})");
+        return;
+    }
+    // 링크를 저장소로 보는지는 `repo::tests::replaced_files_never_follow_links` 가 직접 본다. 여기서는 git 이 링크를
+    // 어떻게 다루든(Windows 의 git 은 디렉터리 연결을 폴더로 본다) 결과가 한결같고 gitlink 가 없음을 본다.
+    let changes = stage_repeatedly(&run, &link, &[], &marker);
+    let gitlinks = commit_shown(&source, &link, &workspace, &changes, &marker);
+    assert!(gitlinks.is_empty(), "{gitlinks:?}");
 }

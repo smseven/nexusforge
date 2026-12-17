@@ -394,13 +394,21 @@ fn with_options(c: &mut Command, hooks_off: Option<&Path>) {
         "diff.external=",
         "-c",
         "core.pager=cat",
-        // 서브모듈 안으로 들어가지 않는다. 하위 git 은 그 저장소의 설정을 읽는다.
+        // 서브모듈 안으로 들어가지 않는다. 하위 git 은 그 저장소의 설정(필터, fsmonitor, diff 드라이버)을 읽는다.
+        // 소유자 설정(전역 설정 포함)이 켜 두었어도 명령줄 값이 이긴다. 서브모듈 변경은 커밋 번호 한 줄로만
+        // 보인다(diff.submodule=short): log·diff 꼴은 서브모듈 저장소를 열거나 그 안에서 git diff 를 띄운다.
         "-c",
         "diff.ignoreSubmodules=all",
+        "-c",
+        "diff.submodule=short",
         "-c",
         "submodule.recurse=false",
         "-c",
         "status.submoduleSummary=false",
+        "-c",
+        "fetch.recurseSubmodules=false",
+        "-c",
+        "push.recurseSubmodules=no",
     ]);
     c.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     #[cfg(windows)]
@@ -504,6 +512,33 @@ fn not_utf8(path: &[u8]) -> anyhow::Error {
         "작업 폴더에 이름이 UTF-8 이 아닌 경로({})가 있어 안전을 위해 git 을 진행하지 않습니다. 그 이름을 바꾸거나 지운 뒤 다시 시도하세요",
         path.escape_ascii()
     )
+}
+
+/// 명령에 `input` 을 표준 입력으로 주고 표준 출력을 바이트 그대로 돌려준다. 늘어날 수 있는 경로 목록은 이것으로
+/// 넘긴다(Windows 의 명령줄 길이 한도, os error 206).
+fn output_with_input(mut cmd: Command, input: Vec<u8>) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("git 을 실행하지 못했습니다. git 이 설치돼 있는지 확인하세요")?;
+    let mut stdin = child.stdin.take().context("git 에 입력을 넘기지 못했습니다")?;
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output()?;
+    let written = writer.join().map_err(|_| anyhow!("git 에 입력을 넘기지 못했습니다"))?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    written.context("git 에 입력을 넘기지 못했습니다")?;
+    Ok(out.stdout)
+}
+
+/// NUL 로 끝나는 조각들
+fn nul_list<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for item in items {
+        out.extend_from_slice(item.as_bytes());
+        out.push(0);
+    }
+    out
 }
 
 /// git 경로 출력을 받는 명령
@@ -682,6 +717,19 @@ impl RepoLink {
         Ok(parse_index(paths(cmd)?))
     }
 
+    /// 인덱스의 항목. 인덱스에 이름이 UTF-8 이 아닌 경로가 있으면(새 폴더의 파일을 `add -A` 가 넣었다) 인덱스를
+    /// HEAD 로 다시 만든 뒤 읽는다(작업 폴더는 건드리지 않는다). 그래서 거절은 지금 작업 폴더와 HEAD 에 그런 이름이
+    /// 있을 때만 일어나고, 그 파일을 지우거나 이름을 바꾸면 다음 호출은 된다. 인덱스를 고치므로 잠금 안에서 부른다.
+    fn readable_index(&self, workspace: &Path) -> Result<Vec<IndexEntry>> {
+        if let Ok(entries) = self.index_entries(workspace) {
+            return Ok(entries);
+        }
+        let mut cmd = self.git(workspace)?;
+        cmd.args(["read-tree", "HEAD"]);
+        output(cmd)?;
+        self.index_entries(workspace)
+    }
+
     /// 작업 폴더의 HEAD 커밋에 기록된 gitlink(원본 저장소의 서브모듈): 경로 → 커밋
     fn head_gitlinks(&self, workspace: &Path) -> Result<std::collections::HashMap<String, String>> {
         let mut cmd = self.git(workspace)?;
@@ -701,36 +749,34 @@ impl RepoLink {
     /// 인덱스의 gitlink 가 HEAD 에 기록된 것과 같게 한다. HEAD 에 같은 자리의 gitlink 가 있으면 그 커밋으로 돌리고,
     /// 없으면 인덱스에서 뺀다(그 자리에 HEAD 의 파일이 있었으면 지워진 것으로 보인다). 예전 하네스가 남긴 gitlink 와,
     /// 확인한 뒤 `add` 하기 전에 생긴 저장소가 들어간 경우를 치운다. 인덱스만 고치고 작업 폴더는 읽지 않는다.
-    fn drop_foreign_gitlinks(&self, workspace: &Path, head: &std::collections::HashMap<String, String>) -> Result<()> {
+    /// 고친 것이 있으면 참.
+    fn drop_foreign_gitlinks(&self, workspace: &Path, index: &[IndexEntry], head: &std::collections::HashMap<String, String>) -> Result<bool> {
         let mut remove = Vec::new();
         let mut restore = Vec::new();
-        for entry in self.index_entries(workspace)?.into_iter().filter(|e| e.mode == GITLINK_MODE) {
+        for entry in index.iter().filter(|e| e.mode == GITLINK_MODE) {
             match head.get(&entry.path) {
                 Some(oid) if *oid == entry.oid => {}
-                Some(oid) => restore.push(format!("{GITLINK_MODE},{oid},{}", entry.path)),
-                None => remove.push(entry.path),
+                Some(oid) => restore.push(format!("{GITLINK_MODE} {oid}\t{}", entry.path)),
+                None => remove.push(entry.path.as_str()),
             }
         }
         self.force_remove(workspace, &remove)?;
         if !restore.is_empty() {
             let mut cmd = self.git(workspace)?;
-            cmd.arg("update-index");
-            for info in &restore {
-                cmd.arg("--cacheinfo").arg(info);
-            }
-            output(cmd)?;
+            cmd.args(["update-index", "-z", "--index-info"]);
+            output_with_input(cmd, nul_list(restore.iter().map(String::as_str)))?;
         }
-        Ok(())
+        Ok(!remove.is_empty() || !restore.is_empty())
     }
 
-    /// 인덱스에서 경로를 뺀다(작업 폴더는 건드리지도 읽지도 않는다). 경로는 패턴이 아니라 글자 그대로다.
-    fn force_remove(&self, workspace: &Path, paths: &[String]) -> Result<()> {
+    /// 인덱스에서 경로를 뺀다(작업 폴더는 건드리지도 읽지도 않는다). 경로는 패턴이 아니라 글자 그대로이고, 표준 입력으로 넘긴다.
+    fn force_remove(&self, workspace: &Path, paths: &[&str]) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
         let mut cmd = self.git(workspace)?;
-        cmd.args(["update-index", "--force-remove", "--"]).args(paths);
-        output(cmd)?;
+        cmd.args(["update-index", "-z", "--force-remove", "--stdin"]);
+        output_with_input(cmd, nul_list(paths.iter().copied()))?;
         Ok(())
     }
 
@@ -751,9 +797,21 @@ impl RepoLink {
     /// 작업 폴더의 파일 목록. `.gitignore` 로 무시되는 파일(의존성, 빌드 산출물)과 빌드 캐시 폴더, 링크는 빠진다.
     pub fn files(&self, workspace: &Path) -> Result<Vec<String>> {
         let caches = self.cache_dirs(workspace)?;
-        let mut cmd = self.git(workspace)?;
-        cmd.args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
-        let mut files: Vec<String> = paths(cmd)?
+        let listed = || {
+            let mut cmd = self.git(workspace)?;
+            cmd.args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+            paths(cmd)
+        };
+        let listed = match listed() {
+            Ok(listed) => listed,
+            Err(_) => {
+                // 인덱스에 남은 UTF-8 이 아닌 이름 때문이면 인덱스를 HEAD 로 다시 만들고 한 번 더 본다.
+                let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                self.readable_index(workspace)?;
+                listed()?
+            }
+        };
+        let mut files: Vec<String> = listed
             .into_iter()
             .filter(|p| {
                 !caches.iter().any(|c| p.starts_with(c.as_str()))
@@ -767,55 +825,58 @@ impl RepoLink {
     }
 
     /// 작업 폴더의 변경을 모두 스테이징하고 그 내용의 식별자(tree)를 돌려준다. 빌드 캐시 폴더는 넣지 않는다.
-    ///
-    /// 작업 폴더 안의 다른 저장소는 어떤 자리에서도 새로 스테이징하지 않는다(gitlink 가 되지 않는다):
-    /// - 추적하지 않는 폴더 안의 저장소는 `cache_dirs` 가 찾아 뺀다.
-    /// - 추적 중인 파일이나 폴더(깊이와 상관없이)가 저장소로 바뀌었으면 그 자리를 빼고 인덱스에서도 지운다.
-    ///   그 자리의 파일은 지워진 것으로 보이고 커밋된다(다른 파일을 지우고 폴더를 만든 것과 같다).
-    /// - 인덱스의 gitlink 는 HEAD 에 기록된 것(원본 저장소의 서브모듈)만 남긴다(`drop_foreign_gitlinks`).
-    ///   `add` 앞뒤로 한 번씩 해, 확인한 뒤 `add` 전에 생긴 저장소가 들어갔어도 남지 않게 한다.
     fn stage(&self, workspace: &Path) -> Result<String> {
+        Ok(self.stage_listing_excluded(workspace)?.0)
+    }
+
+    /// `stage` 와 같고, 스테이징에서 뺀 자리(빌드 캐시·작업 폴더 안 저장소 폴더, 저장소로 바뀐 파일 자리)도 돌려준다.
+    ///
+    /// 지키는 것은 "gitlink 는 새로 들어가거나 바뀌지 않고, 보이는 것이 커밋되는 것이다" 이다:
+    /// - 추적하지 않는 폴더 안의 저장소는 `cache_dirs` 가 찾아 뺀다.
+    /// - 추적하던 파일(또는 링크) 자리가 저장소 폴더가 됐으면 그 자리를 빼고 인덱스에서 지운다. 지워진 것으로 보이고
+    ///   커밋된다. 링크는 저장소로 보지 않는다.
+    /// - 아래에 인덱스 항목이 있는 폴더(추적하던 폴더를 저장소로 바꾸거나 그 안에서 `git init` 한 경우)는 git 이
+    ///   보통 폴더로 본다. 그 파일은 보통 파일로 보이고 커밋된다. `.git` 은 git 이 어디서도 스테이징하지 않는다.
+    /// - 인덱스의 gitlink 는 HEAD 에 기록된 것(원본 저장소의 서브모듈)만 남기고(`drop_foreign_gitlinks`), `add`
+    ///   에서 뺀다. `add` 앞뒤로 한 번씩 해, 확인한 뒤 `add` 전에 생긴 저장소가 들어갔어도 남지 않게 한다.
+    ///
+    /// 늘어날 수 있는 경로 목록(뺄 자리, 지울 항목)은 명령줄이 아니라 표준 입력으로 넘긴다.
+    fn stage_listing_excluded(&self, workspace: &Path) -> Result<(String, Vec<String>)> {
         let head = self.head_gitlinks(workspace)?;
-        self.drop_foreign_gitlinks(workspace, &head)?;
+        let mut index = self.readable_index(workspace)?;
+        if self.drop_foreign_gitlinks(workspace, &index, &head)? {
+            index = self.index_entries(workspace)?;
+        }
         let caches = self.cache_dirs(workspace)?;
-        let index = self.index_entries(workspace)?;
-        let gitlinks: Vec<&str> = index.iter().filter(|e| e.mode == GITLINK_MODE).map(|e| e.path.as_str()).collect();
-        let replaced = replaced_by_repos(workspace, &index);
+        let replaced = replaced_files(workspace, &index);
+        let caches: Vec<&str> = caches.iter().map(|dir| dir.trim_end_matches('/')).collect();
+        let excluded: Vec<&str> = caches.iter().copied().chain(replaced.iter().copied()).collect();
+        let gitlinks = index.iter().filter(|e| e.mode == GITLINK_MODE).map(|e| e.path.as_str());
+        let mut pathspecs = vec![".".to_string()];
+        pathspecs.extend(excluded.iter().copied().chain(gitlinks).map(|path| format!(":(exclude,literal){path}")));
         let mut cmd = self.git(workspace)?;
-        cmd.args(["add", "-A", "--", "."]);
-        cmd.args(
-            caches
-                .iter()
-                .map(|dir| dir.trim_end_matches('/'))
-                .chain(gitlinks.iter().copied())
-                .chain(replaced.iter().map(String::as_str))
-                .map(|dir| format!(":(exclude,literal){dir}")),
-        );
-        output(cmd)?;
+        cmd.args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+        output_with_input(cmd, nul_list(pathspecs.iter().map(String::as_str)))?;
         if !caches.is_empty() {
             // 표시가 붙기 전에 들어간 것이 있으면 뺀다. 캐시 폴더는 통째로 추적되지 않는 폴더라 추적 중인 파일은 없다.
+            let literal: Vec<String> = caches.iter().map(|dir| format!(":(literal){dir}/")).collect();
             let mut cmd = self.git(workspace)?;
-            cmd.args(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"]);
-            cmd.args(caches.iter().map(|dir| format!(":(literal){dir}")));
-            output(cmd)?;
+            cmd.args(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+            output_with_input(cmd, nul_list(literal.iter().map(String::as_str)))?;
         }
-        // 저장소로 바뀐 자리의 인덱스 항목(그 아래 모두)을 지운다.
-        let under_replaced: Vec<String> = index
-            .iter()
-            .filter(|e| replaced.iter().any(|r| e.path == *r || e.path.strip_prefix(r.as_str()).is_some_and(|rest| rest.starts_with('/'))))
-            .map(|e| e.path.clone())
-            .collect();
-        self.force_remove(workspace, &under_replaced)?;
-        self.drop_foreign_gitlinks(workspace, &head)?;
+        self.force_remove(workspace, &replaced)?;
+        let after = self.index_entries(workspace)?;
+        self.drop_foreign_gitlinks(workspace, &after, &head)?;
         let mut cmd = self.git(workspace)?;
         cmd.arg("write-tree");
-        line(cmd)
+        let tree = line(cmd)?;
+        Ok((tree, excluded.into_iter().map(String::from).collect()))
     }
 
     /// `from` 에서 `to` 로 가며 새로 들어오거나 바뀐 gitlink 의 경로. 트리만 비교하고 작업 폴더는 보지 않는다.
     fn gitlink_changes(&self, workspace: &Path, from: &str, to: &str) -> Result<Vec<String>> {
         let mut cmd = self.git(workspace)?;
-        cmd.args(["diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", from, to]);
+        cmd.args(["diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", "--submodule=short", from, to]);
         Ok(gitlinks_added(paths(cmd)?))
     }
 
@@ -842,7 +903,7 @@ impl RepoLink {
     /// 스테이징된 내용과 `against` 커밋의 차이(파일 단위)
     fn changed_since(&self, workspace: &Path, against: &str) -> Result<Vec<ChangedFile>> {
         let mut cmd = self.git(workspace)?;
-        cmd.args(["diff", "--cached", "--no-renames", "--ignore-submodules=none", "--name-status", "-z", against]);
+        cmd.args(["diff", "--cached", "--no-renames", "--ignore-submodules=none", "--submodule=short", "--name-status", "-z", against]);
         let mut parts = paths(cmd)?.into_iter();
         let mut files = Vec::new();
         while let (Some(status), Some(path)) = (parts.next(), parts.next()) {
@@ -874,14 +935,14 @@ impl RepoLink {
     /// 두 트리(또는 커밋) 사이의 파일 변경
     fn changed_between(&self, workspace: &Path, from: &str, to: &str) -> Result<usize> {
         let mut cmd = self.git(workspace)?;
-        cmd.args(["diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", from, to]);
+        cmd.args(["diff", "--no-renames", "--ignore-submodules=none", "--submodule=short", "--name-only", "-z", from, to]);
         Ok(paths(cmd)?.len())
     }
 
     /// `from` 에서 `to` 로 새로 들어온 줄의 시크릿 경고
     fn secrets_between(&self, workspace: &Path, from: &str, to: &str) -> Result<Vec<SecretFinding>> {
         let mut cmd = self.git(workspace)?;
-        cmd.args(["diff", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U0", from, to]);
+        cmd.args(["diff", "--no-renames", "--ignore-submodules=none", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U0", from, to]);
         Ok(scan_added_lines(&output(cmd)?))
     }
 
@@ -889,7 +950,7 @@ impl RepoLink {
     /// 에이전트의 쓰기는 가드레일이 스캔하지만, 실행한 명령이 만들어 낸 파일은 여기서 처음 걸러진다.
     fn staged_secrets(&self, workspace: &Path) -> Result<Vec<SecretFinding>> {
         let mut cmd = self.git(workspace)?;
-        cmd.args(["diff", "--cached", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U0", "HEAD"]);
+        cmd.args(["diff", "--cached", "--no-renames", "--ignore-submodules=none", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U0", "HEAD"]);
         Ok(scan_added_lines(&output(cmd)?))
     }
 
@@ -924,11 +985,39 @@ impl RepoLink {
         cmd.args(["rev-parse", "--verify", "-q", &format!("{tree}^{{tree}}")]);
         let full = line(cmd).map_err(|_| anyhow!("이 체크포인트의 내용이 저장소에 더는 없습니다(git 이 오래된 객체를 정리했습니다)"))?;
         // 지금 있는 파일을 모두 인덱스에 올려야, 체크포인트 뒤에 생긴 파일까지 지워진다.
-        self.stage(workspace)?;
+        let (_, excluded) = self.stage_listing_excluded(workspace)?;
+        // 스테이징에서 뺀 자리(작업 폴더 안 저장소, 저장소로 바뀐 파일, 빌드 캐시)에 체크포인트의 파일이 있으면
+        // git 이 그 폴더를 덮어쓰다 중간에 실패할 수 있다. 작업 폴더를 바꾸기 전에 거절한다.
+        if let Some((place, path)) = self.collision(workspace, &full, &excluded)? {
+            bail!(
+                "되돌릴 체크포인트의 '{path}' 자리에 지금은 스테이징하지 않는 폴더('{place}', 작업 폴더 안의 다른 git 저장소이거나 빌드 캐시)가 있어 \
+되돌리지 않았습니다. 작업 폴더는 그대로입니다. 그 폴더를 지우거나 옮긴 뒤 다시 되돌리세요"
+            );
+        }
         let mut cmd = self.git(workspace)?;
         cmd.args(["read-tree", "--reset", "-u", &full]);
         output(cmd).context("작업 폴더를 되돌리지 못했습니다")?;
         Ok(())
+    }
+
+    /// `tree` 의 경로 가운데 `excluded` 의 자리와 같거나 그 아래인 첫 경로: (자리, 경로). Windows 에서는 대소문자를
+    /// 가리지 않는다(파일 시스템이 가리지 않는다).
+    fn collision(&self, workspace: &Path, tree: &str, excluded: &[String]) -> Result<Option<(String, String)>> {
+        if excluded.is_empty() {
+            return Ok(None);
+        }
+        let fold = |text: &str| if cfg!(windows) { text.to_lowercase() } else { text.to_string() };
+        let places: Vec<(String, String)> = excluded.iter().map(|place| (fold(place), place.clone())).collect();
+        let mut cmd = self.git(workspace)?;
+        cmd.args(["ls-tree", "-r", "-z", "--full-tree", "--name-only", tree]);
+        for path in paths(cmd)? {
+            let folded = fold(&path);
+            let hit = places.iter().find(|(place, _)| folded == *place || folded.strip_prefix(place.as_str()).is_some_and(|rest| rest.starts_with('/')));
+            if let Some((_, place)) = hit {
+                return Ok(Some((place.clone(), path)));
+            }
+        }
+        Ok(None)
     }
 
     /// 앞서 남긴 체크포인트의 트리와 지금 작업 폴더의 차이(파일 목록, diff)
@@ -939,7 +1028,7 @@ impl RepoLink {
         let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.stage(workspace)?;
         let mut cmd = self.git(workspace)?;
-        cmd.args(["diff", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", tree, &now]);
+        cmd.args(["diff", "--no-renames", "--ignore-submodules=none", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", tree, &now]);
         output(cmd)
     }
 
@@ -960,7 +1049,7 @@ impl RepoLink {
         let secrets_total = secrets.len();
         secrets.truncate(SECRET_LIMIT);
         let mut cmd = self.git(workspace)?;
-        cmd.args(["diff", "--cached", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"]);
+        cmd.args(["diff", "--cached", "--no-renames", "--ignore-submodules=none", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"]);
         let mut diff = output(cmd)?;
         let truncated = diff.len() > DIFF_LIMIT;
         if truncated {
@@ -1220,31 +1309,19 @@ fn find_cache_dirs(workspace: &Path, rel: &str, found: &mut Vec<String>) -> Resu
     Ok(())
 }
 
-/// 추적 중인 자리(인덱스의 경로와 그 위 폴더) 가운데 지금 작업 폴더에서 저장소(`.git` 이 파일이든 폴더든)가 된 곳.
-/// 원본 저장소의 gitlink 자리는 따로 빼므로 넣지 않는다. 바깥쪽 자리만 돌려준다.
-fn replaced_by_repos(workspace: &Path, index: &[IndexEntry]) -> Vec<String> {
-    let mut places = std::collections::BTreeSet::new();
-    for entry in index {
-        if entry.mode != GITLINK_MODE {
-            places.insert(entry.path.as_str());
-        }
-        let mut rest = entry.path.as_str();
-        while let Some((parent, _)) = rest.rsplit_once('/') {
-            places.insert(parent);
-            rest = parent;
-        }
-    }
-    let mut found: Vec<String> = Vec::new();
-    // 정렬돼 있어 바깥 폴더가 먼저 나온다.
-    for place in places {
-        if found.iter().any(|outer| place.strip_prefix(outer.as_str()).is_some_and(|rest| rest.starts_with('/'))) {
-            continue;
-        }
-        if std::fs::symlink_metadata(workspace.join(place).join(".git")).is_ok() {
-            found.push(place.to_string());
-        }
-    }
-    found
+/// 추적하던 파일·링크 자리(gitlink 가 아닌 인덱스 항목) 가운데 지금 작업 폴더에서 저장소 폴더(`.git` 이 파일이든
+/// 폴더든)가 된 곳. 링크는 따라가지 않는다(링크는 저장소가 아니다). 위 폴더는 보지 않는다: 아래에 인덱스 항목이 있는
+/// 폴더는 git 이 보통 폴더로 다룬다.
+fn replaced_files<'a>(workspace: &Path, index: &'a [IndexEntry]) -> Vec<&'a str> {
+    index
+        .iter()
+        .filter(|e| e.mode != GITLINK_MODE)
+        .map(|e| e.path.as_str())
+        .filter(|path| {
+            let place = workspace.join(path);
+            std::fs::symlink_metadata(&place).is_ok_and(|m| m.is_dir()) && std::fs::symlink_metadata(place.join(".git")).is_ok()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1421,6 +1498,29 @@ mod tests {
         let removed = run(&source, &["write-tree"], Some(&index));
         link.refuse_new_gitlinks(&workspace, &parent, &removed).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 추적하던 파일 자리의 링크(작업 폴더 자신을 가리켜 `.git` 이 보이는 것)는 저장소로 보지 않는다. 진짜 폴더는 본다.
+    #[test]
+    fn replaced_files_never_follow_links() {
+        let workspace = std::env::temp_dir().join(format!("nexusforge-repo-unit-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(workspace.join("real")).unwrap();
+        std::fs::write(workspace.join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::write(workspace.join("real/.git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::write(workspace.join("plain.txt"), "x\n").unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&workspace, workspace.join("cur")).is_ok() || {
+            Command::new("cmd").args(["/C", "mklink", "/J"]).arg(workspace.join("cur")).arg(&workspace).output().is_ok_and(|o| o.status.success())
+        };
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(".", workspace.join("cur")).is_ok();
+        assert!(made, "링크(또는 디렉터리 연결)를 만들지 못했다");
+        assert!(workspace.join("cur/.git").exists(), "링크를 따라가면 `.git` 이 보여야 시험이 된다");
+        let entry = |path: &str| IndexEntry { mode: "100644".into(), oid: "0".repeat(40), path: path.into() };
+        let index = [entry("cur"), entry("plain.txt"), entry("real")];
+        assert_eq!(replaced_files(&workspace, &index), ["real"]);
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[test]
