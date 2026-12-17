@@ -323,7 +323,7 @@ fn push_sends_only_the_result_branch() {
     git(&source, &["tag", "local-only"]);
     let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
 
-    let pushed = link.push_result("origin").unwrap();
+    let pushed = link.push_result("origin", &[commit.clone()]).unwrap();
     assert_eq!((pushed.remote.as_str(), pushed.branch.as_str()), ("origin", link.branch.as_str()));
     assert_eq!(pushed.commit, commit);
     assert_eq!(pushed.compare_url, None, "로컬 경로 remote 는 비교 주소를 만들지 않는다");
@@ -343,10 +343,10 @@ fn push_sends_only_the_result_branch() {
 
     // 결과 브랜치가 아닌 브랜치를 가리키는 연결은 올리지 않는다.
     let other = repo::RepoLink::restore(link.source.clone(), link.base.clone(), Some("main".into()), "main".into(), 0, &temp("push-other"));
-    assert!(other.push_result("origin").unwrap_err().to_string().contains("nexus/"));
+    assert!(other.push_result("origin", &[]).unwrap_err().to_string().contains("nexus/"));
     // remote 이름이 아닌 값은 받지 않는다.
     for remote in ["", "-o", "--force", "a b", "origin:x", "../origin", "https://example.com/x.git", ".", ".."] {
-        assert!(link.push_result(remote).is_err(), "{remote:?}");
+        assert!(link.push_result(remote, &[commit.clone()]).is_err(), "{remote:?}");
     }
     assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)"]).lines().count(), 2);
 }
@@ -355,14 +355,15 @@ fn push_sends_only_the_result_branch() {
 fn push_again_after_more_commits_fast_forwards() {
     let (_source, origin, link, workspace) = linked("push-again");
     let first = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
-    assert_eq!(link.push_result("origin").unwrap().commit, first);
+    assert_eq!(link.push_result("origin", &[first.clone()]).unwrap().commit, first);
     let second = commit_file(&link, &workspace, "src/mul.mjs", "mul 추가");
-    let pushed = link.push_result("origin").unwrap();
+    let own = [first.clone(), second.clone()];
+    let pushed = link.push_result("origin", &own).unwrap();
     assert_eq!(pushed.commit, second);
     assert_eq!(git(&origin, &["rev-parse", &link.branch]), second);
     assert_eq!(git(&origin, &["rev-parse", &format!("{}~1", link.branch)]), first);
     // 바뀐 것이 없어도 다시 올릴 수 있다.
-    assert_eq!(link.push_result("origin").unwrap().commit, second);
+    assert_eq!(link.push_result("origin", &own).unwrap().commit, second);
 }
 
 #[test]
@@ -380,7 +381,7 @@ fn push_refuses_when_the_owner_has_unpushed_commits_under_the_base() {
     assert_eq!(link.base_unpushed("origin").unwrap(), 1);
     let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
 
-    let err = link.push_result("origin").unwrap_err().to_string();
+    let err = link.push_result("origin", &[commit.clone()]).unwrap_err().to_string();
     assert!(err.contains("1개") && err.contains("origin"), "{err}");
     assert!(!err.contains("owner secret plan"), "소유자의 커밋 제목을 싣지 않는다: {err}");
     assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "origin 에 새 참조가 생기면 안 된다");
@@ -389,21 +390,83 @@ fn push_refuses_when_the_owner_has_unpushed_commits_under_the_base() {
     // 소유자가 먼저 올리면 올릴 수 있다.
     git(&source, &["push", "-q", "--no-verify", "origin", "main"]);
     assert_eq!(link.base_unpushed("origin").unwrap(), 0);
-    assert_eq!(link.push_result("origin").unwrap().commit, commit);
+    assert_eq!(link.push_result("origin", &[commit.clone()]).unwrap().commit, commit);
+}
+
+/// 결과 브랜치에 하네스가 이 실행에서 만들지 않은 커밋(소유자가 손으로 병합하거나 얹은 것)이 있으면, 작성자와 메시지가
+/// 하네스의 커밋과 같아도 올리지 않는다. 기록에 커밋이 없는 실행도 거절한다. 브랜치를 되돌리면 다시 올릴 수 있다.
+#[test]
+fn push_refuses_commits_the_harness_did_not_make_for_this_run() {
+    let (source, origin, link, workspace) = linked("foreign");
+    let author = repo::Author { name: "홍길동".into(), email: "hong@example.com".into() };
+    write(&workspace, "src/sub.mjs", "export const sub = 1;\n");
+    let changes = link.changes(&workspace).unwrap();
+    let own = link.commit_as(&workspace, "sub 추가", &changes.tree, false, Some(&author)).unwrap().commit;
+    assert_eq!(link.foreign_unpushed("origin", &[own.clone()]).unwrap(), 0);
+
+    // 소유자가 올리지 않은 커밋을 같은 작성자·메시지로 만들어 결과 브랜치에 병합한다.
+    let tree = git(&source, &["rev-parse", "HEAD^{tree}"]);
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(&source).args(["commit-tree", &tree, "-p", &link.base, "-m", "owner secret plan"]);
+    cmd.env("GIT_AUTHOR_NAME", "홍길동").env("GIT_AUTHOR_EMAIL", "hong@example.com");
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let side = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(&source).args(["commit-tree", &format!("{own}^{{tree}}"), "-p", &own, "-p", &side, "-m", "sub 추가"]);
+    cmd.env("GIT_AUTHOR_NAME", "홍길동").env("GIT_AUTHOR_EMAIL", "hong@example.com");
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let merge = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    git(&source, &["update-ref", &format!("refs/heads/{}", link.branch), &merge]);
+
+    assert_eq!(link.foreign_unpushed("origin", &[own.clone()]).unwrap(), 2);
+    let err = link.push_result("origin", &[own.clone()]).unwrap_err().to_string();
+    assert!(err.contains("2개") && err.contains("origin") && err.contains(&link.branch), "{err}");
+    assert!(!err.contains("owner secret plan") && !err.contains(&side), "커밋 내용을 싣지 않는다: {err}");
+    assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "origin 에 새 참조가 생기면 안 된다");
+
+    // 기록에 커밋이 없으면(예전 실행) 하네스가 만든 커밋도 거절하고 그 사실을 알린다.
+    git(&source, &["update-ref", &format!("refs/heads/{}", link.branch), &own]);
+    let err = link.push_result("origin", &[]).unwrap_err().to_string();
+    assert!(err.contains("1개") && err.contains("기록"), "{err}");
+    assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main");
+
+    // 이 실행의 커밋만 남으면 올리고, 다시 올리기와 다음 커밋도 된다.
+    assert_eq!(link.push_result("origin", &[own.clone()]).unwrap().commit, own);
+    assert_eq!(link.push_result("origin", &[own.clone()]).unwrap().commit, own);
+    let next = commit_file(&link, &workspace, "src/mul.mjs", "mul 추가");
+    assert_eq!(link.foreign_unpushed("origin", &[own.clone()]).unwrap(), 1, "기록에 없는 새 커밋은 센다");
+    assert_eq!(link.push_result("origin", &[own, next.clone()]).unwrap().commit, next);
+    assert_eq!(git(&origin, &["rev-parse", &link.branch]), next);
+}
+
+/// 실행 기록의 `repo.committed` 에서 하네스가 만든 커밋을 읽는다.
+#[test]
+fn harness_commits_come_from_the_run_record() {
+    let event = |seq: u64, body: EventBody| RunEvent { seq, ts: 0, run_id: "r".into(), body };
+    let committed = |commit: &str| EventBody::RepoCommitted { branch: "nexus/1".into(), commit: commit.into(), files: 1, message: "m".into(), secrets: 0, by: None };
+    let events = [
+        event(1, committed("aaa")),
+        event(2, EventBody::RepoPushed { remote: "origin".into(), branch: "nexus/1".into(), commit: "bbb".into(), by: None }),
+        event(3, committed("ccc")),
+    ];
+    assert_eq!(repo::harness_commits(&events), ["aaa", "ccc"]);
+    assert!(repo::harness_commits(&[]).is_empty());
 }
 
 #[test]
 fn unpushed_tracks_the_remote() {
     let (source, _origin, link, workspace) = linked("unpushed");
     assert!(!link.unpushed("origin").unwrap(), "커밋한 것이 없으면 올릴 것도 없다");
-    commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+    let first = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
     assert!(link.unpushed("origin").unwrap(), "origin 에 결과 브랜치가 아직 없다");
-    link.push_result("origin").unwrap();
+    link.push_result("origin", &[first.clone()]).unwrap();
     assert!(!link.unpushed("origin").unwrap());
     assert_eq!(git(&source, &["rev-parse", &format!("refs/remotes/origin/{}", link.branch)]), git(&source, &["rev-parse", &link.branch]));
-    commit_file(&link, &workspace, "src/mul.mjs", "mul 추가");
+    let second = commit_file(&link, &workspace, "src/mul.mjs", "mul 추가");
     assert!(link.unpushed("origin").unwrap());
-    link.push_result("origin").unwrap();
+    link.push_result("origin", &[first, second]).unwrap();
     assert!(!link.unpushed("origin").unwrap());
     assert!(link.unpushed("-x").is_err());
 }
@@ -413,15 +476,15 @@ fn push_to_a_missing_remote_fails_fast_and_keeps_the_commit() {
     let (source, _origin, link, workspace) = linked("push-missing");
     let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
 
-    let err = link.push_result("nope").unwrap_err().to_string();
+    let err = link.push_result("nope", &[commit.clone()]).unwrap_err().to_string();
     assert!(err.contains("nope"), "{err}");
 
     git(&source, &["remote", "add", "far", "https://127.0.0.1:1/x.git"]);
     git(&source, &["remote", "add", "far-auth", "https://user:tok-secret@127.0.0.1:1/x.git"]);
     let started = std::time::Instant::now();
-    let err = link.push_result("far").unwrap_err().to_string();
+    let err = link.push_result("far", &[commit.clone()]).unwrap_err().to_string();
     assert!(err.contains("far"), "{err}");
-    let err = link.push_result("far-auth").unwrap_err().to_string();
+    let err = link.push_result("far-auth", &[commit.clone()]).unwrap_err().to_string();
     assert!(!err.contains("tok-secret"), "오류에 자격 증명을 싣지 않는다: {err}");
     assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
 
@@ -433,11 +496,11 @@ fn push_to_a_missing_remote_fails_fast_and_keeps_the_commit() {
 #[test]
 fn push_failure_does_not_show_the_remote_address() {
     let (source, _origin, link, workspace) = linked("push-hidden");
-    commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+    let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
     let gone = temp("push-hidden-gone").join("missing-origin");
     let gone_url = gone.to_string_lossy().replace('\\', "/");
     git(&source, &["remote", "set-url", "origin", &gone_url]);
-    let err = link.push_result("origin").unwrap_err().to_string();
+    let err = link.push_result("origin", &[commit]).unwrap_err().to_string();
     assert!(err.contains("origin") && err.contains("올리지 못했습니다"), "{err}");
     assert!(!err.contains(&gone_url) && !err.contains(&*gone.to_string_lossy()), "주소(이 PC 의 경로)를 싣지 않는다: {err}");
     assert!(!err.contains("missing-origin"), "{err}");
@@ -451,7 +514,7 @@ fn push_goes_to_the_push_url_and_never_runs_ext_remotes() {
     let mirror = temp("push-url-mirror");
     git(&mirror, &["init", "-q", "--bare"]);
     git(&source, &["remote", "set-url", "--push", "origin", &mirror.to_string_lossy().replace('\\', "/")]);
-    link.push_result("origin").unwrap();
+    link.push_result("origin", &[commit.clone()]).unwrap();
     assert_eq!(git(&mirror, &["rev-parse", &link.branch]), commit);
     assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)", "refs/heads/nexus"]), "");
 
@@ -459,7 +522,7 @@ fn push_goes_to_the_push_url_and_never_runs_ext_remotes() {
     let marker = source.join("ext-ran");
     let marker_path = marker.to_string_lossy().replace('\\', "/");
     git(&source, &["remote", "add", "ext", &format!("ext::sh -c touch% {marker_path}")]);
-    assert!(link.push_result("ext").is_err());
+    assert!(link.push_result("ext", &[commit.clone()]).is_err());
     assert!(!marker.exists(), "ext 원격의 명령을 실행하면 안 된다");
 
     // 비교 주소는 올리는 주소로 만들고 자격 증명을 싣지 않는다.
@@ -490,7 +553,7 @@ fn push_that_hangs_is_stopped_at_the_limit() {
     git(&source, &["update-ref", "refs/remotes/slow/main", "main"]);
 
     let started = std::time::Instant::now();
-    let err = link.push_result_within("slow", std::time::Duration::from_secs(2)).unwrap_err().to_string();
+    let err = link.push_result_within("slow", &[commit.clone()], std::time::Duration::from_secs(2)).unwrap_err().to_string();
     let took = started.elapsed();
     assert!(err.contains("시간 제한"), "{err}");
     assert!(!err.contains("hang-secret"), "{err}");

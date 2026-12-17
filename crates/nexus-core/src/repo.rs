@@ -676,6 +676,19 @@ pub fn attach(source: &Path, run_dir: &Path, run_id: &str) -> Result<RepoLink> {
     Ok(RepoLink { source: top, base, base_branch, branch: format!("nexus/{run_id}"), dirty, hooks_off, admin: Ok(admin) })
 }
 
+/// 하네스가 이 실행에서 만든 커밋: 실행 기록에 남은 `repo.committed` 의 커밋 번호. 결과 브랜치를 올릴 때
+/// (`RepoLink::push_result`) 이 밖의 커밋이 함께 올라가지 않게 하는 근거다. 되돌리기와 상관없이 기록 전체를 본다
+/// (체크포인트 되돌리기는 커밋을 건드리지 않는다).
+pub fn harness_commits(events: &[crate::model::RunEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match &event.body {
+            crate::model::EventBody::RepoCommitted { commit, .. } => Some(commit.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// 저장소를 연결한 실행의 하네스 설정에 반드시 있어야 하는 규칙을 더한다.
 /// `.git` 은 읽기·쓰기 모두 막고, 커밋·브랜치를 바꾸는 git 명령을 차단 목록에 넣는다.
 pub fn harden(config: &mut HarnessConfig) {
@@ -1232,22 +1245,72 @@ impl RepoLink {
         Ok(())
     }
 
+    /// 결과 브랜치 `tip` 에서 `remote` 에 아직 없는 커밋 가운데 하네스가 이 실행에서 만든 것(`harness_commits`)이
+    /// 아닌 것의 수. 네트워크에 닿지 않고 원격 추적 브랜치(`refs/remotes/<remote>/*`)와 비교한다. 커밋의 작성자나
+    /// 메시지는 보지 않는다(누구나 같게 적을 수 있다).
+    fn foreign_in(&self, remote: &str, tip: &str, harness_commits: &[String]) -> Result<usize> {
+        let mut cmd = self.source_git();
+        cmd.args(["rev-list", tip, "--not"]).arg(format!("--remotes={remote}"));
+        let listed = output(cmd).context("결과 브랜치의 커밋을 세지 못했습니다")?;
+        Ok(listed.split_whitespace().filter(|commit| !harness_commits.iter().any(|own| own == commit)).count())
+    }
+
+    /// 결과 브랜치에서 `remote` 로 올라갈 커밋 가운데 하네스가 이 실행에서 커밋하지 않은 것의 수.
+    /// 결과 브랜치에 커밋한 것이 없으면 0.
+    pub fn foreign_unpushed(&self, remote: &str, harness_commits: &[String]) -> Result<usize> {
+        check_remote(remote)?;
+        let branch_ref = self.result_ref()?;
+        let Some(tip) = self.source_rev(&branch_ref) else { return Ok(0) };
+        self.foreign_in(remote, &tip, harness_commits)
+    }
+
+    /// 지금 결과 브랜치에서 `remote` 로 올라갈 커밋이 모두 하네스가 이 실행에서 만든 것인지 확인한다(올리기 페이지가
+    /// 커밋하기 전에 본다). 결과 브랜치에 커밋한 것이 없으면 통과다. `push_result` 도 보낼 커밋으로 다시 본다.
+    pub fn check_harness_commits(&self, remote: &str, harness_commits: &[String]) -> Result<()> {
+        check_remote(remote)?;
+        let branch_ref = self.result_ref()?;
+        let Some(tip) = self.source_rev(&branch_ref) else { return Ok(()) };
+        self.check_only_harness_commits(remote, &tip, harness_commits)
+    }
+
+    /// `tip` 에서 `remote` 로 올라갈 커밋이 모두 하네스가 이 실행에서 만든 것이 아니면 올리지 않는다.
+    /// 커밋의 내용과 제목은 싣지 않고 수만 알려 준다.
+    fn check_only_harness_commits(&self, remote: &str, tip: &str, harness_commits: &[String]) -> Result<()> {
+        let count = self.foreign_in(remote, tip, harness_commits)?;
+        if count > 0 {
+            let record = if harness_commits.is_empty() {
+                " 이 실행의 기록에는 하네스가 커밋한 기록이 없습니다(커밋 기록을 남기기 전에 만든 실행일 수 있습니다)."
+            } else {
+                ""
+            };
+            bail!(
+                "결과 브랜치 '{}' 에 원격 저장소 '{remote}' 에 없는 커밋 가운데 하네스가 이 실행에서 커밋하지 않은 것이 {count}개 있어 올리지 않습니다.{record} \
+이 PC 의 운영자에게 결과 브랜치를 이 실행의 커밋으로 되돌려 달라고 하거나, 운영자가 직접 확인하고 올려 달라고 하세요",
+                self.branch
+            );
+        }
+        Ok(())
+    }
+
     /// 결과 브랜치를 `remote` 의 같은 이름 브랜치로 올린다. 사람의 요청으로만 호출한다.
     /// 강제로 덮어쓰지 않고(앞으로만 나아간다), 다른 브랜치나 태그는 보내지 않는다. 60초 안에 끝나지 않으면 멈춘다.
-    /// 시작한 커밋까지의 기록이 `remote` 에 다 있지 않으면(`check_base_pushed`) 올리지 않는다.
+    /// 시작한 커밋까지의 기록이 `remote` 에 다 있지 않거나(`check_base_pushed`), 올라갈 커밋 가운데 하네스가 이 실행에서
+    /// 만든 커밋(`harness_commits`: 실행 기록의 `repo.committed`, [`harness_commits`])이 아닌 것이 있으면 올리지 않는다.
     /// 실패해도 커밋은 결과 브랜치에 그대로 남는다.
-    pub fn push_result(&self, remote: &str) -> Result<Pushed> {
-        self.push_result_within(remote, PUSH_LIMIT)
+    pub fn push_result(&self, remote: &str, harness_commits: &[String]) -> Result<Pushed> {
+        self.push_result_within(remote, harness_commits, PUSH_LIMIT)
     }
 
     /// `push_result` 의 시간 제한을 정해 부른다. 시간 제한을 시험하는 데만 쓴다.
     #[doc(hidden)]
-    pub fn push_result_within(&self, remote: &str, limit: Duration) -> Result<Pushed> {
+    pub fn push_result_within(&self, remote: &str, harness_commits: &[String], limit: Duration) -> Result<Pushed> {
         check_remote(remote)?;
         let branch_ref = self.result_ref()?;
         let url = self.push_url(remote)?;
         let commit = self.source_rev(&branch_ref).ok_or_else(|| anyhow!("아직 결과 브랜치 '{}' 에 커밋한 것이 없습니다", self.branch))?;
         self.check_base_pushed(remote)?;
+        // 확인하는 것은 보낼 커밋(`commit`) 그대로다.
+        self.check_only_harness_commits(remote, &commit, harness_commits)?;
 
         let mut cmd = self.source_git();
         // 자격 증명을 묻는 창이나 프롬프트를 띄우지 않는다. 자격 증명이 없으면 기다리지 않고 실패한다.

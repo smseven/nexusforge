@@ -10,6 +10,8 @@
 //!
 //! 실행이 시작된 커밋까지의 기록에 그 remote 에 아직 없는 커밋(소유자가 올리지 않은 커밋)이 있으면, 결과 브랜치와
 //! 함께 올라가므로 페이지는 그 수만 알리고 버튼을 두지 않으며, 두 POST 도 커밋·push 하기 전에 거절한다.
+//! 결과 브랜치에서 올라갈 커밋 가운데 하네스가 이 실행에서 커밋하지 않은 것(실행 기록의 `repo.committed` 에 없는 것,
+//! 예를 들어 소유자가 결과 브랜치에 손으로 병합한 커밋)이 있을 때도 같다.
 
 use std::sync::Arc;
 
@@ -56,11 +58,17 @@ fn path_of(run: &Run) -> String {
     format!("/publish/{}", run.id)
 }
 
-/// 시작한 커밋까지의 기록이 remote 에 다 있는지 확인한다(`RepoLink::check_base_pushed`). 아니면 409 페이지.
+/// 하네스가 이 실행에서 만든 커밋(실행 기록의 `repo.committed`). 커밋 작성자나 메시지로 가리지 않는다.
+fn own_commits(run: &Run) -> Vec<String> {
+    nexus_core::repo::harness_commits(&run.events())
+}
+
+/// 시작한 커밋까지의 기록이 remote 에 다 있고(`RepoLink::check_base_pushed`), 결과 브랜치에서 올라갈 커밋이 모두
+/// 하네스가 이 실행에서 만든 것인지(`RepoLink::check_harness_commits`) 확인한다. 아니면 409 페이지.
 async fn base_pushed(pages: &Pages, run: &Run, link: &RepoLink, remote: &str) -> Result<(), Response> {
     let checked = {
-        let (link, remote) = (link.clone(), remote.to_string());
-        tokio::task::spawn_blocking(move || link.check_base_pushed(&remote)).await
+        let (link, remote, own) = (link.clone(), remote.to_string(), own_commits(run));
+        tokio::task::spawn_blocking(move || link.check_base_pushed(&remote).and_then(|()| link.check_harness_commits(&remote, &own))).await
     };
     let text = match checked {
         Ok(Ok(())) => return Ok(()),
@@ -186,7 +194,9 @@ pub(super) async fn push(
 
 /// 결과 브랜치를 올린다. 되면 `repo.pushed` 를 남기고 페이지로 돌아가고, 안 되면 이유와 "다시 올리기"를 보여 준다.
 async fn push_and_show(pages: &Pages, run: &Arc<Run>, session: &Session, link: RepoLink, remote: String) -> Response {
-    let pushed = tokio::task::spawn_blocking(move || link.push_result(&remote)).await;
+    // 방금 남긴 커밋 기록(`repo.committed`)까지 읽는다.
+    let own = own_commits(run);
+    let pushed = tokio::task::spawn_blocking(move || link.push_result(&remote, &own)).await;
     let reason = match pushed {
         Ok(Ok(pushed)) => {
             run.emit(EventBody::RepoPushed {
@@ -270,16 +280,18 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session, failure: Optio
     let gathered = {
         let workspace = run.workspace();
         let remote = remote.clone();
+        let own = own_commits(run);
         tokio::task::spawn_blocking(move || {
             let changes = link.changes(&workspace);
             let unpushed = remote.as_deref().map(|remote| link.unpushed(remote));
             let compare = remote.as_deref().and_then(|remote| link.compare_url_for(remote));
             let base = remote.as_deref().map(|remote| link.base_unpushed(remote));
-            (changes, unpushed, compare, base)
+            let foreign = remote.as_deref().map(|remote| link.foreign_unpushed(remote, &own));
+            (changes, unpushed, compare, base, foreign)
         })
         .await
     };
-    let (changes, unpushed, compare, base) = match gathered {
+    let (changes, unpushed, compare, base, foreign) = match gathered {
         Ok(gathered) => gathered,
         Err(e) => {
             eprintln!("올리기 페이지: 실행 {} 의 변경 내역을 읽지 못했습니다: {e}", run.id);
@@ -303,6 +315,25 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session, failure: Optio
             can_act = false;
             eprintln!("올리기 페이지: 실행 {} 의 시작 커밋을 확인하지 못했습니다: {e:#}", run.id);
             out.push("<p>시작한 커밋을 확인하지 못해 지금은 올릴 수 없습니다. 이 PC 의 운영자에게 알려 주세요.</p>".into());
+        }
+    }
+
+    // 결과 브랜치에 하네스가 이 실행에서 커밋하지 않은 커밋이 있으면 수만 알리고 버튼을 두지 않는다(그 커밋의 내용은 보이지 않는다).
+    match foreign {
+        Some(Ok(0)) | None => {}
+        Some(Ok(count)) => {
+            can_act = false;
+            out.push(format!(
+                "<div class=\"error\"><p>결과 브랜치에 원격 저장소 <code>{}</code> 에 없는 커밋 가운데 하네스가 이 실행에서 커밋하지 않은 것이 {count}개 있습니다. \
+함께 올라가게 되므로 이 페이지에서 커밋하거나 올릴 수 없습니다. 이 PC 의 운영자에게 결과 브랜치를 이 실행의 커밋으로 되돌려 달라고 하거나, \
+운영자가 직접 확인하고 올려 달라고 하세요.</p></div>",
+                clean(remote.as_deref().unwrap_or_default())
+            ));
+        }
+        Some(Err(e)) => {
+            can_act = false;
+            eprintln!("올리기 페이지: 실행 {} 의 결과 브랜치 커밋을 확인하지 못했습니다: {e:#}", run.id);
+            out.push("<p>결과 브랜치의 커밋을 확인하지 못해 지금은 올릴 수 없습니다. 이 PC 의 운영자에게 알려 주세요.</p>".into());
         }
     }
 

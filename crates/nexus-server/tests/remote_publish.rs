@@ -242,6 +242,60 @@ async fn owner_commits_not_on_the_remote_block_publishing() {
     app.built.control.shutdown().await;
 }
 
+/// 소유자가 결과 브랜치에 손으로 얹은 커밋(하네스가 이 실행에서 커밋하지 않은 것)이 있으면, 같은 작성자로 적혀 있어도
+/// 페이지는 수만 알리고 버튼을 두지 않으며, 두 POST 도 커밋·push 하기 전에 거절한다.
+#[tokio::test]
+async fn commits_the_harness_did_not_make_block_publishing() {
+    let (app, repos) = publish_app("foreign", true);
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = stopped_run(&app, &kim).await;
+    let public = app.public();
+    let branch = format!("nexus/{id}");
+    let page = open_publish(&mut browser, &app, &id).await;
+    let done = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "기능 추가")]).await;
+    assert_eq!(done.location(), publish_path(&id));
+    let own = git_out(&repos.source, &["rev-parse", &branch]);
+
+    // 소유자가 결과 브랜치 위에 팀원과 같은 작성자로 커밋을 얹는다.
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repos.source)
+        .args(["commit-tree", &format!("{own}^{{tree}}"), "-p", &own, "-m", "owner private plan"])
+        .env("GIT_AUTHOR_NAME", "이름-kim")
+        .env("GIT_AUTHOR_EMAIL", "kim@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let foreign = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    git(&repos.source, &["update-ref", &format!("refs/heads/{branch}"), &foreign]);
+    std::fs::write(workspace(&app, &id).join("more.mjs"), "export const more = 2;\n").unwrap();
+
+    let page = open_publish(&mut browser, &app, &id).await;
+    assert!(page.body.contains("하네스가 이 실행에서 커밋하지 않은 것이 1개"), "{}", page.body);
+    assert!(!page.body.contains("owner private plan") && !page.body.contains(&foreign), "{}", page.body);
+    assert!(!page.body.contains("커밋하고 올리기</button>") && !page.body.contains("다시 올리기</button>"), "{}", page.body);
+    assert_no_local_paths(&app, &page.body);
+
+    let account = browser.get(&public, "/account").await;
+    let tree = git_out(&workspace(&app, &id), &["write-tree"]);
+    let refused = browser.submit(&public, &publish_path(&id), &account.body, &[("tree", &tree), ("message", "올려 줘")]).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(refused.body.contains("1개") && !refused.body.contains("owner private plan"), "{}", refused.body);
+    let again = browser.submit(&public, &format!("{}/push", publish_path(&id)), &account.body, &[]).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(git_out(&repos.origin, &["rev-parse", &branch]), own, "origin 의 결과 브랜치가 바뀌면 안 된다");
+    assert_eq!(events_of(&app, &id, "repo.committed").len(), 1);
+    assert_eq!(events_of(&app, &id, "repo.pushed").len(), 1);
+
+    // 소유자가 결과 브랜치를 이 실행의 커밋으로 되돌리면 다시 커밋하고 올릴 수 있다.
+    git(&repos.source, &["update-ref", &format!("refs/heads/{branch}"), &own]);
+    let page = open_publish(&mut browser, &app, &id).await;
+    let done = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "더 추가")]).await;
+    assert_eq!(done.location(), publish_path(&id));
+    assert_eq!(git_out(&repos.origin, &["log", "--format=%s", &branch]).lines().take(2).collect::<Vec<_>>(), ["더 추가", "기능 추가"]);
+    app.built.control.shutdown().await;
+}
+
 #[tokio::test]
 async fn project_without_push_remote_cannot_publish() {
     let (app, repos) = publish_app("no-remote", false);
