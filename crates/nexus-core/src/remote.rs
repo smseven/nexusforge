@@ -31,6 +31,10 @@ pub struct RemoteConfig {
     /// 원격으로 시작해 진행 중인 실행(대화 포함)의 최대 수
     #[serde(default = "default_max_active_runs")]
     pub max_active_runs: usize,
+    /// 계정 하나가 원격으로 시작해 지우지 않고 남겨 둔 실행(대화 포함)의 최대 수. 닿으면 그 계정의 새 실행 시작을
+    /// 거절한다. 이미 있는 실행을 이어 가는 것은 막지 않는다. 소유자가 Studio 에서 지난 실행을 지우면 자리가 난다.
+    #[serde(default = "default_max_stored_runs")]
+    pub max_stored_runs: usize,
     /// 하네스가 호스트에서 명령을 실행하는(`runtime = "host"`) 실행을 원격으로 시작·지시·재작업할 수 있는지.
     /// 기본은 false 다. 호스트 실행이면 원격 팀원의 지시가 이 PC 에서 그대로 실행된다.
     #[serde(default)]
@@ -64,6 +68,10 @@ fn default_bind() -> String {
 
 fn default_max_active_runs() -> usize {
     3
+}
+
+fn default_max_stored_runs() -> usize {
+    50
 }
 
 /// `<root>/remote.toml` 을 읽고 검사한다. 파일이 없으면 None.
@@ -166,6 +174,7 @@ port = 4788
 bind = "127.0.0.1"          # 프록시가 다른 기기에 있으면 그 인터페이스 주소
 trusted_proxy = true        # true 일 때만 X-Forwarded-For 의 마지막 값을 접속 주소로 본다
 max_active_runs = 3         # 원격으로 시작해 진행 중인 실행(대화 포함)의 최대 수
+max_stored_runs = 20        # 계정 하나가 원격으로 시작해 지우지 않은 실행의 최대 수
 
 [[project]]
 id = "shop-api"
@@ -180,6 +189,7 @@ push_remote = "origin"      # 결과 브랜치를 올릴 git remote 이름. 없�
         assert!(config.enabled && config.trusted_proxy);
         assert_eq!(config.public_url, "https://forge.example.com");
         assert_eq!((config.port, config.bind.as_str(), config.max_active_runs), (4788, "127.0.0.1", 3));
+        assert_eq!(config.max_stored_runs, 20);
         assert_eq!(
             config.projects,
             [Project {
@@ -196,6 +206,7 @@ push_remote = "origin"      # 결과 브랜치를 올릴 git remote 이름. 없�
         let config = load(&dir).unwrap().unwrap();
         assert!(!config.enabled && !config.trusted_proxy);
         assert_eq!((config.port, config.bind.as_str(), config.max_active_runs), (4788, "127.0.0.1", 3));
+        assert_eq!(config.max_stored_runs, 50);
         assert_eq!(config.projects[0].preset, None);
         assert_eq!(config.projects[0].push_remote, None);
         assert_eq!(projects(&dir).unwrap().len(), 1);

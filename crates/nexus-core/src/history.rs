@@ -49,9 +49,21 @@ struct Requester {
     requested_by: Option<Actor>,
 }
 
-fn requester(run_dir: &Path) -> Option<Actor> {
+/// 실행을 원격으로 요청한 계정. 로컬에서 시작했거나 스냅샷을 읽을 수 없으면 없다.
+pub fn requester(run_dir: &Path) -> Option<Actor> {
     let text = std::fs::read_to_string(run_dir.join(crate::snapshot::FILE)).ok()?;
     serde_json::from_str::<Requester>(&text).ok()?.requested_by
+}
+
+/// 데이터 폴더에 남아 있는(지우지 않은) 실행 가운데 계정 `account_id` 가 원격으로 시작한 것의 수.
+/// 실행 기록 폴더마다 스냅샷(`run.json`)의 요청자만 읽는다.
+pub fn count_requested_by(data_root: &Path, account_id: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(data_root.join("runs")) else { return 0 };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| requester(&entry.path()).is_some_and(|actor| actor.account_id == account_id))
+        .count()
 }
 
 /// 실행을 고정했다는 표시 파일(실행 기록 폴더 안)

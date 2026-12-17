@@ -121,6 +121,21 @@ pub(super) fn within_limit(state: &Shared, remote: &Remote) -> Result<(), String
     Ok(())
 }
 
+/// 호출한 계정이 원격으로 시작해 지우지 않은 실행이 상한에 닿았으면 새 실행을 거절한다. 실행 기록 폴더를 세므로
+/// 서버를 다시 시작해도 같다. `remote.starting` 을 쥔 채 불러, 센 뒤 시작하기까지 다른 시작이 끼어들지 않게 한다
+/// (실행은 `run.json` 을 남긴 뒤에야 시작된 것으로 돌아오므로, 다음 차례는 그것까지 센다).
+fn within_stored_limit(state: &Shared, remote: &Remote, who: &Identity) -> Result<(), String> {
+    let max = remote.config.max_stored_runs;
+    let stored = nexus_core::history::count_requested_by(&state.cfg.data, &who.account_id);
+    if stored >= max {
+        return Err(format!(
+            "이 계정이 원격으로 시작해 남아 있는 실행이 {stored}개로 상한({max}개, remote.toml 의 max_stored_runs)에 닿아 새 실행을 시작하지 않습니다. \
+이 PC 의 운영자가 Studio 의 지난 실행 목록에서 오래된 실행을 지우면 다시 시작할 수 있습니다. 이미 있는 실행에는 계속 지시할 수 있습니다."
+        ));
+    }
+    Ok(())
+}
+
 /// 호출한 사람이 시작한 원격 실행. 다른 사람의 실행이면 거절한다.
 fn owned(state: &Shared, id: &str, who: &Identity) -> Result<Arc<Run>, String> {
     let (run, by) = remote_run(state, id).map_err(|e| e.text())?;
@@ -141,6 +156,7 @@ pub(crate) async fn start_sop(state: &Shared, who: &Identity, request: SopReques
     host_runtime_allowed(state, &harness)?;
     let _one_at_a_time = remote.starting.lock().await;
     within_limit(state, remote)?;
+    within_stored_limit(state, remote, who)?;
     let run = begin_sop(state, SopStart {
         sop_id: request.sop_id,
         goal: request.goal,
@@ -164,8 +180,10 @@ pub(crate) async fn start_chat(state: &Shared, who: &Identity, request: ChatRequ
     let (repo_path, harness, harness_name) = workplace(state, request.project.as_deref())?;
     let harness = resolved_harness(state, harness)?;
     host_runtime_allowed(state, &harness)?;
-    // 지시를 기다리는 대화는 세지 않으므로 시작은 상한과 상관없다. 시작과 지시가 섞이지 않게 차례만 지킨다.
+    // 지시를 기다리는 대화는 진행 중으로 세지 않으므로 시작은 `max_active_runs` 와 상관없다. 남겨 둔 실행의 상한
+    // (`max_stored_runs`)만 본다. 시작과 지시가 섞이지 않게 차례를 지킨다.
     let _one_at_a_time = remote.starting.lock().await;
+    within_stored_limit(state, remote, who)?;
     let session = begin_chat(state, ChatStart {
         engine: request.engine,
         model: request.model,

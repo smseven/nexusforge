@@ -33,7 +33,7 @@ pub struct Remote {
     /// 공개 라우터를 열 주소(`bind`, `port`)
     pub addr: SocketAddr,
     /// 원격 실행의 시작과 지시를 하나씩 받는다. 진행 중인 수를 센 뒤 시작하기까지 다른 요청이 끼어들어
-    /// `max_active_runs` 를 넘기지 않게 한다.
+    /// `max_active_runs` 와 계정별 `max_stored_runs` 를 넘기지 않게 한다.
     starting: tokio::sync::Mutex<()>,
 }
 

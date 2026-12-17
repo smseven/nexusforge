@@ -678,6 +678,44 @@ async fn max_active_runs_refuses_the_fourth() {
     app.built.control.shutdown().await;
 }
 
+/// 계정마다 원격으로 시작해 지우지 않은 실행 수에 상한(`max_stored_runs`)이 있다. 닿으면 그 계정의 `start_chat` 과
+/// `start_sop` 을 거절하고, 다른 계정과 이미 있는 실행의 지시는 막지 않는다. 소유자가 실행을 지우면 다시 시작할 수 있다.
+#[tokio::test]
+async fn max_stored_runs_refuses_new_runs_per_account() {
+    let app = app_with("stored-limit", Some(&format!("{}max_stored_runs = 2\n", remote_toml())));
+    add_echo_engine(&app);
+    let kim = token_for(&app, "kim", "member").await;
+    let lee = token_for(&app, "lee", "member").await;
+    let first = start_remote_chat(&app, &kim).await;
+    let second = start_remote_chat(&app, &kim).await;
+    // 로컬에서 시작한 실행은 세지 않는다.
+    start_local_run(&app).await;
+
+    let before = run_count(&app);
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "start_chat", serde_json::json!({ "engine": "echo" })).await);
+    assert!(error && text.contains("max_stored_runs") && text.contains("2개") && text.contains("Studio"), "{text}");
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "start_sop", sop_args("세 번째")).await);
+    assert!(error && text.contains("max_stored_runs"), "{text}");
+    assert_eq!(run_count(&app), before, "거절하면 실행을 만들지 않는다");
+
+    // 다른 계정은 시작할 수 있고, 이미 있는 실행에는 지시할 수 있다.
+    start_remote_chat(&app, &lee).await;
+    let (text, _) = tool_text(&mcp_call(&app, &kim, "send_message", serde_json::json!({ "run_id": first, "text": "해 줘", "wait_seconds": 0 })).await);
+    assert!(!text.contains("max_stored_runs"), "{text}");
+    assert!(audit_of(&app, &first).iter().any(|e| e["type"] == "chat.user"), "지시가 기록되지 않았다");
+
+    // 소유자가 Studio 에서 실행을 지우면 자리가 난다.
+    let request = Request::post(format!("/api/runs/{second}/delete"))
+        .header("host", LOCAL_HOST)
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let reply = send_request(&app.built.local, request).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    start_remote_chat(&app, &kim).await;
+    app.built.control.shutdown().await;
+}
+
 #[tokio::test]
 async fn too_long_goal_is_refused_like_the_local_api() {
     let app = remote_app("run-long");
