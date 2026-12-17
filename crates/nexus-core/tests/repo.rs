@@ -366,6 +366,33 @@ fn push_again_after_more_commits_fast_forwards() {
 }
 
 #[test]
+fn push_refuses_when_the_owner_has_unpushed_commits_under_the_base() {
+    let source = source_repo("ahead");
+    let origin = temp("ahead-origin");
+    git(&origin, &["init", "-q", "--bare"]);
+    git(&source, &["remote", "add", "origin", &origin.to_string_lossy().replace('\\', "/")]);
+    git(&source, &["push", "-q", "--no-verify", "origin", "main"]);
+    // 소유자가 아직 올리지 않은 커밋 위에서 실행을 시작한다.
+    git(&source, &["commit", "-q", "--allow-empty", "--no-verify", "-m", "owner secret plan"]);
+    let run_dir = temp("ahead-run");
+    let link = repo::attach(&source, &run_dir, RUN_ID).unwrap();
+    let workspace = run_dir.join("workspace");
+    assert_eq!(link.base_unpushed("origin").unwrap(), 1);
+    let commit = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+
+    let err = link.push_result("origin").unwrap_err().to_string();
+    assert!(err.contains("1개") && err.contains("origin"), "{err}");
+    assert!(!err.contains("owner secret plan"), "소유자의 커밋 제목을 싣지 않는다: {err}");
+    assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "origin 에 새 참조가 생기면 안 된다");
+    assert_eq!(git(&source, &["rev-parse", &link.branch]), commit, "커밋은 결과 브랜치에 남는다");
+
+    // 소유자가 먼저 올리면 올릴 수 있다.
+    git(&source, &["push", "-q", "--no-verify", "origin", "main"]);
+    assert_eq!(link.base_unpushed("origin").unwrap(), 0);
+    assert_eq!(link.push_result("origin").unwrap().commit, commit);
+}
+
+#[test]
 fn unpushed_tracks_the_remote() {
     let (source, _origin, link, workspace) = linked("unpushed");
     assert!(!link.unpushed("origin").unwrap(), "커밋한 것이 없으면 올릴 것도 없다");
@@ -459,6 +486,8 @@ fn push_that_hangs_is_stopped_at_the_limit() {
         }
     });
     git(&source, &["remote", "add", "slow", &format!("http://user:hang-secret@127.0.0.1:{port}/x.git")]);
+    // 시작한 커밋은 이미 그 remote 에 있다고 적어 둔다(가져온 적이 있는 remote). 그래야 push 까지 간다.
+    git(&source, &["update-ref", "refs/remotes/slow/main", "main"]);
 
     let started = std::time::Instant::now();
     let err = link.push_result_within("slow", std::time::Duration::from_secs(2)).unwrap_err().to_string();

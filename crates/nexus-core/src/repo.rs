@@ -9,7 +9,14 @@
 //!
 //! 여기서 실행하는 git 은 하네스 자신의 동작이다. 인자는 모두 고정돼 있고 셸을 거치지 않으며,
 //! 에이전트가 고친 스크립트가 호스트에서 실행되지 않도록 저장소의 git 훅을 끈다.
+//!
+//! 작업 폴더는 에이전트가 컨테이너 안에서 마음대로 바꿀 수 있다. 그래서 작업 폴더에서 저장소를 찾지 않는다
+//! (작업 폴더의 `.git` 을 에이전트가 만든 저장소로 바꾸면 그 설정의 필터가 호스트에서 실행된다).
+//! 연결할 때 worktree 관리 폴더(`<원본>/.git/worktrees/<이름>`)를 실행 기록 폴더에 고정하고, 작업 폴더를 다루는
+//! git 은 언제나 `--git-dir=<관리 폴더> --work-tree=<작업 폴더>` 로 부른다. 작업 폴더 안의 다른 저장소(gitlink,
+//! 에이전트가 만든 저장소)는 스테이징하지 않아, git 이 그 저장소의 설정으로 하위 git 을 띄우지 않는다.
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -61,7 +68,35 @@ pub struct RepoLink {
     /// 비어 있는 폴더. git 의 훅 경로로 지정해 저장소의 훅을 끈다.
     #[serde(skip)]
     hooks_off: PathBuf,
+    /// 이 실행의 worktree 관리 폴더. 찾지 못했으면 그 이유. 작업 폴더를 다루는 git 은 이 폴더로만 부른다.
+    #[serde(skip)]
+    admin: Result<PathBuf, String>,
 }
+
+/// 실행 기록 폴더에 worktree 관리 폴더의 경로를 남기는 파일. 작업 폴더 밖이라 에이전트가 바꿀 수 없다.
+pub const ADMIN_FILE: &str = "worktree-admin";
+
+/// 하네스의 git 이 물려받지 않는 환경 변수. 저장소·작업 트리·인덱스·설정을 다른 곳으로 돌릴 수 있다.
+const GIT_ENV_CLEARED: [&str; 18] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIFF_OPTS",
+    "GIT_PAGER",
+    "GIT_QUARANTINE_PATH",
+    "GIT_SHALLOW_FILE",
+    "GIT_PREFIX",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChangedFile {
@@ -158,19 +193,28 @@ fn check_remote(remote: &str) -> Result<()> {
     Ok(())
 }
 
-/// 주소에 든 `user:password@` 를 지운다. 오류 메시지에 자격 증명이 실리지 않게 한다.
+/// 주소에 든 `user:password@` 와 쿼리(`?...`, 토큰을 싣는 곳)를 지운다. 오류 메시지에 자격 증명이 실리지 않게 한다.
+/// 비밀번호에 `/` 가 들어 있어도 지운다: 주소 조각에서 마지막 `@` 앞이 `/` 없이 이어지거나 첫 `/` 앞에 `:` 가 있으면
+/// 사용자 정보로 본다(경로에 `@` 가 든 드문 주소는 호스트까지 지워질 수 있지만 자격 증명은 남지 않는다).
 fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("://") {
         let (head, tail) = rest.split_at(at + 3);
         out.push_str(head);
-        let end = tail.find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>')).unwrap_or(tail.len());
-        let authority = &tail[..end];
-        match authority.rfind('@') {
-            Some(user_end) => out.push_str(&authority[user_end + 1..]),
-            None => out.push_str(authority),
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>')).unwrap_or(tail.len());
+        let mut url = &tail[..end];
+        if let Some(user_end) = url.rfind('@') {
+            let before = &url[..user_end];
+            let userinfo = match before.find('/') {
+                None => true,
+                Some(slash) => before[..slash].contains(':'),
+            };
+            if userinfo {
+                url = &url[user_end + 1..];
+            }
         }
+        out.push_str(url.split('?').next().unwrap_or_default());
         rest = &tail[end..];
     }
     out.push_str(rest);
@@ -321,9 +365,19 @@ fn scan_added_lines(diff: &str) -> Vec<SecretFinding> {
 /// worktree 스테이징·커밋·변경 조회가 동시에 돌아 `.git/index.lock` 이 부딪히지 않게 직렬화한다.
 static GIT_WORKTREE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// 원본 저장소(`dir`)에서 실행하는 git. 작업 폴더에는 쓰지 않는다(`RepoLink::git`).
 fn git(dir: &Path, hooks_off: Option<&Path>) -> Command {
     let mut c = Command::new("git");
     c.arg("-C").arg(dir);
+    with_options(&mut c, hooks_off);
+    c
+}
+
+/// 모든 git 호출에 붙이는 설정과 환경
+fn with_options(c: &mut Command, hooks_off: Option<&Path>) {
+    for name in GIT_ENV_CLEARED {
+        c.env_remove(name);
+    }
     if let Some(dir) = hooks_off {
         c.arg("-c").arg(format!("core.hooksPath={}", dir.display()));
     }
@@ -340,6 +394,13 @@ fn git(dir: &Path, hooks_off: Option<&Path>) -> Command {
         "diff.external=",
         "-c",
         "core.pager=cat",
+        // 서브모듈 안으로 들어가지 않는다. 하위 git 은 그 저장소의 설정을 읽는다.
+        "-c",
+        "diff.ignoreSubmodules=all",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "status.submoduleSummary=false",
     ]);
     c.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     #[cfg(windows)]
@@ -347,7 +408,69 @@ fn git(dir: &Path, hooks_off: Option<&Path>) -> Command {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    c
+}
+
+/// 원본 저장소의 공용 git 폴더(`.git`). worktree 관리 폴더는 그 아래 `worktrees/` 에 있다.
+fn common_dir(source: &Path) -> Result<PathBuf> {
+    let mut cmd = git(source, None);
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let dir = line(cmd).map_err(|_| anyhow!("원본 저장소를 찾을 수 없습니다: {}", source.display()))?;
+    Ok(PathBuf::from(dir))
+}
+
+/// worktree 관리 폴더가 가리키는 작업 폴더가 `workspace` 인지. 관리 폴더의 `gitdir` 파일만 읽고,
+/// 작업 폴더의 `.git` 은 읽지 않는다(에이전트가 바꿀 수 있다).
+fn admin_points_to(admin: &Path, workspace: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(admin.join("gitdir")) else { return false };
+    let target = PathBuf::from(text.trim());
+    if target.file_name().is_none_or(|name| name != ".git") {
+        return false;
+    }
+    match (target.parent().map(std::fs::canonicalize), std::fs::canonicalize(workspace)) {
+        (Some(Ok(found)), Ok(expected)) => found == expected,
+        _ => false,
+    }
+}
+
+/// `source` 저장소에서 `workspace` 를 작업 폴더로 쓰는 worktree 의 관리 폴더를 찾는다.
+/// `recorded` 가 있으면 그 폴더가 맞는지만 본다. 원본 저장소의 `worktrees/` 아래가 아니거나
+/// 다른 작업 폴더를 가리키면 거절한다. 작업 폴더에서 저장소를 찾는 쪽으로 넘어가지 않는다.
+fn find_admin(source: &Path, workspace: &Path, recorded: Option<&Path>) -> Result<PathBuf> {
+    let not_found = || {
+        anyhow!(
+            "이 실행의 작업 폴더를 원본 저장소({})의 worktree 로 찾을 수 없습니다. 원본 저장소가 옮겨졌거나 worktree 가 정리됐을 수 있습니다. 안전을 위해 git 을 실행하지 않습니다",
+            source.display()
+        )
+    };
+    let worktrees = common_dir(source)?.join("worktrees");
+    let worktrees = std::fs::canonicalize(&worktrees).map_err(|_| not_found())?;
+    let candidates: Vec<PathBuf> = match recorded {
+        Some(path) => vec![path.to_path_buf()],
+        None => std::fs::read_dir(&worktrees).map_err(|_| not_found())?.flatten().map(|e| e.path()).collect(),
+    };
+    for candidate in candidates {
+        let Ok(admin) = std::fs::canonicalize(&candidate) else { continue };
+        if admin.parent() == Some(worktrees.as_path()) && admin.join("commondir").is_file() && admin_points_to(&admin, workspace) {
+            return Ok(without_verbatim(admin));
+        }
+    }
+    Err(not_found())
+}
+
+/// `canonicalize` 가 붙이는 Windows 의 `\\?\` 접두사를 뗀다(드라이브 경로일 때만). git 은 그 꼴을 읽지 못한다.
+fn without_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') && !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// `git` 에 넘길 `<이름>=<경로>` 인자
+fn path_arg(name: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from(name);
+    arg.push(path);
+    arg
 }
 
 /// 명령을 실행하고 표준 출력을 돌려준다. 실패하면 git 이 낸 메시지를 오류로 돌려준다.
@@ -430,11 +553,16 @@ pub fn attach(source: &Path, run_dir: &Path, run_id: &str) -> Result<RepoLink> {
 
     let hooks_off = run_dir.join("git-hooks-off");
     std::fs::create_dir_all(&hooks_off)?;
+    let workspace = run_dir.join("workspace");
     let mut cmd = git(&top_dir, Some(&hooks_off));
-    cmd.args(["worktree", "add", "--detach"]).arg(run_dir.join("workspace")).arg(&base);
+    cmd.args(["worktree", "add", "--detach"]).arg(&workspace).arg(&base);
     output(cmd).context("저장소를 작업 폴더로 꺼내지 못했습니다")?;
 
-    Ok(RepoLink { source: top, base, base_branch, branch: format!("nexus/{run_id}"), dirty, hooks_off })
+    // 방금 만든 worktree 의 관리 폴더를 고정한다. 이 뒤로 작업 폴더를 다루는 git 은 이 폴더로만 부른다.
+    let admin = find_admin(&top_dir, &workspace, None)?;
+    crate::fsutil::write_atomic(&run_dir.join(ADMIN_FILE), admin.to_string_lossy().as_bytes())
+        .context("worktree 관리 폴더를 실행 기록에 남기지 못했습니다")?;
+    Ok(RepoLink { source: top, base, base_branch, branch: format!("nexus/{run_id}"), dirty, hooks_off, admin: Ok(admin) })
 }
 
 /// 저장소를 연결한 실행의 하네스 설정에 반드시 있어야 하는 규칙을 더한다.
@@ -454,21 +582,53 @@ pub fn harden(config: &mut HarnessConfig) {
 impl RepoLink {
     /// 기록(`repo.attached` 이벤트)에 남은 정보로 지난 실행의 저장소 연결을 다시 만든다.
     /// 새로 꺼내지 않는다. 그 실행의 작업 폴더(worktree)가 남아 있어야 쓸 수 있다.
+    /// worktree 관리 폴더는 실행 기록 폴더에 남긴 것(`ADMIN_FILE`)을 쓰고, 그 기록이 없는 예전 실행이면
+    /// 원본 저장소의 `worktrees/*/gitdir` 에서 이 작업 폴더를 가리키는 것을 찾는다. 찾지 못하면 작업 폴더를
+    /// 다루는 동작은 모두 거절한다.
     pub fn restore(source: String, base: String, base_branch: Option<String>, branch: String, dirty: usize, run_dir: &Path) -> Self {
         let hooks_off = run_dir.join("git-hooks-off");
         let _ = std::fs::create_dir_all(&hooks_off);
-        Self { source, base, base_branch, branch, dirty, hooks_off }
+        let recorded = std::fs::read_to_string(run_dir.join(ADMIN_FILE)).ok().map(|text| PathBuf::from(text.trim()));
+        let admin = find_admin(Path::new(&source), &run_dir.join("workspace"), recorded.as_deref()).map_err(|e| e.to_string());
+        Self { source, base, base_branch, branch, dirty, hooks_off, admin }
     }
 
-    fn git(&self, workspace: &Path) -> Command {
-        git(workspace, Some(&self.hooks_off))
+    /// 고정한 worktree 관리 폴더. 지금도 이 작업 폴더를 가리키는지 매번 확인한다.
+    fn admin(&self, workspace: &Path) -> Result<&Path> {
+        let admin = self.admin.as_ref().map_err(|e| anyhow!("{e}"))?;
+        if !admin_points_to(admin, workspace) {
+            bail!("worktree 관리 폴더({})가 더는 이 실행의 작업 폴더를 가리키지 않습니다. 안전을 위해 git 을 실행하지 않습니다", admin.display());
+        }
+        Ok(admin)
     }
 
-    /// 추적하지 않는 폴더 가운데 빌드 캐시로 표시된 폴더(`CACHEDIR.TAG`)의 경로. 끝에 `/` 가 붙는다.
-    /// `.gitignore` 에 없어도 캐시는 작업 결과가 아니므로 파일 목록, 변경, 커밋에서 뺀다.
+    /// 작업 폴더를 다루는 git. 저장소를 작업 폴더에서 찾지 않고 고정한 관리 폴더와 작업 폴더를 직접 준다.
+    fn git(&self, workspace: &Path) -> Result<Command> {
+        let admin = self.admin(workspace)?;
+        let mut c = Command::new("git");
+        // `-C` 는 경로 인자(`.`)의 기준일 뿐이다. `--git-dir` 이 있으면 git 은 저장소를 찾지 않는다.
+        c.arg("-C").arg(workspace).arg(path_arg("--git-dir=", admin)).arg(path_arg("--work-tree=", workspace));
+        with_options(&mut c, Some(&self.hooks_off));
+        Ok(c)
+    }
+
+    /// 인덱스에 있는 gitlink(서브모듈) 경로. 스테이징에서 빼서, git 이 그 안의 저장소로 하위 git 을 띄우지 않게 한다.
+    fn gitlinks(&self, workspace: &Path) -> Result<Vec<String>> {
+        let mut cmd = self.git(workspace)?;
+        cmd.args(["ls-files", "-z", "--stage"]);
+        Ok(output(cmd)?
+            .split('\0')
+            .filter_map(|entry| entry.strip_prefix("160000 "))
+            .filter_map(|rest| rest.split_once('\t').map(|(_, path)| format!("{path}/")))
+            .collect())
+    }
+
+    /// 추적하지 않는 폴더 가운데 빌드 캐시로 표시된 폴더(`CACHEDIR.TAG`)와 저장소(`.git` 이 있는 폴더)의 경로.
+    /// 끝에 `/` 가 붙는다. `.gitignore` 에 없어도 캐시는 작업 결과가 아니므로 파일 목록, 변경, 커밋에서 뺀다.
+    /// 작업 폴더 안의 저장소도 스테이징하지 않는다(gitlink 로 들어가면 git 이 그 저장소의 설정으로 하위 git 을 띄운다).
     /// 추적 중인 파일이 든 폴더는 대상이 아니다(git 이 통째로 추적하지 않는 폴더만 본다).
     fn cache_dirs(&self, workspace: &Path) -> Result<Vec<String>> {
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["ls-files", "-z", "--others", "--exclude-standard", "--directory"]);
         let mut found = Vec::new();
         for entry in output(cmd)?.split('\0').filter(|p| p.ends_with('/')) {
@@ -480,7 +640,7 @@ impl RepoLink {
     /// 작업 폴더의 파일 목록. `.gitignore` 로 무시되는 파일(의존성, 빌드 산출물)과 빌드 캐시 폴더, 링크는 빠진다.
     pub fn files(&self, workspace: &Path) -> Result<Vec<String>> {
         let caches = self.cache_dirs(workspace)?;
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
         let mut files: Vec<String> = output(cmd)?
             .split('\0')
@@ -500,31 +660,32 @@ impl RepoLink {
     /// 작업 폴더의 변경을 모두 스테이징하고 그 내용의 식별자(tree)를 돌려준다. 빌드 캐시 폴더는 넣지 않는다.
     fn stage(&self, workspace: &Path) -> Result<String> {
         let caches = self.cache_dirs(workspace)?;
-        let mut cmd = self.git(workspace);
+        let gitlinks = self.gitlinks(workspace)?;
+        let mut cmd = self.git(workspace)?;
         cmd.args(["add", "-A", "--", "."]);
-        cmd.args(caches.iter().map(|dir| format!(":(exclude,literal){dir}")));
+        cmd.args(caches.iter().chain(&gitlinks).map(|dir| format!(":(exclude,literal){}", dir.trim_end_matches('/'))));
         output(cmd)?;
         if !caches.is_empty() {
             // 표시가 붙기 전에 들어간 것이 있으면 뺀다. 캐시 폴더는 통째로 추적되지 않는 폴더라 추적 중인 파일은 없다.
-            let mut cmd = self.git(workspace);
+            let mut cmd = self.git(workspace)?;
             cmd.args(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"]);
             cmd.args(caches.iter().map(|dir| format!(":(literal){dir}")));
             output(cmd)?;
         }
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.arg("write-tree");
         line(cmd)
     }
 
     fn head(&self, workspace: &Path) -> Result<String> {
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["rev-parse", "HEAD"]);
         line(cmd)
     }
 
     /// 스테이징된 내용과 `against` 커밋의 차이(파일 단위)
     fn changed_since(&self, workspace: &Path, against: &str) -> Result<Vec<ChangedFile>> {
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["diff", "--cached", "--no-renames", "--name-status", "-z", against]);
         let text = output(cmd)?;
         let mut parts = text.split('\0').filter(|p| !p.is_empty());
@@ -557,14 +718,14 @@ impl RepoLink {
 
     /// 두 트리(또는 커밋) 사이의 파일 변경
     fn changed_between(&self, workspace: &Path, from: &str, to: &str) -> Result<usize> {
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["diff", "--no-renames", "--name-only", "-z", from, to]);
         Ok(output(cmd)?.split('\0').filter(|p| !p.is_empty()).count())
     }
 
     /// `from` 에서 `to` 로 새로 들어온 줄의 시크릿 경고
     fn secrets_between(&self, workspace: &Path, from: &str, to: &str) -> Result<Vec<SecretFinding>> {
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U0", from, to]);
         Ok(scan_added_lines(&output(cmd)?))
     }
@@ -572,7 +733,7 @@ impl RepoLink {
     /// 스테이징된 변경(커밋할 내용)에서 새로 들어온 줄의 시크릿 경고.
     /// 에이전트의 쓰기는 가드레일이 스캔하지만, 실행한 명령이 만들어 낸 파일은 여기서 처음 걸러진다.
     fn staged_secrets(&self, workspace: &Path) -> Result<Vec<SecretFinding>> {
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U0", "HEAD"]);
         Ok(scan_added_lines(&output(cmd)?))
     }
@@ -581,25 +742,19 @@ impl RepoLink {
     /// 작업 폴더의 커밋하지 않은 변경은 함께 사라진다. 결과 브랜치와 그 커밋은 원본 저장소에 그대로 남긴다.
     /// 원본 저장소가 없어졌거나 이 작업 폴더를 더는 worktree 로 알지 못하면 아무것도 하지 않는다
     /// (남은 폴더는 부르는 쪽이 지운다).
+    ///
+    /// `git worktree remove` 는 작업 폴더의 `.git` 을 따라가 그 안에서 `git status` 를 띄우므로 쓰지 않는다.
+    /// 고정한 관리 폴더가 이 작업 폴더를 가리키는 것을 확인한 뒤, git 이 하는 그대로 작업 폴더와 관리 폴더를 지운다.
     pub fn detach(&self, workspace: &Path) -> Result<()> {
-        let source = Path::new(&self.source);
-        if !workspace.exists() || !source.is_dir() {
+        if !workspace.exists() {
             return Ok(());
         }
-        let mut cmd = git(source, Some(&self.hooks_off));
-        cmd.args(["worktree", "list", "--porcelain"]);
-        let Ok(listed) = output(cmd) else { return Ok(()) };
-        let Ok(target) = std::fs::canonicalize(workspace) else { return Ok(()) };
-        let registered = listed
-            .lines()
-            .filter_map(|l| l.strip_prefix("worktree "))
-            .any(|path| std::fs::canonicalize(path).is_ok_and(|p| p == target));
-        if !registered {
-            return Ok(());
+        let Ok(admin) = self.admin(workspace) else { return Ok(()) };
+        if admin.join("locked").exists() {
+            bail!("작업 폴더(worktree)가 원본 저장소에서 잠겨 있어 떼어 내지 않았습니다(git worktree unlock 으로 풀 수 있습니다)");
         }
-        let mut cmd = git(source, Some(&self.hooks_off));
-        cmd.args(["worktree", "remove", "--force"]).arg(workspace);
-        output(cmd).context("작업 폴더(worktree)를 원본 저장소에서 떼어 내지 못했습니다")?;
+        std::fs::remove_dir_all(workspace).context("작업 폴더를 지우지 못했습니다")?;
+        std::fs::remove_dir_all(admin).context("작업 폴더(worktree)를 원본 저장소에서 떼어 내지 못했습니다")?;
         Ok(())
     }
 
@@ -610,12 +765,12 @@ impl RepoLink {
             bail!("체크포인트 식별자가 아닙니다");
         }
         let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["rev-parse", "--verify", "-q", &format!("{tree}^{{tree}}")]);
         let full = line(cmd).map_err(|_| anyhow!("이 체크포인트의 내용이 저장소에 더는 없습니다(git 이 오래된 객체를 정리했습니다)"))?;
         // 지금 있는 파일을 모두 인덱스에 올려야, 체크포인트 뒤에 생긴 파일까지 지워진다.
         self.stage(workspace)?;
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["read-tree", "--reset", "-u", &full]);
         output(cmd).context("작업 폴더를 되돌리지 못했습니다")?;
         Ok(())
@@ -628,7 +783,7 @@ impl RepoLink {
         }
         let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.stage(workspace)?;
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", tree, &now]);
         output(cmd)
     }
@@ -649,7 +804,7 @@ impl RepoLink {
         let mut secrets = self.staged_secrets(workspace)?;
         let secrets_total = secrets.len();
         secrets.truncate(SECRET_LIMIT);
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"]);
         let mut diff = output(cmd)?;
         let truncated = diff.len() > DIFF_LIMIT;
@@ -689,18 +844,20 @@ impl RepoLink {
         let before = self.head(workspace)?;
         let secrets = self.secrets_between(workspace, &before, &tree)?;
         if let (Some(first), false) = (secrets.first(), secrets_reviewed) {
+            // 작성자를 따로 적는 커밋은 원격 팀원이 올리기 페이지에서 하는 것이다. 그 사람에게는 Studio 의 변경 탭이 없다.
+            let place = if author.is_some() { "올리기 페이지의 시크릿 경고를" } else { "변경 탭에서" };
             bail!(
-                "커밋할 변경에 시크릿으로 보이는 값이 {}곳 있습니다({}:{} 등). 변경 탭에서 확인하고, 시크릿이 아니면 확인했다고 표시한 뒤 커밋하세요",
+                "커밋할 변경에 시크릿으로 보이는 값이 {}곳 있습니다({}:{} 등). {place} 확인하고, 시크릿이 아니면 확인했다고 표시한 뒤 커밋하세요",
                 secrets.len(),
                 first.path,
                 first.line
             );
         }
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["rev-parse", &format!("{before}^{{tree}}")]);
         let head_tree = line(cmd)?;
         let branch_ref = format!("refs/heads/{}", self.branch);
-        let mut cmd = self.git(workspace);
+        let mut cmd = self.git(workspace)?;
         cmd.args(["rev-parse", "--verify", "-q", &branch_ref]);
         let tip = line(cmd).ok().filter(|t| !t.is_empty());
 
@@ -713,14 +870,14 @@ impl RepoLink {
             before.clone()
         } else {
             // 확인한 트리 그대로 커밋 객체를 만들고, HEAD 가 그대로일 때만 옮긴다.
-            let mut cmd = self.git(workspace);
+            let mut cmd = self.git(workspace)?;
             cmd.args(["commit-tree", &tree, "-p", &before, "-m", message]);
             // commit-tree 는 `--author` 를 받지 않는다. 작성자는 git 이 정한 환경 변수로 값 하나씩 넘긴다.
             if let Some(author) = author {
                 cmd.env("GIT_AUTHOR_NAME", author.name.trim()).env("GIT_AUTHOR_EMAIL", author.email.trim());
             }
             let created = line(cmd).context("커밋하지 못했습니다")?;
-            let mut cmd = self.git(workspace);
+            let mut cmd = self.git(workspace)?;
             cmd.args(["update-ref", "-m", "nexusforge: commit", "HEAD", &created, &before]);
             output(cmd).context("커밋하는 사이에 작업 폴더의 커밋이 바뀌었습니다. 변경 내용을 다시 확인하세요")?;
             created
@@ -729,7 +886,7 @@ impl RepoLink {
         match tip {
             Some(tip) if tip == commit => {}
             Some(tip) => {
-                let mut cmd = self.git(workspace);
+                let mut cmd = self.git(workspace)?;
                 cmd.args(["merge-base", "--is-ancestor", &tip, &commit]);
                 if !succeeds(cmd) {
                     bail!(
@@ -739,7 +896,7 @@ impl RepoLink {
                     );
                 }
                 // 확인한 tip 그대로일 때만 원자적으로 브랜치를 옮긴다(그사이 밖에서 바뀌면 덮어쓰지 않는다).
-                let mut cmd = self.git(workspace);
+                let mut cmd = self.git(workspace)?;
                 cmd.args(["update-ref", "-m", "nexusforge: commit", &branch_ref, &commit, &tip]);
                 output(cmd).with_context(|| {
                     format!("브랜치 '{}' 를 갱신하지 못했습니다. 다른 곳에서 바뀌었거나 체크아웃 중일 수 있습니다", self.branch)
@@ -747,7 +904,7 @@ impl RepoLink {
             }
             None => {
                 let zero = "0000000000000000000000000000000000000000";
-                let mut cmd = self.git(workspace);
+                let mut cmd = self.git(workspace)?;
                 cmd.args(["update-ref", "-m", "nexusforge: commit", &branch_ref, &commit, zero]);
                 output(cmd).with_context(|| format!("브랜치 '{}' 를 만들지 못했습니다", self.branch))?;
             }
@@ -791,8 +948,32 @@ impl RepoLink {
         compare_url(&url, self.base_branch.as_deref()?, &self.branch)
     }
 
+    /// 이 실행이 시작된 커밋(`base`)까지의 기록 가운데 `remote` 에 아직 없는 커밋 수. 네트워크에 닿지 않고
+    /// 원본 저장소의 원격 추적 브랜치(`refs/remotes/<remote>/*`)와 비교한다. 0 이 아니면 결과 브랜치를 올릴 때
+    /// 소유자가 아직 올리지 않은 커밋이 함께 올라간다(누구에게도 보이거나 시크릿 검사를 거치지 않은 채로).
+    pub fn base_unpushed(&self, remote: &str) -> Result<usize> {
+        check_remote(remote)?;
+        let mut cmd = self.source_git();
+        cmd.args(["rev-list", "--count", &self.base, "--not"]).arg(format!("--remotes={remote}"));
+        let count = line(cmd).context("원본 저장소의 커밋을 세지 못했습니다")?;
+        count.parse().map_err(|_| anyhow!("원본 저장소의 커밋 수를 읽지 못했습니다"))
+    }
+
+    /// `base_unpushed` 가 0 이 아니면 올리지 않는다. 소유자의 커밋 제목은 싣지 않고 수만 알려 준다.
+    pub fn check_base_pushed(&self, remote: &str) -> Result<()> {
+        let count = self.base_unpushed(remote)?;
+        if count > 0 {
+            bail!(
+                "이 실행이 시작된 커밋에 원격 저장소 '{remote}' 에 아직 없는 커밋이 {count}개 있어 올리지 않습니다(결과 브랜치와 함께 올라가게 됩니다). \
+이 PC 의 운영자에게 원본 저장소를 먼저 '{remote}' 로 push 하거나 fetch 해 달라고 하세요"
+            );
+        }
+        Ok(())
+    }
+
     /// 결과 브랜치를 `remote` 의 같은 이름 브랜치로 올린다. 사람의 요청으로만 호출한다.
     /// 강제로 덮어쓰지 않고(앞으로만 나아간다), 다른 브랜치나 태그는 보내지 않는다. 60초 안에 끝나지 않으면 멈춘다.
+    /// 시작한 커밋까지의 기록이 `remote` 에 다 있지 않으면(`check_base_pushed`) 올리지 않는다.
     /// 실패해도 커밋은 결과 브랜치에 그대로 남는다.
     pub fn push_result(&self, remote: &str) -> Result<Pushed> {
         self.push_result_within(remote, PUSH_LIMIT)
@@ -805,6 +986,7 @@ impl RepoLink {
         let branch_ref = self.result_ref()?;
         let url = self.push_url(remote)?;
         let commit = self.source_rev(&branch_ref).ok_or_else(|| anyhow!("아직 결과 브랜치 '{}' 에 커밋한 것이 없습니다", self.branch))?;
+        self.check_base_pushed(remote)?;
 
         let mut cmd = self.source_git();
         // 자격 증명을 묻는 창이나 프롬프트를 띄우지 않는다. 자격 증명이 없으면 기다리지 않고 실패한다.
@@ -858,7 +1040,8 @@ impl RepoLink {
 /// `rel`(작업 폴더 기준, `/` 로 끝나는 폴더) 아래에서 빌드 캐시 폴더를 찾는다. 캐시 폴더 안으로는 들어가지 않는다.
 fn find_cache_dirs(workspace: &Path, rel: &str, found: &mut Vec<String>) {
     let dir = workspace.join(rel);
-    if crate::checkpoint::is_cache_dir(&dir) {
+    // `.git` 이 있는 폴더는 저장소다(파일이든 폴더든). 캐시처럼 통째로 뺀다.
+    if crate::checkpoint::is_cache_dir(&dir) || std::fs::symlink_metadata(dir.join(".git")).is_ok() {
         found.push(rel.to_string());
         return;
     }
@@ -945,6 +1128,12 @@ mod tests {
         assert_eq!(redact("fatal: unable to access 'https://user:tok@github.com/o/r.git/': x"), "fatal: unable to access 'https://github.com/o/r.git/': x");
         assert_eq!(redact("http://a@b@host:1/x and ssh://git@h/x"), "http://host:1/x and ssh://h/x");
         assert_eq!(redact("no url here"), "no url here");
+        // 비밀번호에 `/` 가 있어도, 쿼리에 토큰이 있어도 남기지 않는다.
+        assert_eq!(redact("fatal: 'https://user:pa/ss@github.com/o/r.git' x"), "fatal: 'https://github.com/o/r.git' x");
+        assert_eq!(redact("see https://h.example/r.git?access_token=abc123 now"), "see https://h.example/r.git now");
+        assert_eq!(redact("https://u:p@h:8443/x?y=1"), "https://h:8443/x");
+        // 경로의 `@` 는 사용자 정보가 아니다.
+        assert_eq!(redact("https://h.example/o/r@v1"), "https://h.example/o/r@v1");
     }
 
     #[test]
