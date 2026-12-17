@@ -50,8 +50,8 @@ struct Inner {
     token_hits: Mutex<HashMap<String, Vec<u64>>>,
     /// 접속 주소 → 지난 1분 동안 로그인을 시도한 시각.
     login_hits: Mutex<HashMap<String, Vec<u64>>>,
-    /// 브라우저 세션. 메모리에만 둔다.
-    sessions: Sessions,
+    /// 브라우저 세션. 메모리에만 둔다. 관리 함수([`Admin`])도 같은 표를 쥔다.
+    sessions: Arc<Sessions>,
 }
 
 /// bearer 검사를 통과한 호출자. [`Gate::protect`] 가 요청의 extensions 에 넣는다.
@@ -96,7 +96,7 @@ impl Gate {
             oauth,
             token_hits: Mutex::new(HashMap::new()),
             login_hits: Mutex::new(HashMap::new()),
-            sessions: Sessions::default(),
+            sessions: Arc::new(Sessions::default()),
         })))
     }
 
@@ -131,7 +131,9 @@ impl Gate {
     /// 계정과 토큰 묶음 관리.
     pub fn admin(&self) -> Admin {
         let roles = self.0.config.roles.iter().map(|(role, _)| role.clone()).collect();
-        Admin::new(self.0.accounts.clone(), roles).with_oauth(self.0.oauth.clone())
+        Admin::new(self.0.accounts.clone(), roles)
+            .with_oauth(self.0.oauth.clone())
+            .with_sessions(self.0.sessions.clone())
     }
 
     /// [`Config::validate`] 를 마친 설정.
@@ -167,14 +169,14 @@ impl Gate {
         client_addr(headers, socket, self.0.config.trusted_proxy)
     }
 
-    /// 토큰·폐기 엔드포인트의 접속 주소별 한도를 하나 쓴다. 넘었으면 거짓.
+    /// 토큰·폐기 엔드포인트의 접속 주소별 한도를 하나 쓴다. 넘었으면 거짓. IPv6 는 /64 하나를 한 주소로 센다.
     fn allow_token_request(&self, addr: &str) -> bool {
-        self.within_limit(&self.0.token_hits, addr, TOKEN_REQUESTS_PER_MINUTE)
+        self.within_limit(&self.0.token_hits, &limit_key(addr), TOKEN_REQUESTS_PER_MINUTE)
     }
 
-    /// 로그인 시도의 접속 주소별 한도를 하나 쓴다. 넘었으면 거짓.
+    /// 로그인 시도의 접속 주소별 한도를 하나 쓴다. 넘었으면 거짓. IPv6 는 /64 하나를 한 주소로 센다.
     pub(crate) fn allow_login_attempt(&self, addr: &str) -> bool {
-        self.within_limit(&self.0.login_hits, addr, LOGIN_ATTEMPTS_PER_MINUTE)
+        self.within_limit(&self.0.login_hits, &limit_key(addr), LOGIN_ATTEMPTS_PER_MINUTE)
     }
 
     /// 지난 1분 동안 `addr` 가 `limit` 번 미만 썼으면 한 번을 쓰고 참.
@@ -224,8 +226,25 @@ impl Gate {
     }
 }
 
-/// 접속 주소. `trusted_proxy` 일 때만 `X-Forwarded-For` 의 마지막 값을 쓰고, 그 값이 IP 주소가
-/// 아니거나 없으면 소켓 주소를 쓴다. 둘 다 없으면 `"unknown"`.
+/// 주소별 한도를 셀 때의 열쇠. IPv6 주소는 앞 64비트(`/64`, 한 회선이 흔히 받는 크기)로 묶고,
+/// IPv4 를 담은 IPv6 주소(`::ffff:a.b.c.d`)는 그 IPv4 로 센다. IP 주소가 아니면 받은 그대로다.
+pub fn limit_key(addr: &str) -> String {
+    match addr.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Err(_) => addr.to_string(),
+    }
+}
+
+/// 접속 주소. `trusted_proxy` 일 때만 `X-Forwarded-For` 를 본다: 헤더가 여럿이면 마지막 헤더의,
+/// 그 안에서도 마지막 값(바로 앞의 프록시가 붙인 값)을 쓴다. 그 값이 IP 주소가 아니거나 없으면
+/// 소켓 주소를 쓴다. 둘 다 없으면 `"unknown"`.
 pub fn client_addr(headers: &HeaderMap, socket: Option<SocketAddr>, trusted_proxy: bool) -> String {
     if trusted_proxy {
         let forwarded = headers
@@ -531,7 +550,10 @@ fn admit(gate: &Gate, request: Request) -> Result<Request, StatusCode> {
         (None, _) => request.uri().authority().map(|a| a.as_str()),
         (Some(_), Some(_)) => None,
     };
-    if !host.is_some_and(|h| h.eq_ignore_ascii_case(authority)) {
+    // 공개 주소는 정규화돼 있다(소문자, 기본 포트 없음). `Host: h:443` 도 같은 주소로 본다.
+    let scheme = public_url.split_once("://").map_or("", |(s, _)| s);
+    let same = host.and_then(|h| crate::normalized_authority(scheme, h)).is_some_and(|h| h == authority);
+    if !same {
         return Err(StatusCode::FORBIDDEN);
     }
     for origin in headers.get_all(header::ORIGIN) {
@@ -590,8 +612,13 @@ mod tests {
             ],
             ..Default::default()
         };
-        let gate = Gate::open_with(config, store, clock).unwrap();
+        let gate = Gate::open_with(config, store, clock.clone()).unwrap();
         gate.admin().add_account("kim", "김", "kim@h.example", "member").unwrap();
+        // 처음 설정(비밀번호 변경, TOTP 등록)을 마친 계정만 토큰을 받는다.
+        gate.accounts().change_password("kim", "correct horse battery").unwrap();
+        let setup = gate.accounts().begin_totp("kim").unwrap();
+        let code = crate::accounts::totp_code(&setup.secret, clock.now() / 30).unwrap();
+        gate.accounts().confirm_totp("kim", &setup.secret, &code).unwrap();
         Fixture { _dir: dir, gate }
     }
 
@@ -866,6 +893,9 @@ mod tests {
             (Some("H.Example"), Some(PUBLIC), StatusCode::OK),
             (Some("evil.example"), None, StatusCode::FORBIDDEN),
             (Some("h.example:8443"), None, StatusCode::FORBIDDEN),
+            (Some("h.example:443"), None, StatusCode::OK),
+            (Some("h.example:80"), None, StatusCode::FORBIDDEN),
+            (Some("h.example:abc"), None, StatusCode::FORBIDDEN),
             (None, None, StatusCode::FORBIDDEN),
             (Some("h.example"), Some("https://evil.example"), StatusCode::FORBIDDEN),
             (Some("h.example"), Some("http://h.example"), StatusCode::FORBIDDEN),
@@ -919,6 +949,39 @@ mod tests {
         assert_eq!(client_addr(&HeaderMap::new(), Some(socket), true), "192.0.2.7");
         headers.insert("x-forwarded-for", "not an address".parse().unwrap());
         assert_eq!(client_addr(&headers, Some(socket), true), "192.0.2.7");
+
+        // 헤더가 여럿이면 마지막 헤더의 마지막 값(바로 앞 프록시가 붙인 값)을 쓴다.
+        let mut many = HeaderMap::new();
+        many.append("x-forwarded-for", "203.0.113.1".parse().unwrap());
+        many.append("x-forwarded-for", "203.0.113.2, 198.51.100.5".parse().unwrap());
+        assert_eq!(client_addr(&many, Some(socket), true), "198.51.100.5");
+        assert_eq!(client_addr(&many, Some(socket), false), "192.0.2.7");
+        many.append("x-forwarded-for", "garbage".parse().unwrap());
+        assert_eq!(client_addr(&many, Some(socket), true), "192.0.2.7", "마지막 값이 주소가 아니면 앞의 값을 쓰지 않는다");
+    }
+
+    #[test]
+    fn limits_group_ipv6_by_64_and_mapped_ipv4_as_ipv4() {
+        assert_eq!(limit_key("2001:db8:1:2::1"), limit_key("2001:db8:1:2:ffff:ffff:ffff:9"));
+        assert_ne!(limit_key("2001:db8:1:2::1"), limit_key("2001:db8:1:3::1"));
+        assert_eq!(limit_key("::ffff:192.0.2.1"), "192.0.2.1");
+        assert_eq!(limit_key("192.0.2.1"), "192.0.2.1");
+        assert_eq!(limit_key("unknown"), "unknown");
+
+        let f = fixture();
+        for _ in 0..LOGIN_ATTEMPTS_PER_MINUTE {
+            assert!(f.gate.allow_login_attempt("2001:db8:1:2::1"));
+        }
+        assert!(!f.gate.allow_login_attempt("2001:db8:1:2::abcd"), "같은 /64 의 다른 주소가 새 한도를 얻었다");
+        assert!(f.gate.allow_login_attempt("2001:db8:1:3::1"));
+        for _ in 0..LOGIN_ATTEMPTS_PER_MINUTE {
+            assert!(f.gate.allow_login_attempt("192.0.2.1"));
+        }
+        assert!(!f.gate.allow_login_attempt("::ffff:192.0.2.1"));
+        for _ in 0..TOKEN_REQUESTS_PER_MINUTE {
+            assert!(f.gate.allow_token_request("2001:db8:9:9::1"));
+        }
+        assert!(!f.gate.allow_token_request("2001:db8:9:9::2"));
     }
 
     #[test]

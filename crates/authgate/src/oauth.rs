@@ -24,7 +24,8 @@ const CODE_TTL: u64 = 60;
 const REGISTRATIONS_PER_HOUR: usize = 20;
 /// 등록된 클라이언트의 상한.
 const MAX_CLIENTS: usize = 500;
-/// 이만큼 토큰을 받지 않은 클라이언트는 다음 등록 때 지운다(초, 30일).
+/// 이만큼 토큰을 받지 않은 클라이언트는 다음 등록 때 지운다(초, 30일). 표가 차면 토큰을 한 번도
+/// 받지 않은 가장 오래된 클라이언트를 먼저 지운다.
 const CLIENT_IDLE_SECS: u64 = 2_592_000;
 /// 등록 한 건에 받는 redirect URI 수.
 const MAX_REDIRECT_URIS: usize = 10;
@@ -141,7 +142,7 @@ pub struct OAuth {
     ledger: Arc<Ledger>,
     clock: Arc<dyn Clock>,
     config: Config,
-    /// 토큰 묶음 잠금보다 먼저 쥔다.
+    /// 계정·클라이언트 잠금보다 뒤에, 토큰 묶음 잠금보다 먼저 쥔다.
     codes: Mutex<Codes>,
     /// 접속 주소 → 지난 한 시간의 등록 시각. 클라이언트 잠금 안에서 쥔다.
     registrations: Mutex<HashMap<String, Vec<u64>>>,
@@ -161,7 +162,9 @@ impl OAuth {
     }
 
     /// 공개 클라이언트를 등록한다(RFC 7591). 등록하기 전에 30일 동안 토큰을 받지 않은
-    /// 클라이언트를 지운다.
+    /// 클라이언트를 지운다. 그래도 표가 차 있으면 토큰을 한 번도 받지 않은 가장 오래된
+    /// 클라이언트를 지우고, 모든 클라이언트가 토큰을 받은 적이 있을 때만 거절한다.
+    /// 주소별 한도는 IPv6 를 /64 로 묶어 센다.
     pub fn register(
         &self,
         client_name: &str,
@@ -192,19 +195,30 @@ impl OAuth {
                 times.retain(|t| now.saturating_sub(*t) < 3600);
                 !times.is_empty()
             });
-            if recent.get(addr).map_or(0, Vec::len) >= REGISTRATIONS_PER_HOUR {
+            let key = crate::http::limit_key(addr);
+            if recent.get(&key).map_or(0, Vec::len) >= REGISTRATIONS_PER_HOUR {
                 return Err(OAuthError::new(
                     "temporarily_unavailable",
                     "too many registrations from this address",
                 ));
             }
-            if all.len() >= MAX_CLIENTS {
-                return Err(OAuthError::new(
-                    "temporarily_unavailable",
-                    "too many registered clients",
-                ));
+            while all.len() >= MAX_CLIENTS {
+                // 토큰을 받은 적이 없는 클라이언트 중 가장 오래된 것. 쓰는 클라이언트는 지우지 않는다.
+                let unused = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.last_used_at.is_none())
+                    .min_by_key(|(_, c)| c.created_at)
+                    .map(|(i, _)| i);
+                let Some(i) = unused else {
+                    return Err(OAuthError::new(
+                        "temporarily_unavailable",
+                        "too many registered clients",
+                    ));
+                };
+                all.remove(i);
             }
-            recent.entry(addr.to_string()).or_default().push(now);
+            recent.entry(key).or_default().push(now);
         }
         let client = Client {
             client_id: random_token(),
@@ -338,24 +352,28 @@ impl OAuth {
         if !pkce_matches(verifier, &pending.challenge) {
             return Err(invalid("code_verifier does not match"));
         }
-        let account = self
-            .live_account(&pending.account_id)
-            .ok_or_else(|| invalid("account is not active"))?;
-        let scopes = self.narrow(&pending.scopes, &account.role);
-        if scopes.is_empty() {
-            return Err(invalid("no scope is allowed for this account"));
-        }
 
         let family_id = random_token();
         let refresh_expires = now + self.config.refresh_ttl;
-        let (grant, set) =
-            self.mint(&family_id, &account.id, client_id, scopes, now, now, refresh_expires);
-        {
+        // 계정은 토큰 묶음 잠금을 쥔 채 읽는다. 관리자가 계정을 멈추거나 재설정하면 그 계정의 묶음을
+        // 같은 잠금 안에서 지우므로, 그 사이에 끼어든 교환이 살아남지 못한다.
+        let (account, set) = {
             let _held = self.ledger.hold_grants();
+            let account = self
+                .live_account(&pending.account_id)
+                .filter(|a| !a.must_change_password && a.totp_secret.is_some())
+                .ok_or_else(|| invalid("account is not active"))?;
+            let scopes = self.narrow(&pending.scopes, &account.role);
+            if scopes.is_empty() {
+                return Err(invalid("no scope is allowed for this account"));
+            }
+            let (grant, set) =
+                self.mint(&family_id, &account.id, client_id, scopes, now, now, refresh_expires);
             let mut all = self.ledger.store.grants().map_err(|_| OAuthError::storage())?;
             all.push(grant);
             self.save_grants(all, now)?;
-        }
+            (account, set)
+        };
         if let Some(spent) = codes.spent.get_mut(&hash) {
             spent.family_id = Some(family_id);
         }
@@ -415,6 +433,20 @@ impl OAuth {
         self.touch_client(client_id, now);
         self.audit("token_refreshed", Some(&account_id), Some(client_id), None, Some(&set.scope));
         Ok(set)
+    }
+
+    /// 인가 코드 잠금을 쥔 채 `under` 를 부르고, 성공하면 `account_id` 에게 나간 쓰지 않은 인가
+    /// 코드를 모두 지운다. 관리자가 계정을 멈추거나 재설정할 때 쓴다. 잠금 순서(계정 → 클라이언트
+    /// → 인가 코드 → 토큰 묶음)에 맞게, 부르는 쪽은 계정 잠금만 쥐고 `under` 안에서 토큰 묶음 잠금을 쥔다.
+    pub(crate) fn dropping_codes<T>(
+        &self,
+        account_id: &str,
+        under: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut codes = lock(&self.codes);
+        let result = under()?;
+        codes.live.retain(|_, c| c.account_id != account_id);
+        Ok(result)
     }
 
     /// 액세스 토큰이나 갱신 토큰의 묶음을 모두 지운다(RFC 7009). 모르는 토큰이면 아무것도 하지 않는다.
@@ -616,7 +648,7 @@ impl OAuth {
         addr: Option<&str>,
         detail: Option<&str>,
     ) {
-        let _ = self.ledger.store.audit(&AuditEntry {
+        let written = self.ledger.store.audit(&AuditEntry {
             at: self.clock.now(),
             kind: kind.to_string(),
             account_id: account_id.map(str::to_string),
@@ -624,6 +656,10 @@ impl OAuth {
             addr: addr.map(str::to_string),
             detail: detail.map(str::to_string),
         });
+        // 기록하지 못해도 요청은 그대로 처리한다. 운영자가 알 수 있게 한 줄만 남긴다(종류와 이유뿐, 비밀값 없음).
+        if let Err(e) = written {
+            eprintln!("authgate: 감사 기록({kind})을 남기지 못했다: {e:#}");
+        }
     }
 }
 
@@ -715,6 +751,13 @@ mod tests {
         let oauth = OAuth::new(accounts.ledger(), clock.clone(), config);
         admin.add_account("kim", "김", "kim@h.example", "member").unwrap();
         admin.add_account("lee", "이", "lee@h.example", "viewer").unwrap();
+        // 처음 설정(비밀번호 변경, TOTP 등록)을 마친 계정만 토큰을 받는다.
+        for id in ["kim", "lee"] {
+            accounts.change_password(id, "correct horse battery").unwrap();
+            let setup = accounts.begin_totp(id).unwrap();
+            let code = crate::accounts::totp_code(&setup.secret, START / 30).unwrap();
+            accounts.confirm_totp(id, &setup.secret, &code).unwrap();
+        }
         Fixture { dir, store, clock, admin, oauth }
     }
 
@@ -779,9 +822,32 @@ mod tests {
             "file:///c:/x",
             "https://a.example/cb#frag",
             "",
+            // 사용자 정보로 호스트를 숨기는 주소
+            "https://claude.ai@evil.com/cb",
+            "https://a.example:443@evil.com/cb",
+            "http://127.0.0.1@evil.com/cb",
+            "http://localhost:80@evil.com/cb",
+            // loopback 이름으로 시작하거나 끝나는 다른 호스트
+            "http://localhost.evil.com/cb",
+            "http://127.0.0.1.evil.com/cb",
+            "http://evil.com/localhost",
+            "http://evil-localhost/cb",
+            // 조각, 다른 스킴, 대문자 스킴, 빈 호스트, 공백·제어 문자
+            "cursor://auth/cb#x",
+            "JAVASCRIPT://x/%0aalert(1)",
+            "Data://text/html,x",
+            "FILE:///c:/x",
+            "HTTP://a.example/cb",
+            "https:///cb",
+            "https://a.example/c b",
+            "https://a.example/\u{7}",
+            "//a.example/cb",
+            "1https://a.example/cb",
         ] {
             assert!(!redirect_uri_allowed(bad), "{bad:?} 를 받아들였다");
         }
+        assert!(redirect_uri_allowed("HTTPS://a.example/cb"), "스킴은 대소문자를 가리지 않는다");
+        assert!(redirect_uri_allowed("http://LOCALHOST:5123/cb"));
         let f = fixture();
         let bad = f.oauth.register("앱", &["http://a.example/cb".into()], "10.0.0.1");
         assert_eq!(code_of(bad), "invalid_redirect_uri");
@@ -1034,14 +1100,75 @@ mod tests {
             addr += 1;
         }
         assert_eq!(f.store.clients().unwrap().len(), 500);
-        let refused = f.oauth.register("앱", &uris, "10.0.2.1");
-        assert_eq!(code_of(refused), "temporarily_unavailable");
+        // 표가 차도 토큰을 받지 않은 가장 오래된 클라이언트를 지우고 받는다. 쓰는 클라이언트는 남는다.
+        f.oauth.register("앱", &uris, "10.0.2.1").unwrap();
+        let left = f.store.clients().unwrap();
+        assert_eq!(left.len(), 500);
+        assert!(left.iter().any(|c| c.client_id == kept.client_id));
 
         f.clock.advance(11 * DAY);
         f.oauth.register("앱", &uris, "10.0.2.1").unwrap();
         let left = f.store.clients().unwrap();
-        assert_eq!(left.len(), 500 - 21 + 1);
+        assert_eq!(left.len(), 500 - 20 + 1);
         assert!(left.iter().any(|c| c.client_id == kept.client_id));
+    }
+
+    #[test]
+    fn a_full_table_evicts_the_oldest_unused_client() {
+        let f = fixture();
+        let uris = [REDIRECT.to_string()];
+        let used = f.oauth.register("쓰는 앱", &uris, "10.0.0.1").unwrap();
+        f.tokens(&used, "kim", "member");
+        f.clock.advance(1);
+        let oldest_unused = f.oauth.register("안 쓰는 앱", &uris, "10.0.0.1").unwrap();
+        f.clock.advance(1);
+        // 한 주소에서 시간당 20개씩, 여러 시간에 걸쳐 표를 채운다(시간이 지나도 30일 안이라 지워지지 않는다).
+        let mut registered = 2;
+        while registered < 500 {
+            for _ in 0..20.min(500 - registered) {
+                f.oauth.register("채우기", &uris, "10.0.9.9").unwrap();
+                registered += 1;
+            }
+            f.clock.advance(3600);
+        }
+        assert_eq!(f.store.clients().unwrap().len(), 500);
+        let newest = f.oauth.register("새 앱", &uris, "10.0.9.9").expect("표가 차도 받아야 한다");
+        let left = f.store.clients().unwrap();
+        assert_eq!(left.len(), 500);
+        assert!(left.iter().any(|c| c.client_id == used.client_id), "토큰을 받은 클라이언트를 지웠다");
+        assert!(!left.iter().any(|c| c.client_id == oldest_unused.client_id), "가장 오래된 안 쓰는 클라이언트가 남았다");
+        assert!(left.iter().any(|c| c.client_id == newest.client_id));
+
+        // 모든 클라이언트가 토큰을 받은 적이 있을 때만 거절한다.
+        let all: Vec<Client> = f
+            .store
+            .clients()
+            .unwrap()
+            .into_iter()
+            .map(|mut c| {
+                c.last_used_at = Some(f.clock.now());
+                c
+            })
+            .collect();
+        f.store.save_clients(&all).unwrap();
+        let refused = f.oauth.register("앱", &uris, "10.0.9.8");
+        assert_eq!(code_of(refused), "temporarily_unavailable");
+    }
+
+    #[test]
+    fn resets_drop_live_codes_and_must_change_password_is_refused() {
+        let f = fixture();
+        let client = f.client();
+        let exchange = |code: &str| {
+            f.oauth.exchange_code(code, &client.client_id, REDIRECT, VERIFIER, Some(RESOURCE))
+        };
+        // 관리자가 비밀번호를 재설정하기 전에 나간 코드
+        let code = f.code(&client, "kim", "member");
+        f.admin.reset_password("kim").unwrap();
+        assert_eq!(code_of(exchange(&code)), "invalid_grant");
+        // 재설정 뒤(비밀번호를 아직 바꾸지 않은 계정)에 나간 코드도 받지 않는다.
+        let code = f.code(&client, "kim", "member");
+        assert_eq!(code_of(exchange(&code)), "invalid_grant");
     }
 
     #[test]

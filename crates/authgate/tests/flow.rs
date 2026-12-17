@@ -995,3 +995,83 @@ async fn throttled_login_attempts_are_not_each_recorded() {
     }
     assert_eq!(audit_lines(w.dir.path()).len(), before, "한도로 막힌 시도마다 기록을 남겼다");
 }
+
+/// 등록과 첫 로그인, 동의까지 마치고 받은 인가 코드(아직 바꾸지 않았다).
+async fn code_before_exchange(w: &World) -> (Browser, String, String, String) {
+    let client_id = register(&w.app, "테스트 앱").await;
+    let path = authorize_path(&client_id);
+    let mut browser = Browser::default();
+    let (done, secret) = first_login(w, &mut browser, &path).await;
+    assert_eq!(done.location(), path);
+    let code = consent(&w.app, &mut browser, &path).await;
+    (browser, client_id, secret, code)
+}
+
+async fn exchange_reply(app: &Router, code: &str, client_id: &str) -> Reply {
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", REDIRECT),
+        ("client_id", client_id),
+        ("code_verifier", VERIFIER),
+        ("resource", RESOURCE),
+    ];
+    token_request(app, &form).await
+}
+
+#[tokio::test]
+async fn disable_then_enable_does_not_revive_old_sessions() {
+    let w = world();
+    let mut a = authorized(&w).await;
+    assert_eq!(a.browser.get(&w.app, "/private").await.status, StatusCode::OK);
+    // 멈춘 사이에 아무 요청도 없었어도, 다시 켠 뒤 예전 쿠키는 통하지 않는다.
+    w.gate.admin().set_disabled("kim", true).unwrap();
+    w.gate.admin().set_disabled("kim", false).unwrap();
+    assert_eq!(a.browser.get(&w.app, "/private").await.location(), login_path("/private"));
+}
+
+#[tokio::test]
+async fn totp_reset_and_reenrolment_drop_the_old_session() {
+    let w = world();
+    let mut a = authorized(&w).await;
+    assert_eq!(a.browser.get(&w.app, "/private").await.status, StatusCode::OK);
+    w.gate.admin().reset_totp("kim").unwrap();
+
+    // 다른 브라우저에서 다시 로그인해 새 OTP 를 등록한다.
+    w.clock.advance(30);
+    let mut b = Browser::default();
+    let page = b.get(&w.app, "/login").await;
+    let location = b.post(&w.app, "/login", &form_of(&page.body, &[("id", "kim"), ("password", NEW_PASSWORD)])).await.location();
+    assert!(location.starts_with("/account?"), "{location}");
+    let page = b.get(&w.app, &location).await;
+    let secret = secret_of(&page.body);
+    let code = totp_code(&secret, w.clock.step()).unwrap();
+    let done = b.post(&w.app, "/account", &form_of(&page.body, &[("code", &code)])).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(b.get(&w.app, "/private").await.status, StatusCode::OK);
+
+    // 예전 브라우저의 세션은 다시 로그인해야 한다.
+    assert_eq!(a.browser.get(&w.app, "/private").await.location(), login_path("/private"));
+}
+
+#[tokio::test]
+async fn a_code_issued_before_a_password_reset_gets_no_token() {
+    let w = world();
+    let (_browser, client_id, _secret, code) = code_before_exchange(&w).await;
+    w.gate.admin().reset_password("kim").unwrap();
+    let reply = exchange_reply(&w.app, &code, &client_id).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert!(reply.body.contains("invalid_grant"), "{}", reply.body);
+    assert!(w.gate.admin().grants().is_empty());
+}
+
+#[tokio::test]
+async fn overlong_login_ids_look_like_any_wrong_login() {
+    let w = world();
+    let mut b = Browser::default();
+    let page = b.get(&w.app, "/login").await;
+    let long = "k".repeat(33);
+    let reply = b.post(&w.app, "/login", &form_of(&page.body, &[("id", &long), ("password", "wrong password!!")])).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.body.contains("아이디나 비밀번호가 맞지 않습니다"), "{}", reply.body);
+}

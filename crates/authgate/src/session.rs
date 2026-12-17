@@ -151,6 +151,14 @@ impl Sessions {
         self.lock().remove(&sha256_hex(value));
     }
 
+    /// `account_id` 의 세션을 모두 지운다(관리자가 계정을 멈추거나 재설정했을 때).
+    pub(crate) fn remove_account(&self, account_id: &str) {
+        let mut table = self.lock();
+        for k in table.by_account.get(account_id).cloned().unwrap_or_default() {
+            table.remove(&k);
+        }
+    }
+
     /// `account_id` 의 세션 중 `keep` 말고 모두 지운다.
     pub(crate) fn remove_others(&self, account_id: &str, keep: &str) {
         let keep = sha256_hex(keep);

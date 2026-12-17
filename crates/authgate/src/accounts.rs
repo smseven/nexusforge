@@ -3,9 +3,14 @@
 //! 비밀번호는 argon2id PHC 문자열로만 저장한다. TOTP 는 RFC 6238(SHA-1, 30초, 6자리)이고
 //! 앞뒤 한 칸을 받으며, 받은 시간 단계를 저장해 같은 코드를 두 번 받지 않는다.
 //! 로그인 실패 횟수와 잠금은 계정 id 기준으로 메모리에만 둔다.
+//!
+//! argon2 는 한 번에 약 19 MiB 를 쓴다. 비밀번호를 해시하거나 확인하는 일은 프로세스 전체에서
+//! [`HASH_SLOTS`] 개까지만 동시에 하고([`HashSlot`]), 자리를 기다리는 시간도 [`HASH_WAIT`] 로 묶는다.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
@@ -16,6 +21,7 @@ use sha1::Sha1;
 
 use crate::oauth::{GrantView, OAuth};
 use crate::secret::{random_token, same, Clock};
+use crate::session::Sessions;
 use crate::store::{Account, Ledger, Store};
 
 /// 비밀번호의 최소 글자 수.
@@ -30,6 +36,66 @@ const TOTP_STEP_SECS: u64 = 30;
 const TEMPORARY_PASSWORD_CHARS: usize = 16;
 /// 실패 기록이 이만큼 쌓이면 잠기지 않은 기록을 버린다.
 const MAX_TRACKED_IDS: usize = 4096;
+/// 계정 id 의 최대 길이(바이트). 더 긴 아이디는 실패 기록에 넣지 않는다.
+const MAX_ID_LEN: usize = 32;
+/// 동시에 할 수 있는 비밀번호 해시·확인의 수.
+pub const HASH_SLOTS: usize = 4;
+/// 로그인 페이지가 해시 자리를 기다리는 최대 시간. 넘으면 그 요청은 503 으로 끝난다.
+pub const HASH_WAIT: Duration = Duration::from_secs(3);
+/// 동기 호출(관리 함수 등)이 해시 자리를 기다리는 최대 시간. 익명 요청은 [`HASH_WAIT`] 를 넘겨
+/// 기다리지 않으므로, 자리는 이 시간 안에 난다.
+pub const BLOCKING_HASH_WAIT: Duration = Duration::from_secs(60);
+
+/// 비밀번호 해시·확인의 자리.
+static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HASH_SLOTS);
+/// 지금 해시하고 있는 수와 지금까지 가장 많았던 수(시험에서 한도를 확인한다).
+static HASHING_NOW: AtomicUsize = AtomicUsize::new(0);
+static HASHING_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// 비밀번호를 해시하거나 확인할 자리 하나. 쥔 동안만 argon2 를 돌린다.
+pub struct HashSlot {
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl HashSlot {
+    /// 자리가 날 때까지 [`HASH_WAIT`] 만큼 기다린다(블로킹 스레드를 쓰지 않는다). 넘으면 `None`.
+    pub async fn acquire() -> Option<HashSlot> {
+        let permit = tokio::time::timeout(HASH_WAIT, HASHING.acquire()).await.ok()?.ok()?;
+        Some(HashSlot { _permit: permit })
+    }
+
+    /// 동기 코드에서 자리를 잡는다. [`BLOCKING_HASH_WAIT`] 가 지나도록 자리가 나지 않으면 `None`.
+    pub fn acquire_blocking() -> Option<HashSlot> {
+        let deadline = Instant::now() + BLOCKING_HASH_WAIT;
+        loop {
+            if let Ok(permit) = HASHING.try_acquire() {
+                return Some(HashSlot { _permit: permit });
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// 지금까지 동시에 돈 비밀번호 해시·확인의 최대 수. 한도를 시험하는 데만 쓴다.
+#[doc(hidden)]
+pub fn hashing_peak() -> usize {
+    HASHING_PEAK.load(Ordering::SeqCst)
+}
+
+/// argon2 를 한 번 돌리는 동안 동시 실행 수를 센다.
+fn counted<T>(_slot: &HashSlot, work: impl FnOnce() -> T) -> T {
+    let now = HASHING_NOW.fetch_add(1, Ordering::SeqCst) + 1;
+    HASHING_PEAK.fetch_max(now, Ordering::SeqCst);
+    // 이 크레이트의 시험에서는 argon2 를 가볍게 줄여 두므로, 겹침이 보이게 잠깐 머문다.
+    #[cfg(test)]
+    std::thread::sleep(Duration::from_millis(20));
+    let result = work();
+    HASHING_NOW.fetch_sub(1, Ordering::SeqCst);
+    result
+}
 
 /// 비밀번호를 맞힌 뒤 남은 단계.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +117,8 @@ pub enum LoginError {
     Locked { until: u64, started: bool },
     /// 비밀번호는 맞지만 비활성 계정이다.
     Disabled,
+    /// 비밀번호를 확인할 자리가 나지 않았다. 실패로 세지 않는다.
+    Busy,
 }
 
 /// 화면과 관리 목록에 보일 계정. 비밀값은 담지 않는다.
@@ -82,13 +150,19 @@ impl From<&Account> for AccountView {
     }
 }
 
-/// TOTP 등록을 시작할 때 보여 줄 값.
-#[derive(Debug, Clone)]
+/// TOTP 등록을 시작할 때 보여 줄 값. `Debug` 로는 비밀키와 주소를 보이지 않는다.
+#[derive(Clone)]
 pub struct TotpSetup {
     /// base32 비밀키.
     pub secret: String,
-    /// `otpauth://totp/...` 주소.
+    /// `otpauth://totp/...` 주소(비밀키가 들어 있다).
     pub uri: String,
+}
+
+impl std::fmt::Debug for TotpSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpSetup").field("secret", &"<숨김>").field("uri", &"<숨김>").finish()
+    }
 }
 
 /// 계정 id 의 연속 실패와 잠금.
@@ -180,13 +254,26 @@ impl Accounts {
     }
 
     /// 아이디와 비밀번호를 확인한다. 없는 아이디에도 argon2 검증을 한 번 한다.
+    /// 해시 자리를 [`HashSlot::acquire_blocking`] 으로 잡는다. 자리가 나지 않으면 [`LoginError::Busy`].
+    /// 익명 요청을 받는 페이지는 자리를 먼저 잡고 [`Accounts::check_password_holding`] 을 쓴다.
     pub fn check_password(&self, id: &str, password: &str) -> Result<LoginStep, LoginError> {
+        let slot = HashSlot::acquire_blocking().ok_or(LoginError::Busy)?;
+        self.check_password_holding(&slot, id, password)
+    }
+
+    /// [`Accounts::check_password`] 와 같고, 해시 자리는 부르는 쪽이 잡아 둔 것을 쓴다.
+    /// 32바이트보다 긴 아이디는 실패 기록에 넣지 않고(없는 아이디와 같은 검증을 한 번 한 뒤) 거절한다.
+    pub fn check_password_holding(&self, slot: &HashSlot, id: &str, password: &str) -> Result<LoginStep, LoginError> {
+        if id.len() > MAX_ID_LEN {
+            verify_password(slot, dummy_hash(slot), password);
+            return Err(LoginError::Invalid);
+        }
         let now = self.clock.now();
         let attempt = self.reserve(id, now)?;
         let account = self.find(id);
         let matched = match &account {
-            Some(a) => verify_password(&a.password_hash, password),
-            None => verify_password(dummy_hash(), password),
+            Some(a) => verify_password(slot, &a.password_hash, password),
+            None => verify_password(slot, dummy_hash(slot), password),
         };
         let Some(account) = account.filter(|_| matched) else {
             return Err(attempt.fail(now));
@@ -229,10 +316,16 @@ impl Accounts {
 
     /// 비밀번호를 바꾸고 첫 로그인 표시를 지운다. 12자 미만이면 오류다.
     pub fn change_password(&self, id: &str, new_password: &str) -> Result<()> {
+        let slot = HashSlot::acquire_blocking().ok_or_else(|| anyhow!("비밀번호를 해시할 자리가 나지 않았다"))?;
+        self.change_password_holding(&slot, id, new_password)
+    }
+
+    /// [`Accounts::change_password`] 와 같고, 해시 자리는 부르는 쪽이 잡아 둔 것을 쓴다.
+    pub fn change_password_holding(&self, slot: &HashSlot, id: &str, new_password: &str) -> Result<()> {
         if new_password.chars().count() < MIN_PASSWORD_CHARS {
             bail!("비밀번호는 {MIN_PASSWORD_CHARS}자 이상이어야 한다");
         }
-        let hash = hash_password(new_password)?;
+        let hash = hash_password(slot, new_password)?;
         self.edit(id, |account| {
             if account.disabled {
                 bail!("비활성 계정이다: {id}");
@@ -338,16 +431,27 @@ impl Accounts {
 }
 
 /// 관리자의 계정·연결 관리. 임시 비밀번호는 돌려줄 뿐 어디에도 남기지 않는다.
+///
+/// 계정을 멈추거나 비밀번호·TOTP 를 재설정하면 그 계정의 브라우저 세션과 아직 쓰지 않은 인가 코드를
+/// 모두 지운다. 잠금은 계정 → (클라이언트) → 인가 코드 → 토큰 묶음 순서로 쥐고, 세션 표는 그 안에서
+/// 마지막에 잠깐만 쥔다(세션 표를 쥔 채 다른 잠금을 쥐는 곳은 없다).
 pub struct Admin {
     accounts: Arc<Accounts>,
     roles: Vec<String>,
     oauth: Option<Arc<OAuth>>,
+    sessions: Option<Arc<Sessions>>,
 }
 
 impl Admin {
     /// `roles` 는 계정에 줄 수 있는 역할 이름이다.
     pub fn new(accounts: Arc<Accounts>, roles: Vec<String>) -> Self {
-        Self { accounts, roles, oauth: None }
+        Self { accounts, roles, oauth: None, sessions: None }
+    }
+
+    /// 계정을 멈추거나 재설정할 때 지울 브라우저 세션 표.
+    pub(crate) fn with_sessions(mut self, sessions: Arc<Sessions>) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 
     /// 토큰 묶음 관리([`Admin::grants`], [`Admin::revoke_grant`])를 `oauth` 에 맡긴다.
@@ -373,7 +477,7 @@ impl Admin {
         }
         self.check_role(role)?;
         let temporary = temporary_password();
-        let password_hash = hash_password(&temporary)?;
+        let password_hash = hash_with_wait(&temporary)?;
         let ledger = &self.accounts.ledger;
         let _held = ledger.hold_accounts();
         let mut all = ledger.store.accounts()?;
@@ -397,29 +501,28 @@ impl Admin {
         Ok(temporary)
     }
 
-    /// 임시 비밀번호로 바꾸고 그 계정의 토큰 묶음을 모두 지운다.
+    /// 임시 비밀번호로 바꾸고 그 계정의 토큰 묶음, 브라우저 세션, 쓰지 않은 인가 코드를 모두 지운다.
     pub fn reset_password(&self, id: &str) -> Result<String> {
         let temporary = temporary_password();
-        let password_hash = hash_password(&temporary)?;
-        self.edit_dropping_grants(id, true, |account| {
+        let password_hash = hash_with_wait(&temporary)?;
+        self.edit_dropping_grants(id, true, true, |account| {
             account.password_hash = password_hash;
             account.must_change_password = true;
         })?;
         Ok(temporary)
     }
 
-    /// TOTP 를 지운다. 다음 로그인에서 다시 등록한다.
+    /// TOTP 를 지운다. 다음 로그인에서 다시 등록한다. 그 계정의 브라우저 세션과 쓰지 않은 인가 코드도 지운다.
     pub fn reset_totp(&self, id: &str) -> Result<()> {
-        self.accounts.edit(id, |account| {
+        self.edit_dropping_grants(id, false, true, |account| {
             account.totp_secret = None;
             account.totp_last_step = 0;
-            Ok(())
         })
     }
 
-    /// 비활성으로 바꾸면 그 계정의 토큰 묶음을 모두 지운다.
+    /// 비활성으로 바꾸면 그 계정의 토큰 묶음, 브라우저 세션, 쓰지 않은 인가 코드를 모두 지운다.
     pub fn set_disabled(&self, id: &str, disabled: bool) -> Result<()> {
-        self.edit_dropping_grants(id, disabled, |account| account.disabled = disabled)
+        self.edit_dropping_grants(id, disabled, disabled, |account| account.disabled = disabled)
     }
 
     pub fn set_role(&self, id: &str, role: &str) -> Result<()> {
@@ -443,12 +546,15 @@ impl Admin {
         Ok(())
     }
 
-    /// 계정을 고친 뒤 `drop_grants` 면 그 계정의 토큰 묶음을 지운다. 두 잠금을 계정 → 토큰
-    /// 묶음 순서로 끝까지 쥔다.
+    /// 계정을 고친 뒤 `drop_grants` 면 그 계정의 토큰 묶음을, `drop_sign_ins` 면 그 계정의 쓰지 않은
+    /// 인가 코드와 브라우저 세션을 지운다. 잠금은 계정 → 인가 코드 → 토큰 묶음 순서로 끝까지 쥐고,
+    /// 세션은 계정 잠금을 쥔 채 마지막에 지운다(그 사이 로그인을 마치는 요청은 계정 잠금을 기다린 뒤
+    /// 바뀐 계정을 읽는다).
     fn edit_dropping_grants(
         &self,
         id: &str,
         drop_grants: bool,
+        drop_sign_ins: bool,
         change: impl FnOnce(&mut Account),
     ) -> Result<()> {
         let ledger = &self.accounts.ledger;
@@ -459,12 +565,24 @@ impl Admin {
             .find(|a| a.id == id)
             .ok_or_else(|| anyhow!("계정이 없다: {id}"))?;
         change(account);
-        let _grants = ledger.hold_grants();
-        ledger.store.save_accounts(&all)?;
-        if drop_grants {
-            let mut grants = ledger.store.grants()?;
-            grants.retain(|g| g.account_id != id);
-            ledger.store.save_grants(&grants)?;
+        let save = || -> Result<()> {
+            let _grants = ledger.hold_grants();
+            ledger.store.save_accounts(&all)?;
+            if drop_grants {
+                let mut grants = ledger.store.grants()?;
+                grants.retain(|g| g.account_id != id);
+                ledger.store.save_grants(&grants)?;
+            }
+            Ok(())
+        };
+        match (&self.oauth, drop_sign_ins) {
+            (Some(oauth), true) => oauth.dropping_codes(id, save)?,
+            _ => save()?,
+        }
+        if drop_sign_ins {
+            if let Some(sessions) = &self.sessions {
+                sessions.remove_account(id);
+            }
         }
         Ok(())
     }
@@ -537,21 +655,29 @@ fn hasher() -> Argon2<'static> {
     }
 }
 
-fn hash_password(password: &str) -> Result<String> {
-    hasher()
-        .hash_password(password.as_bytes())
-        .map(|hash| hash.to_string())
-        .map_err(|e| anyhow!("비밀번호를 해시하지 못했다: {e}"))
+fn hash_password(slot: &HashSlot, password: &str) -> Result<String> {
+    counted(slot, || {
+        hasher()
+            .hash_password(password.as_bytes())
+            .map(|hash| hash.to_string())
+            .map_err(|e| anyhow!("비밀번호를 해시하지 못했다: {e}"))
+    })
 }
 
-fn verify_password(hash: &str, password: &str) -> bool {
-    PasswordVerifier::<str>::verify_password(&hasher(), password.as_bytes(), hash).is_ok()
+/// 자리를 기다려 잡은 뒤 해시한다(관리 함수).
+fn hash_with_wait(password: &str) -> Result<String> {
+    let slot = HashSlot::acquire_blocking().ok_or_else(|| anyhow!("비밀번호를 해시할 자리가 나지 않았다"))?;
+    hash_password(&slot, password)
 }
 
-/// 없는 아이디에도 같은 시간을 쓰려고 검증하는 고정 해시. 처음 쓸 때 한 번 만든다.
-fn dummy_hash() -> &'static str {
+fn verify_password(slot: &HashSlot, hash: &str, password: &str) -> bool {
+    counted(slot, || PasswordVerifier::<str>::verify_password(&hasher(), password.as_bytes(), hash).is_ok())
+}
+
+/// 없는 아이디에도 같은 시간을 쓰려고 검증하는 고정 해시. 처음 쓸 때 한 번 만든다(잡아 둔 자리에서).
+fn dummy_hash(slot: &HashSlot) -> &'static str {
     static DUMMY: OnceLock<String> = OnceLock::new();
-    DUMMY.get_or_init(|| hash_password(&random_token()).unwrap_or_default())
+    DUMMY.get_or_init(|| hash_password(slot, &random_token()).unwrap_or_default())
 }
 
 const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -883,6 +1009,37 @@ mod tests {
         assert_at_most_five_invalid(&results);
         let correct = f.accounts.check_totp("kim", &near[1]);
         assert!(matches!(correct, Err(LoginError::Locked { .. })), "{correct:?}");
+    }
+
+    #[test]
+    fn hashing_never_runs_more_than_the_slots_at_once() {
+        let f = fixture();
+        let next = AtomicUsize::new(0);
+        // 아이디마다 따로 세므로 잠금에 걸리지 않고 16번 모두 argon2 를 돌린다.
+        let results = burst(|| {
+            let n = next.fetch_add(1, Ordering::SeqCst);
+            f.accounts.check_password(&format!("ghost{n}"), "wrong password!")
+        });
+        assert!(results.iter().all(|r| *r == Err(LoginError::Invalid)), "{results:?}");
+        let peak = hashing_peak();
+        assert!(peak <= HASH_SLOTS, "비밀번호 확인이 동시에 {peak}개 돌았다(한도 {HASH_SLOTS})");
+    }
+
+    #[test]
+    fn overlong_ids_are_not_tracked() {
+        let f = fixture();
+        let long = "a".repeat(MAX_ID_LEN + 1);
+        for _ in 0..10 {
+            assert_eq!(f.accounts.check_password(&long, "wrong password!"), Err(LoginError::Invalid));
+        }
+        assert!(f.accounts.failures.lock().unwrap().is_empty(), "긴 아이디의 실패를 기록했다");
+    }
+
+    #[test]
+    fn totp_setup_debug_hides_the_secret() {
+        let setup = TotpSetup { secret: RFC_SECRET.into(), uri: format!("otpauth://totp/x?secret={RFC_SECRET}") };
+        let shown = format!("{setup:?}");
+        assert!(!shown.contains(RFC_SECRET), "{shown}");
     }
 
     #[test]

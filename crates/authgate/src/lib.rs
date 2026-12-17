@@ -62,27 +62,32 @@ impl Default for Config {
 }
 
 impl Config {
-    /// 값을 확인하고 `public_url` 끝의 `/` 를 뗀다.
+    /// 값을 확인하고 `public_url` 을 정규화한다: 끝의 `/` 를 떼고, 호스트를 소문자로 바꾸고,
+    /// 스킴의 기본 포트(`https` 443, `http` 80)를 뗀다.
     ///
     /// `public_url` 은 경로 없는 `https://호스트[:포트]` 여야 한다. 시험용으로 호스트가
-    /// `127.0.0.1`·`localhost` 일 때만 `http://` 를 받는다.
+    /// `127.0.0.1`·`localhost` 일 때만 `http://` 를 받는다. 호스트가 비었거나 포트가 1~65535 의
+    /// 숫자가 아니면 거절한다.
     pub fn validate(&mut self) -> Result<()> {
         let url = self.public_url.trim_end_matches('/');
         let Some((scheme, authority)) = url.split_once("://") else {
             bail!("public_url 은 https:// 로 시작해야 한다: {:?}", self.public_url);
         };
-        if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ']) {
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ', '[', ']']) {
             bail!("public_url 에는 경로 없이 호스트만 적는다: {:?}", self.public_url);
         }
+        let Some(authority) = normalized_authority(scheme, authority) else {
+            bail!("public_url 의 호스트나 포트가 올바르지 않다: {:?}", self.public_url);
+        };
         match scheme {
             "https" => {}
-            "http" if is_loopback(authority) => {}
+            "http" if is_loopback(&authority) => {}
             _ => bail!(
                 "public_url 은 https:// 여야 한다(http:// 는 127.0.0.1, localhost 만): {:?}",
                 self.public_url
             ),
         }
-        self.public_url = url.to_string();
+        self.public_url = format!("{scheme}://{authority}");
 
         let path_char = |c: char| c.is_ascii_alphanumeric() || "/-._~".contains(c);
         if !self.resource_path.starts_with('/') || !self.resource_path.chars().all(path_char) {
@@ -113,6 +118,38 @@ impl Config {
             .strip_prefix("http://")
             .is_some_and(is_loopback)
     }
+}
+
+/// `호스트[:포트]` 를 비교할 수 있는 꼴로: 호스트는 소문자, 스킴의 기본 포트는 뗀다.
+/// 호스트가 비었거나 영문·숫자·`.`·`-`·`_` 밖의 글자가 있거나, 포트가 1~65535 의 숫자가 아니면 `None`.
+pub(crate) fn normalized_authority(scheme: &str, authority: &str) -> Option<String> {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+        return None;
+    }
+    let port = match port {
+        None => None,
+        Some(text) => {
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let number: u16 = text.parse().ok().filter(|n| *n > 0)?;
+            let default = match scheme {
+                "https" => Some(443),
+                "http" => Some(80),
+                _ => None,
+            };
+            (Some(number) != default).then_some(number)
+        }
+    };
+    Some(match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
 }
 
 /// `호스트[:포트]` 의 호스트가 `127.0.0.1` 또는 `localhost` 인가.
@@ -152,6 +189,29 @@ mod tests {
         assert!(!c.insecure());
 
         for bad in ["https://h.example/forge", "http://h.example", "ftp://h", ""] {
+            assert!(error_of(bad).contains("public_url"), "{bad:?} 를 받아들였다");
+        }
+
+        // 대문자 호스트와 기본 포트는 정규화하고, 빈 호스트·틀린 포트는 거절한다.
+        for (given, want) in [
+            ("https://Forge.Example.com", "https://forge.example.com"),
+            ("https://forge.example.com:443/", "https://forge.example.com"),
+            ("https://forge.example.com:8443", "https://forge.example.com:8443"),
+            ("http://LOCALHOST:80", "http://localhost"),
+            ("http://127.0.0.1:4788", "http://127.0.0.1:4788"),
+        ] {
+            let mut c = config(given);
+            c.validate().unwrap();
+            assert_eq!(c.public_url, want, "{given}");
+        }
+        for bad in [
+            "https://:443",
+            "https://h.example:abc",
+            "https://h.example:",
+            "https://h.example:0",
+            "https://h.example:65536",
+            "https://[::1]",
+        ] {
             assert!(error_of(bad).contains("public_url"), "{bad:?} 를 받아들였다");
         }
 

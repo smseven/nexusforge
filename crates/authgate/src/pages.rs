@@ -26,7 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 
-use crate::accounts::{AccountView, LoginError, LoginStep, TotpSetup, MIN_PASSWORD_CHARS};
+use crate::accounts::{AccountView, HashSlot, LoginError, LoginStep, TotpSetup, MIN_PASSWORD_CHARS};
 use crate::http::{blocking, Gate};
 use crate::oauth::{AuthRequest, Checked, OAuth};
 use crate::secret::{random_token, same};
@@ -66,6 +66,7 @@ input{display:block;box-sizing:border-box;width:100%;margin-top:.25rem;padding:.
 button{padding:.5rem 1rem;font:inherit;border:0;border-radius:.375rem;background:#1d4ed8;color:#fff;cursor:pointer}
 button.secondary{background:#e7e5e4;color:#1c1917}
 code{word-break:break-all;background:#f5f5f4;padding:.125rem .25rem;border-radius:.25rem}
+pre{max-width:100%;box-sizing:border-box;overflow-x:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#f5f5f4;padding:.5rem;border-radius:.375rem}
 .error{padding:.75rem;background:#fef2f2;color:#991b1b;border-radius:.375rem}
 .unverified{color:#b45309;font-size:.875rem}
 dl{display:grid;grid-template-columns:auto 1fr;gap:.25rem 1rem}
@@ -297,6 +298,12 @@ fn busy(gate: &Gate) -> Response {
     message(gate, StatusCode::INTERNAL_SERVER_ERROR, "오류", text)
 }
 
+/// 비밀번호를 확인할 자리가 나지 않았다(동시에 확인하는 수의 한도). 기다리지 않고 503 으로 끝낸다.
+fn hashing_busy(gate: &Gate) -> Response {
+    let text = "지금은 로그인 요청이 많아 처리하지 못했습니다. 잠시 뒤 다시 시도하세요.";
+    message(gate, StatusCode::SERVICE_UNAVAILABLE, "잠시 기다리세요", text)
+}
+
 fn too_many(gate: &Gate) -> Response {
     let text = "로그인 시도가 너무 많습니다. 1분 뒤 다시 시도하세요.";
     message(gate, StatusCode::TOO_MANY_REQUESTS, "잠시 기다리세요", text)
@@ -330,6 +337,7 @@ fn login_failure(error: LoginError, now: u64) -> String {
     match error {
         LoginError::Locked { until, .. } => locked_message(until, now),
         LoginError::Invalid | LoginError::Disabled => "아이디나 비밀번호가 맞지 않습니다.".into(),
+        LoginError::Busy => "지금은 로그인 요청이 많아 처리하지 못했습니다. 잠시 뒤 다시 시도하세요.".into(),
     }
 }
 
@@ -343,7 +351,7 @@ fn audit_failure(oauth: &OAuth, error: LoginError, account_id: Option<&str>, che
         (Some(_), LoginError::Disabled) => "disabled",
         (Some(_), _) => check,
     };
-    if matches!(error, LoginError::Locked { started: false, .. }) {
+    if matches!(error, LoginError::Locked { started: false, .. } | LoginError::Busy) {
         return;
     }
     oauth.audit("login_failed", account_id, None, Some(addr), Some(reason));
@@ -415,11 +423,14 @@ async fn login_post(State(gate): State<Gate>, request: Request) -> Response {
     };
     let id = field(&form, "id").trim().to_string();
     let password = field(&form, "password").to_string();
+    // argon2 를 돌릴 자리를 블로킹 스레드 밖에서 기다린다. 오래 나지 않으면 기다리지 않고 503 이다.
+    let Some(slot) = HashSlot::acquire().await else { return hashing_busy(&gate) };
     let accounts = gate.accounts().clone();
     let oauth = gate.oauth().clone();
     let (who, from) = (id.clone(), addr.clone());
     let Some(result) = blocking(move || {
-        let result = accounts.check_password(&who, &password);
+        let result = accounts.check_password_holding(&slot, &who, &password);
+        drop(slot);
         // 계정이 있는지는 기록에만 쓴다. 맞든 틀리든, 있든 없든 같은 일(조회 한 번, 기록 한 줄)을 해
         // 응답과 응답 시간으로는 드러나지 않게 한다.
         let known = accounts.exists(&who);
@@ -520,6 +531,7 @@ async fn totp_post(State(gate): State<Gate>, request: Request) -> Response {
         let text = match error {
             LoginError::Locked { until, .. } => locked_message(until, gate.clock().now()),
             LoginError::Invalid | LoginError::Disabled => "코드가 맞지 않습니다.".to_string(),
+            LoginError::Busy => "잠시 뒤 다시 시도하세요.".to_string(),
         };
         return totp_form(&gate, &entry.csrf, &next, Some(&text));
     }
@@ -686,6 +698,10 @@ async fn change_password(
     }
     let need_current = !(entry.stage == Stage::Setup && account.must_change_password);
     let current = field(form, "current_password").to_string();
+    // 지금 비밀번호 확인과 새 비밀번호 해시를 한 자리에서 차례로 한다.
+    let Some(slot) = HashSlot::acquire().await else {
+        return Err("지금은 요청이 많아 처리하지 못했습니다. 잠시 뒤 다시 시도하세요.".into());
+    };
     let accounts = gate.accounts().clone();
     let id = account.id.clone();
     let now = gate.clock().now();
@@ -693,7 +709,7 @@ async fn change_password(
     let from = addr.to_string();
     let result = blocking(move || {
         if need_current {
-            if let Err(error) = accounts.check_password(&id, &current) {
+            if let Err(error) = accounts.check_password_holding(&slot, &id, &current) {
                 // 로그인이 아니므로 실패는 적지 않지만, 이 실패로 계정이 잠겼으면 잠금은 적는다.
                 if matches!(error, LoginError::Locked { started: true, .. }) {
                     oauth.audit("login_locked", Some(&id), None, Some(&from), Some("password"));
@@ -704,7 +720,7 @@ async fn change_password(
                 });
             }
         }
-        accounts.change_password(&id, &new).map_err(|_| {
+        accounts.change_password_holding(&slot, &id, &new).map_err(|_| {
             format!("비밀번호를 바꾸지 못했습니다. {MIN_PASSWORD_CHARS}자 이상으로 정하세요.")
         })
     })
@@ -733,6 +749,8 @@ async fn enroll(
         return Err("코드가 맞지 않습니다. 앱에 지금 나온 코드를 적으세요.".into());
     }
     gate.sessions().set_totp(value, None);
+    // 새 OTP 로 등록을 마친 세션 말고, 이 계정의 다른 세션(관리자가 OTP 를 초기화하기 전의 것)은 지운다.
+    gate.sessions().remove_others(&account.id, value);
     Ok(())
 }
 

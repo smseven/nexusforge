@@ -61,10 +61,14 @@ axum::serve(listener, public.into_make_service_with_connect_info::<SocketAddr>()
 
 `into_make_service_with_connect_info::<SocketAddr>()` 로 띄워야 접속 주소별 한도가 주소를 안다.
 그러지 않으면 모든 요청이 한 주소(`unknown`)로 세어진다. 앞단 프록시 뒤라면 `trusted_proxy: true`
-로 `X-Forwarded-For` 의 마지막 값을 쓴다. 프록시가 그 헤더를 덮어쓰지 않는다면 켜지 않는다.
+로 `X-Forwarded-For` 의 마지막 값(헤더가 여럿이면 마지막 헤더의 마지막 값)을 쓴다. 프록시가 그 헤더를
+덮어쓰지 않는다면 켜지 않는다. 주소별 한도는 IPv6 를 /64 하나로 묶어 세고, IPv4 를 담은 IPv6 주소는 그 IPv4
+로 센다(`limit_key`).
 
 `public_url` 은 `https://` 여야 한다. 시험용으로 `http://127.0.0.1:포트`, `http://localhost:포트`
-만 받는다. 이때는 쿠키 이름이 `authgate_session` 이 되고 `Secure` 가 빠진다.
+만 받는다. 이때는 쿠키 이름이 `authgate_session` 이 되고 `Secure` 가 빠진다. `validate` 는 호스트를
+소문자로, 스킴의 기본 포트를 떼어 정규화하고(빈 호스트, 숫자가 아닌 포트는 거절), `host_guard` 는 요청의
+`Host` 도 같은 꼴로 바꿔 비교한다(`Host: h:443` 은 `https://h` 와 같다).
 
 ### bearer 로 보호한 경로
 
@@ -135,9 +139,11 @@ async fn hello_post(
 `gate.admin()` 은 HTTP 가 아닌 함수다. 앱의 관리 화면에서 부른다.
 
 - `add_account(id, name, email, role)` → 임시 비밀번호(돌려줄 뿐 어디에도 남기지 않는다)
-- `reset_password(id)` → 임시 비밀번호. 그 계정의 토큰 묶음을 모두 지운다
-- `reset_totp(id)`, `set_disabled(id, bool)`(비활성이면 토큰 묶음을 지우고 세션도 바로 끊긴다),
-  `set_role(id, role)`, `accounts()`
+- `reset_password(id)` → 임시 비밀번호. 그 계정의 토큰 묶음, 브라우저 세션, 쓰지 않은 인가 코드를 모두 지운다
+- `reset_totp(id)`(세션과 쓰지 않은 인가 코드를 지운다), `set_disabled(id, bool)`(비활성이면 토큰 묶음,
+  세션, 쓰지 않은 인가 코드를 지운다. 다시 켜도 예전 세션은 살아나지 않는다), `set_role(id, role)`, `accounts()`
+- 비밀번호를 해시하는 관리 함수(`add_account`, `reset_password`)는 해시 자리(아래)를 기다릴 수 있으니
+  비동기 앱에서는 블로킹 스레드(`spawn_blocking`)에서 부른다.
 - `grants()`, `revoke_grant(grant_id)`: 연결(갱신할 수 있는 토큰 묶음) 목록과 폐기
 
 `gate.audit(kind, account_id, detail)` 은 앱의 일을 authgate 의 감사 기록(`audit.jsonl`)에 한 줄 남긴다. 비밀값은 넣지 않는다.
@@ -164,7 +170,13 @@ async fn hello_post(
 - 비밀번호 → TOTP 코드. 새 계정이나 비밀번호를 재설정한 계정은 비밀번호를 바꾸고, TOTP 가 없으면
   등록해야 로그인이 끝난다. 그 전의 세션은 `/login/totp`, `/account`, `/logout` 에만 쓰인다.
 - 계정당 연속 5번 실패하면 15분 잠긴다. 접속 주소당 로그인 시도(비밀번호, TOTP)는 분당 10번이다.
-  실패 글은 아이디가 있는지 드러내지 않는다.
+  실패 글은 아이디가 있는지 드러내지 않는다. 32바이트보다 긴 아이디는 실패 기록에 넣지 않는다.
+- argon2 는 한 번에 약 19 MiB 를 쓴다. 비밀번호 해시와 확인은 프로세스 전체에서 동시에 `HASH_SLOTS`(4)개까지만
+  돈다(`HashSlot`). 로그인 페이지는 자리를 `HASH_WAIT`(3초)까지만 블로킹 스레드 밖에서 기다리고, 넘으면 503
+  쪽지로 끝낸다. 동기 호출(관리 함수)은 `BLOCKING_HASH_WAIT`(60초)까지 기다린다.
+- 관리 함수의 잠금 순서는 계정 → 클라이언트 → 인가 코드 → 토큰 묶음이다. 세션 표는 다른 잠금을 쥔 채
+  쥐지 않는 마지막 잠금이다. 코드를 토큰으로 바꿀 때는 토큰 묶음 잠금을 쥔 채 계정을 다시 읽어, 비활성이거나
+  비밀번호 변경·TOTP 등록이 남은 계정이면 거절한다. TOTP 를 새로 등록하면 그 세션 말고 그 계정의 다른 세션을 지운다.
 - 세션 쿠키 `__Host-authgate_session`: `Secure; HttpOnly; SameSite=Lax; Path=/`,
   `Max-Age` 는 `Config::session_ttl`(기본 8시간). 값은 256비트 난수이고 서버는 그 SHA-256 만
   메모리에 둔다. 로그인 단계가 바뀔 때마다 값을 새로 만든다. 요청마다 계정을 다시 읽어 비활성
@@ -220,6 +232,8 @@ let gate = Gate::open_with(config, store, Arc::new(authgate::secret::SystemClock
 - 세션, 인가 코드, 한도와 잠금 카운터는 메모리에 있다. 서버를 다시 시작하면 모두 로그아웃되고
   카운터가 처음부터 다시 센다. 여러 프로세스로 나눠 띄우면 각자 따로 센다.
 - 공개 클라이언트만 받는다. 클라이언트 이름은 클라이언트가 스스로 적은 것이라 동의 화면에
-  "확인되지 않은 이름" 으로 보인다.
+  "확인되지 않은 이름" 으로 보인다. 등록은 주소당 시간당 20건, 전체 500건이다. 표가 차면 토큰을 한 번도
+  받지 않은 가장 오래된 클라이언트를 지우고 받고, 모든 클라이언트가 토큰을 받은 적이 있을 때만 거절한다.
+- 감사 기록을 쓰지 못하면 요청은 그대로 처리하고 표준 오류에 한 줄(종류와 이유)만 남긴다.
 - 페이지 글은 한국어이고, 스타일시트만 `Config::stylesheet` 로 바꿀 수 있다.
 - QR 그림은 만들지 않는다. TOTP 등록 화면은 비밀키와 `otpauth://` 주소를 글로 보여 준다.
