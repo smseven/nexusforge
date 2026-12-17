@@ -71,7 +71,8 @@ export const api = {
   review: (runId: string) => request<{ review: ApprovalReview | null }>(`/api/runs/${runId}/review`),
   archiveUrl: (runId: string) => `${BASE}/api/runs/${runId}/archive`,
   exportTo: (runId: string, path: string) => request<{ path: string }>(`/api/runs/${runId}/export`, { path }),
-  openWith: (runId: string, opener: 'folder' | 'editor') => request<{ ok: boolean }>(`/api/runs/${runId}/open`, { with: opener }),
+  openWith: (runId: string, opener: 'folder' | 'editor', confirmRepositories = false) =>
+    request<{ ok: boolean }>(`/api/runs/${runId}/open`, { with: opener, confirmRepositories }),
   pin: (runId: string, pinned: boolean) => request<{ pinned: boolean }>(`/api/runs/${runId}/pin`, { pinned }),
   uncommitted: () => request<{ counts: Record<string, number> }>('/api/runs/uncommitted'),
   stats: () => request<Dashboard>('/api/stats'),

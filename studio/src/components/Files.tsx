@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 
-import { api } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 import type { WorkspaceFile } from '@/lib/types';
 
 /** 한 번에 그리는 파일 수. 큰 저장소에서 목록이 화면을 멈추게 하지 않는다. */
@@ -30,6 +30,11 @@ export function Files({
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
+  /** VS Code 로 열기 전에 서버가 찾은, 에이전트가 만들었을 수 있는 git 저장소. 사람이 확인해야 연다. */
+  const [repoWarning, setRepoWarning] = useState<{ message: string; places: string[]; total: number } | null>(null);
+
+  // 다른 실행으로 옮기면 앞 실행의 저장소 경고는 지운다.
+  useEffect(() => setRepoWarning(null), [runId]);
 
   useEffect(() => {
     if (!runId) {
@@ -71,13 +76,24 @@ export function Files({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request?.n]);
 
-  const openWith = (opener: 'folder' | 'editor') => {
+  /** `confirmRepositories` 는 저장소 경고를 본 사람이 "그래도 열기"를 눌렀을 때만 참이다. */
+  const openWith = (opener: 'folder' | 'editor', confirmRepositories = false) => {
     if (!runId) return;
     setNotice(null);
+    setError(null);
+    setRepoWarning(null);
     api
-      .openWith(runId, opener)
+      .openWith(runId, opener, confirmRepositories)
       .then(() => setNotice(opener === 'folder' ? '탐색기에서 열었습니다.' : 'VS Code 로 열었습니다.'))
-      .catch((e: Error) => setError(e.message));
+      .catch((e: Error) => {
+        if (e instanceof ApiError && e.status === 409 && Array.isArray(e.body.repositories)) {
+          const places = e.body.repositories.map(String);
+          const total = typeof e.body.total === 'number' ? e.body.total : places.length;
+          setRepoWarning({ message: e.message, places, total });
+        } else {
+          setError(e.message);
+        }
+      });
   };
 
   const show = (path: string) => {
@@ -137,6 +153,30 @@ export function Files({
           VS Code 로 열기
         </button>
       </div>
+      <p className="panel-note">
+        VS Code 가 이 폴더를 신뢰할지 물으면 &lsquo;신뢰하지 않음&rsquo;(제한 모드)을 고르세요. 에이전트는 작업 폴더의 <code>.git</code> 을 바꿀 수 있고,
+        신뢰한 폴더에서는 VS Code 의 git 기능이 그 설정대로 이 PC 에서 git 을 실행합니다.
+      </p>
+      {repoWarning && (
+        <div className="msg-bad" role="alert">
+          <p>{repoWarning.message}</p>
+          <ul>
+            {repoWarning.places.map((place) => (
+              <li key={place}>
+                <code>{place}</code>
+              </li>
+            ))}
+          </ul>
+          {repoWarning.total > repoWarning.places.length && <p>외 {repoWarning.total - repoWarning.places.length}곳</p>}
+          <p>그 폴더를 지우거나 옮긴 뒤 다시 여는 것이 안전합니다. 그래도 열려면 VS Code 에서 이 폴더를 신뢰하지 마세요.</p>
+          <button className="btn" onClick={() => openWith('editor', true)}>
+            확인했습니다. 그래도 VS Code 로 열기
+          </button>{' '}
+          <button className="btn btn-ghost" onClick={() => setRepoWarning(null)}>
+            취소
+          </button>
+        </div>
+      )}
       {notice && <p className="msg-ok" role="status">{notice}</p>}
       {error && <p className="msg-bad">{error}</p>}
       {files.length > FILTER_FROM && (

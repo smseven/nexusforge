@@ -726,6 +726,24 @@ impl RepoLink {
         Ok(admin)
     }
 
+    /// 작업 폴더 맨 위의 `.git` 이 연결할 때 git 이 만든 그대로인지: 링크가 아닌 파일이고, `gitdir:` 가 고정한
+    /// worktree 관리 폴더를 가리킨다. 편집기로 열기 전에 에이전트가 만든 저장소가 없는지 볼 때 쓴다(git 은 부르지 않는다).
+    /// 에이전트는 그 뒤에도 바꿀 수 있으므로 지금 이 순간의 확인일 뿐이다.
+    pub fn pinned_dot_git(&self, workspace: &Path) -> bool {
+        let Ok(admin) = self.admin(workspace) else { return false };
+        let dot_git = workspace.join(".git");
+        if !std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(&dot_git) else { return false };
+        let Some(target) = text.trim().strip_prefix("gitdir:").map(str::trim) else { return false };
+        let target = workspace.join(target);
+        match (std::fs::canonicalize(target), std::fs::canonicalize(admin)) {
+            (Ok(found), Ok(expected)) => found == expected,
+            _ => false,
+        }
+    }
+
     /// 작업 폴더를 다루는 git. 저장소를 작업 폴더에서 찾지 않고 고정한 관리 폴더와 작업 폴더를 직접 준다.
     fn git(&self, workspace: &Path) -> Result<Command> {
         let admin = self.admin(workspace)?;

@@ -74,6 +74,35 @@ async fn only_this_pc_and_this_page_may_call_the_api() {
     assert_eq!(status(&app, request("POST", "/api/runs/x/stop", &local, None)).await, StatusCode::NOT_FOUND);
 }
 
+/// 작업 폴더에 에이전트가 만들었을 수 있는 git 저장소(맨 위나 깊은 곳의 `.git`)가 있으면 VS Code 로 열지 않고 409 와
+/// 그 자리를 돌려준다. 사람의 확인(`confirmRepositories`)이 있어야 연다(여기서는 실제로 열지 않으므로 보내지 않는다).
+#[tokio::test]
+async fn opening_in_the_editor_stops_at_repositories_an_agent_could_have_made() {
+    let (app, _) = app("open-editor");
+    let local = [("host", "127.0.0.1:4777")];
+    let body = r#"{"sopId":"fullstack-feature","goal":"편집기로 열기"}"#;
+    let (code, started) = json(&app, request("POST", "/api/runs", &local, Some(body))).await;
+    assert_eq!(code, StatusCode::OK, "{started}");
+    let id = started["runId"].as_str().unwrap().to_string();
+    let _ = status(&app, request("POST", &format!("/api/runs/{id}/stop"), &local, None)).await;
+    let workspace: PathBuf = {
+        let (_, files) = json(&app, request("GET", &format!("/api/runs/{id}/files"), &local, None)).await;
+        PathBuf::from(files["workspace"].as_str().unwrap())
+    };
+    std::fs::create_dir_all(workspace.join("vendor/lib/.git")).unwrap();
+    std::fs::write(workspace.join(".git"), "gitdir: ../elsewhere\n").unwrap();
+
+    let open = request("POST", &format!("/api/runs/{id}/open"), &local, Some(r#"{"with":"editor"}"#));
+    let (code, reply) = json(&app, open).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["repositories"], serde_json::json!([".git", "vendor/lib/.git"]), "{reply}");
+    assert_eq!(reply["total"], 2);
+    assert!(reply["error"].as_str().unwrap().contains("VS Code"), "{reply}");
+    // 확인 표시가 거짓이면 확인하지 않은 것과 같다.
+    let open = request("POST", &format!("/api/runs/{id}/open"), &local, Some(r#"{"with":"editor","confirmRepositories":false}"#));
+    assert_eq!(status(&app, open).await, StatusCode::CONFLICT);
+}
+
 #[tokio::test]
 async fn workspace_file_api_stays_inside_the_workspace() {
     let (app, data) = app("files");

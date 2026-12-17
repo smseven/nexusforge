@@ -441,6 +441,25 @@ fn push_refuses_commits_the_harness_did_not_make_for_this_run() {
     assert_eq!(git(&origin, &["rev-parse", &link.branch]), next);
 }
 
+/// 작업 폴더 맨 위의 `.git` 이 연결할 때 만든 그대로일 때만 하네스의 것으로 본다(편집기로 열기 전 확인).
+#[test]
+fn only_the_dot_git_file_made_when_attaching_counts_as_the_harness_one() {
+    let (_source, _origin, link, workspace) = linked("dotgit");
+    assert!(link.pinned_dot_git(&workspace));
+    assert_eq!(nexus_core::export::agent_repositories(&workspace, link.pinned_dot_git(&workspace)), Vec::<String>::new());
+    let original = std::fs::read_to_string(workspace.join(".git")).unwrap();
+
+    std::fs::write(workspace.join(".git"), "gitdir: ../somewhere-else\n").unwrap();
+    assert!(!link.pinned_dot_git(&workspace), "다른 곳을 가리키는 .git");
+    std::fs::remove_file(workspace.join(".git")).unwrap();
+    std::fs::create_dir_all(workspace.join(".git")).unwrap();
+    assert!(!link.pinned_dot_git(&workspace), ".git 폴더");
+    assert_eq!(nexus_core::export::agent_repositories(&workspace, link.pinned_dot_git(&workspace)), [".git"]);
+    std::fs::remove_dir_all(workspace.join(".git")).unwrap();
+    std::fs::write(workspace.join(".git"), original).unwrap();
+    assert!(link.pinned_dot_git(&workspace));
+}
+
 /// 실행 기록의 `repo.committed` 에서 하네스가 만든 커밋을 읽는다.
 #[test]
 fn harness_commits_come_from_the_run_record() {

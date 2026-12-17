@@ -198,15 +198,44 @@ pub(super) async fn run_export(
 #[derive(Deserialize)]
 pub(super) struct OpenRequest {
     with: Opener,
+    /// 에이전트가 만들었을 수 있는 git 저장소가 있다는 409 를 본 사람이, 그래도 편집기로 열기로 했는지.
+    /// Studio 의 확인 단계에서 사람이 눌렀을 때만 보낸다.
+    #[serde(default, rename = "confirmRepositories")]
+    confirm_repositories: bool,
 }
 
+/// 409 에 싣는 저장소 자리의 최대 개수
+const REPOSITORIES_SHOWN: usize = 20;
+
 /// 작업 폴더를 이 PC 의 탐색기나 편집기로 연다. 여는 경로는 서버가 정하고, 요청은 프로그램만 고른다.
+/// 편집기(VS Code)면 먼저 작업 폴더에서 에이전트가 만들었을 수 있는 git 저장소(`export::agent_repositories`)를 찾고,
+/// 있으면 열지 않고 409 와 그 자리를 돌려준다. 사람이 확인하고 다시 보낸 요청(`confirmRepositories`)만 연다.
+/// 저장소를 연결한 실행의 맨 위 `.git` 은 하네스가 만든 그대로일 때만(`RepoLink::pinned_dot_git`) 저장소로 세지 않는다.
 pub(super) async fn run_open(
     State(state): State<Shared>,
     Path(id): Path<String>,
     Json(req): Json<OpenRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let run = find_run(&state, &id)?;
+    if req.with == Opener::Editor && !req.confirm_repositories {
+        let run = run.clone();
+        let found = blocking(move || {
+            let workspace = run.workspace();
+            let pinned = run.repo().is_some_and(|link| link.pinned_dot_git(&workspace));
+            Ok(export::agent_repositories(&workspace, pinned))
+        })
+        .await?
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        if !found.is_empty() {
+            let total = found.len();
+            let shown: Vec<String> = found.into_iter().take(REPOSITORIES_SHOWN).collect();
+            let error = format!(
+                "작업 폴더에 에이전트가 만들었을 수 있는 git 저장소가 {total}곳 있어 VS Code 로 열지 않았습니다. \
+VS Code 가 이 폴더를 신뢰하면 그 저장소의 설정대로 git 이 이 PC 에서 실행될 수 있습니다"
+            );
+            return Err((StatusCode::CONFLICT, Json(json!({ "error": error, "repositories": shown, "total": total }))));
+        }
+    }
     blocking(move || export::open(&run.workspace(), req.with))
         .await?
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;

@@ -75,6 +75,43 @@ fn find_editor() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// 편집기로 열기 전에 살펴보는 폴더의 최대 수. 넘으면 끝까지 보지 못했다고 알린다(확인 없이 열지 않는다).
+pub const EDITOR_SCAN_LIMIT: usize = 20_000;
+
+/// VS Code 의 git 기능은 작업 영역을 신뢰하면 폴더에서 찾은 git 저장소의 설정(필터, fsmonitor 등)대로 git 을
+/// 실행한다. 그래서 편집기로 열기 전에 작업 폴더에서 에이전트가 만들었을 수 있는 저장소의 자리(`.git`)를 찾는다.
+/// 맨 위의 `.git` 은 `pinned_root`(저장소를 연결한 실행에서 하네스가 만든 그대로인 것, `RepoLink::pinned_dot_git`)이면
+/// 빼고, 그 밖의 `.git`(파일이든 폴더든 링크든)은 모두 돌려준다. 링크는 따라가지 않고, 빌드 캐시나 `node_modules` 도
+/// 건너뛰지 않는다. 폴더가 [`EDITOR_SCAN_LIMIT`] 개를 넘으면 그 사실을 한 줄로 더한다.
+pub fn agent_repositories(workspace: &Path, pinned_root: bool) -> Vec<String> {
+    let is_dot_git = |name: &str| if cfg!(windows) { name.eq_ignore_ascii_case(".git") } else { name == ".git" };
+    let mut found = Vec::new();
+    let mut pending = vec![(workspace.to_path_buf(), String::new())];
+    let mut visited = 0;
+    while let Some((dir, rel)) = pending.pop() {
+        visited += 1;
+        if visited > EDITOR_SCAN_LIMIT {
+            found.push(format!("(폴더가 {EDITOR_SCAN_LIMIT}개를 넘어 끝까지 확인하지 못했습니다)"));
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else { continue };
+            if is_dot_git(&name) {
+                if !(rel.is_empty() && pinned_root) {
+                    found.push(format!("{rel}{name}"));
+                }
+            } else if kind.is_dir() {
+                // 링크(디렉터리 연결 포함)는 `is_dir` 이 아니다. 따라가지 않는다.
+                pending.push((entry.path(), format!("{rel}{name}/")));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// 작업 폴더를 연다. 경로는 하네스가 정한 것이고, 셸을 거치지 않고 인자 하나로 넘긴다.
 pub fn open(workspace: &Path, opener: Opener) -> Result<()> {
     if !workspace.is_dir() {
@@ -108,6 +145,40 @@ pub fn open(workspace: &Path, opener: Opener) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 편집기로 열기 전에 맨 위와 깊은 곳의 `.git`(파일이든 폴더든)을 찾는다. 하네스가 만든 맨 위의 `.git` 은 빼고,
+    /// 링크는 따라가지 않는다.
+    #[test]
+    fn finds_repositories_an_agent_could_have_made() {
+        let base = std::env::temp_dir().join(format!("nexus-export-repos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(workspace.join("src/deep/er")).unwrap();
+        std::fs::create_dir_all(workspace.join("node_modules/pkg/.git")).unwrap();
+        std::fs::write(workspace.join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::write(workspace.join("src/deep/er/.git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::write(workspace.join("src/plain.txt"), "x\n").unwrap();
+        assert_eq!(agent_repositories(&workspace, false), [".git", "node_modules/pkg/.git", "src/deep/er/.git"]);
+        assert_eq!(agent_repositories(&workspace, true), ["node_modules/pkg/.git", "src/deep/er/.git"]);
+
+        // 링크(권한이 없으면 디렉터리 연결)는 따라가지 않는다.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join(".git")).unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&outside, workspace.join("link")).is_ok() || {
+            Command::new("cmd").args(["/C", "mklink", "/J"]).arg(workspace.join("link")).arg(&outside).output().is_ok_and(|o| o.status.success())
+        };
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, workspace.join("link")).is_ok();
+        assert!(made, "링크(또는 디렉터리 연결)를 만들지 못했다");
+        assert!(workspace.join("link/.git").exists());
+        assert_eq!(agent_repositories(&workspace, true), ["node_modules/pkg/.git", "src/deep/er/.git"]);
+
+        std::fs::remove_dir_all(workspace.join("node_modules")).unwrap();
+        std::fs::remove_file(workspace.join("src/deep/er/.git")).unwrap();
+        assert!(agent_repositories(&workspace, true).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn exports_every_listed_file_without_overwriting() {
