@@ -957,3 +957,157 @@ async fn a_member_lowered_to_viewer_cannot_approve() {
     assert!(!audit_of(&app, &id).iter().any(|e| e["type"] == "approval.resolved"));
     app.built.control.shutdown().await;
 }
+
+/// 로컬 API 로 호스트 실행 하네스의 대화를 만든다. 실행 id.
+async fn start_local_host_chat(app: &RemoteApp) -> String {
+    let body = serde_json::json!({ "engine": "echo", "harnessToml": "[sandbox]\nruntime = 'host'\nallowed_commands = ['node']\n" });
+    let request = Request::post("/api/chat")
+        .header("host", LOCAL_HOST)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let reply = send_request(&app.built.local, request).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str::<serde_json::Value>(&reply.body).unwrap()["sessionId"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn host_runtime_is_refused_without_the_opt_in() {
+    let app = remote_app("host-refused");
+    add_echo_engine(&app);
+    // 루트 harness.toml 에 runtime 이 없으면 호스트 실행이다.
+    std::fs::write(app.root.join("harness.toml"), "[sandbox]\nallowed_commands = ['node']\n").unwrap();
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let before = run_count(&app);
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "start_sop", sop_args("호스트에서")).await);
+    assert!(error && text.contains("allow_host_runtime"), "{text}");
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "start_chat", serde_json::json!({ "engine": "echo" })).await);
+    assert!(error && text.contains("allow_host_runtime"), "{text}");
+    assert_eq!(run_count(&app), before, "실행 기록 폴더가 생기면 안 된다");
+
+    // 이미 있는 실행도 고정한 하네스가 호스트 실행이면 지시할 수 없다.
+    let chat = start_local_host_chat(&app).await;
+    mark_remote(&app, &chat, "kim");
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "send_message", serde_json::json!({ "run_id": chat, "text": "해 줘" })).await);
+    assert!(error && text.contains("allow_host_runtime"), "{text}");
+    assert!(!audit_of(&app, &chat).iter().any(|e| e["type"] == "chat.user"));
+
+    // 반려로 끝난 호스트 실행은 다시 시킬 수 없다.
+    let id = remote_run(&app, "kim").await;
+    until_status(&app, &kim, &id, "waiting_approval").await;
+    let public = app.public();
+    let page = open_page(&mut browser, &app, &id).await;
+    let done = browser.submit(&public, &approve_path(&id), &page.body, &[("decision", "reject"), ("reason", "다시")]).await;
+    assert_eq!(done.location(), approve_path(&id));
+    until_status(&app, &kim, &id, "failed").await;
+    let page = open_page(&mut browser, &app, &id).await;
+    let again = browser.submit(&public, &format!("{}/rework", approve_path(&id)), &page.body, &[]).await;
+    assert_eq!(again.status, StatusCode::FORBIDDEN, "{}", again.body);
+    assert!(again.body.contains("allow_host_runtime"), "{}", again.body);
+    assert!(!audit_of(&app, &id).iter().any(|e| e["type"] == "run.resumed"));
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_runtime_works_with_the_opt_in() {
+    let app = app_with("host-allowed", Some(&format!("{}allow_host_runtime = true\n", remote_toml())));
+    add_echo_engine(&app);
+    std::fs::write(app.root.join("harness.toml"), "[sandbox]\nallowed_commands = ['node']\n").unwrap();
+    let kim = token_for(&app, "kim", "member").await;
+    let (id, _) = start_remote_sop(&app, &kim, sop_args("허용한 호스트")).await;
+    assert_eq!(snapshot_of(&app, &id)["harness"]["sandbox"]["runtime"], "host");
+    let chat = start_remote_chat(&app, &kim).await;
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "send_message", serde_json::json!({ "run_id": chat, "text": "안녕", "wait_seconds": 5 })).await);
+    assert!(!error, "{text}");
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_uppercase_run_id_does_not_open_a_second_copy() {
+    let app = remote_app("upper-id");
+    let viewer = token_for(&app, "park", "viewer").await;
+    let kim = token_for(&app, "kim", "member").await;
+    let id = waiting_run(&app, &kim, sop_args("대문자")).await;
+    let log = std::fs::read_to_string(app.data.join("runs").join(&id).join("audit.jsonl")).unwrap();
+    let upper = id.to_ascii_uppercase();
+    assert_ne!(upper, id, "id 에 a-f 가 하나도 없으면 시험이 되지 않는다");
+    for tool in ["get_run", "get_changes", "list_files"] {
+        let (text, error) = tool_text(&mcp_call(&app, &viewer, tool, serde_json::json!({ "run_id": upper, "wait_seconds": 0 })).await);
+        assert!(error && text.contains("찾을 수 없"), "{tool}: {text}");
+    }
+    let local = Request::get(format!("/api/runs/{upper}/events")).header("host", LOCAL_HOST).body(Body::empty()).unwrap();
+    let reply = send_request(&app.built.local, local).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert_eq!(std::fs::read_to_string(app.data.join("runs").join(&id).join("audit.jsonl")).unwrap(), log, "실행 기록이 바뀌면 안 된다");
+    assert_eq!(status_now(&app, &kim, &id).await, "waiting_approval");
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_only_pages_redirect_to_their_page_on_get() {
+    let app = remote_app("get-redirect");
+    let id = "0123456789ab";
+    for (path, parent) in [(format!("/approve/{id}/rework"), format!("/approve/{id}")), (format!("/publish/{id}/push"), format!("/publish/{id}"))] {
+        let reply = send_request(&app.public(), Request::get(&path).header("host", PUBLIC_HOST).body(Body::empty()).unwrap()).await;
+        assert_eq!(reply.location(), parent, "{path}");
+    }
+    for bad in ["/approve/0123456789AB/rework", "/publish/..%2f..%2fx/push"] {
+        let reply = send_request(&app.public(), Request::get(bad).header("host", PUBLIC_HOST).body(Body::empty()).unwrap()).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{bad}");
+    }
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_and_repeated_approval_forms_are_refused() {
+    let app = remote_app("page-stale");
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = waiting_run(&app, &kim, sop_args("본 것만 승인")).await;
+    let public = app.public();
+    let first = open_page(&mut browser, &app, &id).await;
+    assert!(first.body.contains(r#"name="seq""#), "{}", first.body);
+    let done = browser.submit(&public, &approve_path(&id), &first.body, &[("decision", "reject"), ("reason", "다시")]).await;
+    assert_eq!(done.location(), approve_path(&id));
+    until_status(&app, &kim, &id, "failed").await;
+    let page = open_page(&mut browser, &app, &id).await;
+    let again = browser.submit(&public, &format!("{}/rework", approve_path(&id)), &page.body, &[]).await;
+    assert_eq!(again.location(), approve_path(&id));
+    until_status(&app, &kim, &id, "waiting_approval").await;
+
+    // 앞서 연 탭의 폼(같은 단계, 지난 요청)으로는 새 요청을 승인하지 못한다.
+    let stale = browser.submit(&public, &approve_path(&id), &first.body, &[("decision", "approve")]).await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(status_now(&app, &kim, &id).await, "waiting_approval");
+
+    // 지금 요청은 한 번만 답한다. 같은 폼을 다시 보내면 거절한다.
+    let current = open_page(&mut browser, &app, &id).await;
+    let ok = browser.submit(&public, &approve_path(&id), &current.body, &[("decision", "approve")]).await;
+    assert_eq!(ok.location(), approve_path(&id));
+    let twice = browser.submit(&public, &approve_path(&id), &current.body, &[("decision", "reject"), ("reason", "늦은 반려")]).await;
+    assert_eq!(twice.status, StatusCode::CONFLICT, "{}", twice.body);
+    let answers = audit_of(&app, &id).into_iter().filter(|e| e["type"] == "approval.resolved").count();
+    assert_eq!(answers, 2, "반려 한 번, 승인 한 번만 남는다");
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn rework_counts_toward_max_active_runs() {
+    let app = app_with("rework-limit", Some(&format!("{}max_active_runs = 1\n", remote_toml())));
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let first = waiting_run(&app, &kim, sop_args("첫 번째")).await;
+    let public = app.public();
+    let page = open_page(&mut browser, &app, &first).await;
+    browser.submit(&public, &approve_path(&first), &page.body, &[("decision", "reject"), ("reason", "다시")]).await;
+    until_status(&app, &kim, &first, "failed").await;
+    // 다른 실행이 자리를 차지했다(승인 대기도 진행 중으로 센다).
+    let second = waiting_run(&app, &kim, sop_args("두 번째")).await;
+    let page = open_page(&mut browser, &app, &first).await;
+    let refused = browser.submit(&public, &format!("{}/rework", approve_path(&first)), &page.body, &[]).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(refused.body.contains("max_active_runs") && refused.body.contains("승인을 기다리는"), "{}", refused.body);
+    assert!(!audit_of(&app, &first).iter().any(|e| e["type"] == "run.resumed"));
+    assert_eq!(status_now(&app, &kim, &first).await, "failed");
+    let (text, error) = tool_text(&mcp_call(&app, &kim, "stop_run", serde_json::json!({ "run_id": second })).await);
+    assert!(!error, "{text}");
+    app.built.control.shutdown().await;
+}

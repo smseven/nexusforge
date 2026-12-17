@@ -31,6 +31,10 @@ pub struct RemoteConfig {
     /// 원격으로 시작해 진행 중인 실행(대화 포함)의 최대 수
     #[serde(default = "default_max_active_runs")]
     pub max_active_runs: usize,
+    /// 하네스가 호스트에서 명령을 실행하는(`runtime = "host"`) 실행을 원격으로 시작·지시·재작업할 수 있는지.
+    /// 기본은 false 다. 호스트 실행이면 원격 팀원의 지시가 이 PC 에서 그대로 실행된다.
+    #[serde(default)]
+    pub allow_host_runtime: bool,
     #[serde(default, rename = "project")]
     pub projects: Vec<Project>,
 }

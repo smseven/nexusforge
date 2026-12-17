@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use authgate::Identity;
 use nexus_core::brief::BRIEF_LIMIT;
-use nexus_core::config::HarnessConfig;
+use nexus_core::config::{HarnessConfig, Runtime};
 use nexus_core::engine::Run;
 
 use super::read::report;
@@ -73,13 +73,48 @@ fn workplace(state: &Shared, project: Option<&str>) -> Result<(Option<PathBuf>, 
     Ok((Some(project.repo_path), Some(harness), name))
 }
 
+/// 하네스가 호스트에서 명령을 실행하면(`runtime = "host"`) 원격 팀원의 지시가 이 PC 에서 그대로 실행되고,
+/// 에이전트가 이 PC 의 로컬 API 에 닿을 수 있다. `remote.toml` 의 `allow_host_runtime = true` 일 때만 받는다.
+/// 시작할 때는 쓸 하네스로, 지시·재작업할 때는 실행 설정 스냅샷의 하네스로 본다(설정을 끄면 기존 실행에도 바로 적용된다).
+pub(crate) fn host_runtime_allowed(state: &Shared, harness: &HarnessConfig) -> Result<(), String> {
+    let allowed = state.remote.as_ref().is_some_and(|remote| remote.config.allow_host_runtime);
+    if harness.sandbox.runtime == Runtime::Host && !allowed {
+        return Err("이 하네스는 명령을 컨테이너가 아닌 이 PC 에서 바로 실행합니다(runtime = \"host\"). \
+원격 요청으로는 이런 실행을 시작하거나 이어 갈 수 없습니다. 이 PC 의 운영자에게 Docker 하네스를 쓰게 하거나 \
+remote.toml 의 allow_host_runtime 을 확인해 달라고 하세요."
+            .into());
+    }
+    Ok(())
+}
+
+/// 실행 설정 스냅샷의 하네스로 `host_runtime_allowed` 를 본다. 스냅샷을 읽을 수 없으면 거절한다.
+pub(crate) fn frozen_runtime_allowed(state: &Shared, run: &Run) -> Result<(), String> {
+    let snapshot = nexus_core::snapshot::RunSnapshot::load(run.dir()).map_err(|e| {
+        eprintln!("원격: 실행 {} 의 설정 스냅샷을 읽지 못했습니다: {e:#}", run.id);
+        "이 실행의 하네스 설정을 읽을 수 없어 이어 갈 수 없습니다".to_string()
+    })?;
+    host_runtime_allowed(state, &snapshot.settings.harness)
+}
+
+/// 프로젝트가 정하지 않았으면 루트의 harness.toml 을 읽어, 시작에 쓸 하네스를 정한다.
+fn resolved_harness(state: &Shared, harness: Option<HarnessConfig>) -> Result<HarnessConfig, String> {
+    match harness {
+        Some(harness) => Ok(harness),
+        None => HarnessConfig::load(&state.cfg.root).map_err(|e| {
+            eprintln!("원격 시작: harness.toml 을 읽지 못했습니다: {e:#}");
+            "이 PC 의 하네스 설정(harness.toml)을 읽을 수 없습니다. 이 PC 의 운영자에게 알려 주세요.".to_string()
+        }),
+    }
+}
+
 /// 원격으로 시작해 일하고 있는 실행이 상한에 닿았으면 거절한다.
-fn within_limit(state: &Shared, remote: &Remote) -> Result<(), String> {
+pub(super) fn within_limit(state: &Shared, remote: &Remote) -> Result<(), String> {
     let max = remote.config.max_active_runs;
     let active = active_remote_runs(state);
     if active >= max {
         return Err(format!(
             "원격으로 시작해 진행 중인 실행이 {active}개로 상한({max}개, remote.toml 의 max_active_runs)에 닿았습니다. \
+승인을 기다리는 실행도 진행 중으로 셉니다. 승인 페이지에서 답하거나 실행을 멈추면 자리가 납니다. \
 진행 중인 실행이 끝나거나 멈춘 뒤에 다시 하세요."
         ));
     }
@@ -102,12 +137,14 @@ fn last_seq(run: &Run) -> u64 {
 pub(crate) async fn start_sop(state: &Shared, who: &Identity, request: SopRequest) -> Reply {
     let remote = remote_of(state)?;
     let (repo_path, harness, harness_name) = workplace(state, request.project.as_deref())?;
+    let harness = resolved_harness(state, harness)?;
+    host_runtime_allowed(state, &harness)?;
     let _one_at_a_time = remote.starting.lock().await;
     within_limit(state, remote)?;
     let run = begin_sop(state, SopStart {
         sop_id: request.sop_id,
         goal: request.goal,
-        harness,
+        harness: Some(harness),
         harness_name,
         engine: request.engine.filter(|e| !e.trim().is_empty()),
         model: request.model,
@@ -125,12 +162,14 @@ pub(crate) async fn start_sop(state: &Shared, who: &Identity, request: SopReques
 pub(crate) async fn start_chat(state: &Shared, who: &Identity, request: ChatRequest) -> Reply {
     let remote = remote_of(state)?;
     let (repo_path, harness, harness_name) = workplace(state, request.project.as_deref())?;
+    let harness = resolved_harness(state, harness)?;
+    host_runtime_allowed(state, &harness)?;
     // 지시를 기다리는 대화는 세지 않으므로 시작은 상한과 상관없다. 시작과 지시가 섞이지 않게 차례만 지킨다.
     let _one_at_a_time = remote.starting.lock().await;
     let session = begin_chat(state, ChatStart {
         engine: request.engine,
         model: request.model,
-        harness,
+        harness: Some(harness),
         harness_name,
         repo_path,
         brief: request.brief,
@@ -152,6 +191,7 @@ pub(crate) async fn send_message(state: &Shared, who: &Identity, id: &str, text:
     if length > BRIEF_LIMIT {
         return Err(format!("지시가 너무 깁니다({length}자). {BRIEF_LIMIT}자 이하로 줄이세요"));
     }
+    frozen_runtime_allowed(state, &run)?;
     let before = last_seq(&run);
     {
         let _one_at_a_time = remote.starting.lock().await;

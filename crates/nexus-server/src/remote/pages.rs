@@ -15,7 +15,7 @@ use axum::extract::rejection::FormRejection;
 use axum::extract::{FromRef, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Form, Router};
 use nexus_core::engine::Run;
 use nexus_core::guardrails;
@@ -25,7 +25,7 @@ use nexus_core::snapshot::RunSnapshot;
 use serde::Deserialize;
 
 use super::read::{harness_of, hide_source, is_simulated, CONTENT_LIMIT};
-use super::{account_actor, publish, remote_run, scrub, summary};
+use super::{account_actor, publish, remote_run, run, scrub, summary};
 use crate::{answer_approval, begin_resume, ApiError, Shared, REASON_LIMIT};
 
 /// 페이지에 보여 주는 최근 기록 줄 수
@@ -50,10 +50,26 @@ impl FromRef<Pages> for Gate {
 pub(crate) fn router(state: Shared, gate: Gate) -> Router {
     Router::new()
         .route("/approve/{id}", get(page).post(answer))
-        .route("/approve/{id}/rework", post(rework))
+        .route("/approve/{id}/rework", get(to_approve).post(rework))
         .route("/publish/{id}", get(publish::page).post(publish::publish))
-        .route("/publish/{id}/push", post(publish::push))
+        .route("/publish/{id}/push", get(to_publish).post(publish::push))
         .with_state(Pages { state, gate })
+}
+
+/// POST 만 받는 경로를 GET 으로 열면(로그인한 뒤 `next` 로 돌아온 경우) 그 페이지로 보낸다.
+async fn to_approve(Path(id): Path<String>) -> Response {
+    parent_page("/approve", &id)
+}
+
+async fn to_publish(Path(id): Path<String>) -> Response {
+    parent_page("/publish", &id)
+}
+
+fn parent_page(base: &str, id: &str) -> Response {
+    if !nexus_core::engine::is_run_id(id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Redirect::to(&format!("{base}/{id}")).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -61,6 +77,8 @@ pub(crate) fn router(state: Shared, gate: Gate) -> Router {
 struct AnswerForm {
     csrf: String,
     step_id: String,
+    /// 페이지가 보여 준 승인 요청(`approval.requested`)의 이벤트 번호. 그 뒤에 요청이 바뀌었으면 답하지 않는다.
+    seq: String,
     /// `approve` 또는 `reject`
     decision: String,
     reason: String,
@@ -168,6 +186,12 @@ async fn answer(
         "reject" => false,
         _ => return bad_request(&pages.gate),
     };
+    // 본 요청에만 답한다. 반려 뒤 다시 요청됐거나(같은 단계라도) 이미 답한 요청이면 거절한다.
+    let seen = pending_request(&run.events()).is_some_and(|(step, seq)| step == form.step_id && form.seq.trim().parse::<u64>().ok() == Some(seq));
+    if !seen {
+        let text = "이 페이지를 연 뒤에 승인 요청이 바뀌었거나 이미 답했습니다. 페이지를 새로 열어 지금 요청을 확인하세요.";
+        return message(&pages.gate, StatusCode::CONFLICT, "답할 수 없습니다", text);
+    }
     // 승인에는 사유를 싣지 않는다(로컬 Studio 도 반려에만 사유를 받는다).
     let reason = (!approved).then_some(form.reason);
     if let Err(e) = answer_approval(&run, &form.step_id, approved, reason, Some(account_actor(&session.account))) {
@@ -197,11 +221,33 @@ async fn rework(
         let text = "반려로 끝난 실행만 다시 시킬 수 있습니다. 페이지를 새로 열어 지금 상태를 확인하세요.";
         return message(&pages.gate, StatusCode::CONFLICT, "다시 시킬 수 없습니다", text);
     }
+    // 실행 설정 스냅샷의 하네스가 호스트 실행이면 `allow_host_runtime` 없이는 다시 시키지 않는다.
+    if let Err(text) = run::frozen_runtime_allowed(&pages.state, &run) {
+        return message(&pages.gate, StatusCode::FORBIDDEN, "다시 시킬 수 없습니다", &text);
+    }
+    let Some(remote) = pages.state.remote.as_ref() else {
+        return message(&pages.gate, StatusCode::SERVICE_UNAVAILABLE, "다시 시킬 수 없습니다", "원격 접속이 꺼져 있습니다");
+    };
+    // 다시 시킨 실행도 진행 중으로 센다. 시작·지시와 같은 차례를 지키고 `max_active_runs` 를 넘기지 않는다.
+    let _one_at_a_time = remote.starting.lock().await;
+    if let Err(text) = run::within_limit(&pages.state, remote) {
+        return message(&pages.gate, StatusCode::CONFLICT, "다시 시킬 수 없습니다", &text);
+    }
     // 로컬 Studio 의 재개(`resume_run`)와 같은 길이다. 재작업 단계부터 다시 하고, 누른 사람을 `run.resumed` 에 남긴다.
     if let Err(e) = begin_resume(&pages.state, &run.id, Some(account_actor(&session.account))) {
         return refused(&pages, &run, e);
     }
     back_to(&run)
+}
+
+/// 지금 답을 기다리는 승인 요청: (단계 id, 그 요청 이벤트의 번호).
+fn pending_request(events: &[RunEvent]) -> Option<(String, u64)> {
+    let step = summary::pending_approval(events)?;
+    let seq = events.iter().rev().find_map(|e| match &e.body {
+        EventBody::ApprovalRequested { step_id, .. } if *step_id == step => Some(e.seq),
+        _ => None,
+    })?;
+    Some((step, seq))
 }
 
 /// 반려한 뒤 실행이 실패로 끝나기를 잠깐 기다린다.
@@ -378,7 +424,12 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session) -> String {
             }
         }
 
-        let step = format!(r#"<input type="hidden" name="step_id" value="{}">"#, escape(&step_id));
+        let seq = pending_request(&events).map(|(_, seq)| seq).unwrap_or_default();
+        let step = format!(
+            r#"<input type="hidden" name="step_id" value="{}">
+<input type="hidden" name="seq" value="{seq}">"#,
+            escape(&step_id)
+        );
         if acting {
             out.push("<h2>답하기</h2>".into());
             out.push(format!(

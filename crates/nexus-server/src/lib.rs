@@ -440,7 +440,7 @@ pub(crate) async fn begin_sop(state: &Shared, start: SopStart) -> Result<Arc<Run
     let attached = work::save_uploads(&attachments::Store::new(run.dir()), &uploads)
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     let requested_by = start.requested_by;
-    save_snapshot(&run, RunSettings {
+    let saved = save_snapshot(&run, RunSettings {
         kind: RunKind::Sop,
         engine: start.engine.clone(),
         model: start.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
@@ -451,6 +451,10 @@ pub(crate) async fn begin_sop(state: &Shared, start: SopStart) -> Result<Arc<Run
         brief: None,
         skills: Some(skills.clone()),
     }, requested_by.clone());
+    if let Err(e) = saved {
+        discard_run(run).await;
+        return Err(e);
+    }
     if let Some((folder, prepared)) = &reference {
         run.attach_reference(folder, &prepared.summary());
     }
@@ -481,11 +485,30 @@ fn find_sop_run(state: &Shared, id: &str) -> Result<(Arc<Run>, SopRun), ApiError
     Ok((run, ctx))
 }
 
-/// 실행 설정 스냅샷을 실행 기록 폴더에 남긴다. 남기지 못해도 실행은 시작한다
+/// 실행 설정 스냅샷을 실행 기록 폴더에 남긴다. 로컬 실행은 남기지 못해도 시작한다
 /// (그 실행은 서버를 다시 시작한 뒤에 읽기 전용으로만 열린다). 요청자는 원격으로 시작한 실행에만 있다.
-fn save_snapshot(run: &Run, settings: RunSettings, requested_by: Option<Actor>) {
-    if let Err(e) = RunSnapshot::new(settings).and_then(|snapshot| snapshot.with_requester(requested_by).save(run.dir())) {
-        eprintln!("실행 {} 의 설정 스냅샷을 남기지 못했습니다: {e:#}", run.id);
+/// 원격 실행은 스냅샷이 누구의 실행인지의 근거이므로, 남기지 못하면 오류이고 부르는 쪽이 실행을 지운다.
+fn save_snapshot(run: &Run, settings: RunSettings, requested_by: Option<Actor>) -> Result<(), ApiError> {
+    let remote = requested_by.is_some();
+    match RunSnapshot::new(settings).and_then(|snapshot| snapshot.with_requester(requested_by).save(run.dir())) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("실행 {} 의 설정 스냅샷을 남기지 못했습니다: {e:#}", run.id);
+            if remote {
+                Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, "실행 설정을 남기지 못해 시작하지 않았습니다. 이 PC 의 운영자에게 알려 주세요"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 시작하다 그만둔 실행을 지운다(작업 폴더, 저장소 worktree). 결과 브랜치는 아직 없다.
+async fn discard_run(run: Arc<Run>) {
+    let id = run.id.clone();
+    let removed = tokio::task::spawn_blocking(move || run.remove()).await;
+    if !matches!(removed, Ok(Ok(()))) {
+        eprintln!("시작하지 못한 실행 {id} 의 기록을 지우지 못했습니다");
     }
 }
 
@@ -937,7 +960,7 @@ pub(crate) async fn begin_chat(state: &Shared, start: ChatStart) -> Result<Arc<C
     let reference = inspect_reference(start.reference_path.as_deref(), &config, &model.media_kinds()).await?;
     let chosen = config.clone();
     let run = create_run(state, &sop.id, start.repo_path.as_deref(), &mut config).await?;
-    save_snapshot(&run, RunSettings {
+    let saved = save_snapshot(&run, RunSettings {
         kind: RunKind::Chat,
         engine: Some(start.engine.clone()),
         model: start.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
@@ -948,6 +971,10 @@ pub(crate) async fn begin_chat(state: &Shared, start: ChatStart) -> Result<Arc<C
         brief: Some(brief.trim().to_string()).filter(|b| !b.is_empty()),
         skills: Some(skills.clone()),
     }, start.requested_by);
+    if let Err(e) = saved {
+        discard_run(run).await;
+        return Err(e);
+    }
     if let Some((folder, prepared)) = &reference {
         run.attach_reference(folder, &prepared.summary());
     }
@@ -1656,4 +1683,35 @@ fn local_router(state: Shared) -> Router {
 pub async fn run(listener: tokio::net::TcpListener, router: Router) -> anyhow::Result<()> {
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_run_whose_snapshot_cannot_be_saved_is_refused() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let sop = load_sops(&root).unwrap().into_iter().find(|s| !s.interactive).unwrap();
+        let data = std::env::temp_dir().join(format!("nexus-snapshot-fail-{}", std::process::id()));
+        let run = Run::new(&sop.id, &data).unwrap();
+        // 남길 곳이 없다.
+        std::fs::remove_dir_all(run.dir()).unwrap();
+        let settings = || RunSettings {
+            kind: RunKind::Sop,
+            engine: None,
+            model: None,
+            harness_name: "project".into(),
+            harness: HarnessConfig::default(),
+            sop: sop.clone(),
+            goal: Some("목표".into()),
+            brief: None,
+            skills: None,
+        };
+        assert!(save_snapshot(&run, settings(), None).is_ok(), "로컬 실행은 그대로 시작한다");
+        let actor = Actor { account_id: "kim".into(), name: "김".into() };
+        let (status, _) = save_snapshot(&run, settings(), Some(actor)).unwrap_err();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }

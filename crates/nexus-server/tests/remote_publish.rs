@@ -41,11 +41,12 @@ fn repos(name: &str) -> Repos {
     Repos { source, origin }
 }
 
-/// 프로젝트 `shop`(원본 저장소, `push_remote` 는 `push` 일 때만)을 둔 서버. 루트 하네스는 호스트 실행이다.
+/// 프로젝트 `shop`(원본 저장소, `push_remote` 는 `push` 일 때만)을 둔 서버. 루트 하네스는 호스트 실행이고
+/// (Docker 없이 도는 시험), 그래서 `allow_host_runtime = true` 를 둔다.
 fn publish_app(name: &str, push: bool) -> (RemoteApp, Repos) {
     let repos = repos(name);
     let remote = if push { "push_remote = \"origin\"\n" } else { "" };
-    let toml = format!("{}\n[[project]]\nid = \"shop\"\nname = \"가게\"\nrepo_path = \"{}\"\n{remote}", remote_toml(), slash(&repos.source));
+    let toml = format!("{}allow_host_runtime = true\n\n[[project]]\nid = \"shop\"\nname = \"가게\"\nrepo_path = \"{}\"\n{remote}", remote_toml(), slash(&repos.source));
     let app = app_with(&format!("publish-{name}"), Some(&toml));
     std::fs::write(app.root.join("harness.toml"), "[sandbox]\nruntime = 'host'\nallowed_commands = ['node']\n").unwrap();
     (app, repos)
@@ -202,6 +203,7 @@ async fn secret_warning_needs_the_checkbox() {
     let refused = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "설정 추가")]).await;
     assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
     assert!(refused.body.contains("시크릿"), "{}", refused.body);
+    assert!(!refused.body.contains("변경 탭") && refused.body.contains("올리기 페이지"), "팀원에게는 Studio 의 변경 탭이 없다: {}", refused.body);
     assert_nothing_published(&repos, &id);
 
     let done = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "설정 추가"), ("secrets_reviewed", "true")]).await;
@@ -209,6 +211,34 @@ async fn secret_warning_needs_the_checkbox() {
     let committed = events_of(&app, &id, "repo.committed");
     assert_eq!(committed[0]["secrets"], 1, "{:?}", committed[0]);
     assert!(refs(&repos.origin).contains(&format!("refs/heads/nexus/{id}")));
+    app.built.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn owner_commits_not_on_the_remote_block_publishing() {
+    let (app, repos) = publish_app("ahead", true);
+    // 소유자가 아직 올리지 않은 커밋 위에서 실행이 시작된다.
+    git(&repos.source, &["commit", "-q", "--allow-empty", "-m", "owner private plan"]);
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = stopped_run(&app, &kim).await;
+    let public = app.public();
+
+    // 페이지는 수만 알리고(커밋 제목은 보이지 않는다) 버튼을 두지 않는다.
+    let page = open_publish(&mut browser, &app, &id).await;
+    assert!(page.body.contains("아직 없는 커밋이 1개"), "{}", page.body);
+    assert!(!page.body.contains("owner private plan"), "{}", page.body);
+    assert!(!page.body.contains("커밋하고 올리기</button>") && !page.body.contains("다시 올리기</button>"), "{}", page.body);
+
+    // 폼을 직접 보내도 커밋하거나 올리지 않는다.
+    let account = browser.get(&public, "/account").await;
+    let tree = git_out(&workspace(&app, &id), &["write-tree"]);
+    let done = browser.submit(&public, &publish_path(&id), &account.body, &[("tree", &tree), ("message", "올려 줘")]).await;
+    assert_eq!(done.status, StatusCode::CONFLICT, "{}", done.body);
+    assert!(done.body.contains("1개") && !done.body.contains("owner private plan"), "{}", done.body);
+    let again = browser.submit(&public, &format!("{}/push", publish_path(&id)), &account.body, &[]).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_nothing_published(&repos, &id);
+    assert!(events_of(&app, &id, "repo.committed").is_empty());
     app.built.control.shutdown().await;
 }
 
@@ -337,7 +367,7 @@ async fn publish_url_only_for_publishable_projects() {
     let pushable = repos("url-push");
     let plain = repos("url-plain");
     let toml = format!(
-        "{}\n[[project]]\nid = \"shop\"\nname = \"가게\"\nrepo_path = \"{}\"\npush_remote = \"origin\"\n\n[[project]]\nid = \"plain\"\nname = \"그냥\"\nrepo_path = \"{}\"\n",
+        "{}allow_host_runtime = true\n\n[[project]]\nid = \"shop\"\nname = \"가게\"\nrepo_path = \"{}\"\npush_remote = \"origin\"\n\n[[project]]\nid = \"plain\"\nname = \"그냥\"\nrepo_path = \"{}\"\n",
         remote_toml(),
         slash(&pushable.source),
         slash(&plain.source)

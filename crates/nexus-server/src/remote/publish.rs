@@ -7,6 +7,9 @@
 //! 올릴 remote 는 요청마다 다시 읽은 `remote.toml` 의 그 프로젝트 `push_remote` 뿐이고 요청에서 받지 않는다.
 //! push 가 실패하면 커밋은 남기고, 이유(주소와 이 PC 의 경로를 지운 것)와 "다시 올리기" 버튼을 보여 주며
 //! 계정 감사 기록에 `push.failed` 로 적는다.
+//!
+//! 실행이 시작된 커밋까지의 기록에 그 remote 에 아직 없는 커밋(소유자가 올리지 않은 커밋)이 있으면, 결과 브랜치와
+//! 함께 올라가므로 페이지는 그 수만 알리고 버튼을 두지 않으며, 두 POST 도 커밋·push 하기 전에 거절한다.
 
 use std::sync::Arc;
 
@@ -51,6 +54,23 @@ pub(super) struct PushForm {
 
 fn path_of(run: &Run) -> String {
     format!("/publish/{}", run.id)
+}
+
+/// 시작한 커밋까지의 기록이 remote 에 다 있는지 확인한다(`RepoLink::check_base_pushed`). 아니면 409 페이지.
+async fn base_pushed(pages: &Pages, run: &Run, link: &RepoLink, remote: &str) -> Result<(), Response> {
+    let checked = {
+        let (link, remote) = (link.clone(), remote.to_string());
+        tokio::task::spawn_blocking(move || link.check_base_pushed(&remote)).await
+    };
+    let text = match checked {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(e)) => hide_source(scrub(&pages.state, format!("{e:#}")), run),
+        Err(e) => {
+            eprintln!("올리기 페이지: 실행 {} 의 시작 커밋을 확인하지 못했습니다: {e}", run.id);
+            "시작한 커밋을 확인하지 못했습니다. 이 PC 의 운영자에게 알려 주세요.".to_string()
+        }
+    };
+    Err(message(&pages.gate, StatusCode::CONFLICT, "올릴 수 없습니다", &text))
 }
 
 /// 올릴 수 있는 실행이면 (저장소 연결, remote 이름). 저장소를 연결하지 않았거나 프로젝트에 `push_remote` 가 없으면 403 페이지.
@@ -101,6 +121,10 @@ pub(super) async fn publish(
         let text = "리뷰의 P1 지적이 해결되지 않은 채 남았습니다. 페이지에서 지적을 확인했다고 표시한 뒤 커밋하세요.";
         return message(&pages.gate, StatusCode::CONFLICT, "커밋할 수 없습니다", text);
     }
+    // 소유자가 올리지 않은 커밋이 함께 올라가게 되면 커밋하기 전에 거절한다.
+    if let Err(response) = base_pushed(&pages, &run, &link, &remote).await {
+        return response;
+    }
     let author = Author { name: session.account.name.clone(), email: session.account.email.clone() };
     let by = Some((author, account_actor(&session.account)));
     if let Err(e) = commit_reviewed(&pages.state, &run, form.message, form.tree, form.secrets_reviewed, by).await {
@@ -131,6 +155,9 @@ pub(super) async fn push(
     if run_busy(&pages.state, &run) {
         let text = "에이전트가 아직 작업 중입니다. 끝난 뒤에 올리세요.";
         return message(&pages.gate, StatusCode::CONFLICT, "지금은 올릴 수 없습니다", text);
+    }
+    if let Err(response) = base_pushed(&pages, &run, &link, &remote).await {
+        return response;
     }
     // 올릴 것이 없으면 push 하지 않는다(실패로 기록하지도 않는다).
     let pending = {
@@ -237,7 +264,7 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session, failure: Optio
     if !acting {
         out.push(READ_ONLY_NOTICE.to_string());
     }
-    let can_act = remote.is_some() && !busy && acting;
+    let mut can_act = remote.is_some() && !busy && acting;
 
     // 변경, 올리지 않은 커밋, 비교 주소는 git 을 부르므로 블로킹 작업으로 만든다.
     let gathered = {
@@ -247,11 +274,12 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session, failure: Optio
             let changes = link.changes(&workspace);
             let unpushed = remote.as_deref().map(|remote| link.unpushed(remote));
             let compare = remote.as_deref().and_then(|remote| link.compare_url_for(remote));
-            (changes, unpushed, compare)
+            let base = remote.as_deref().map(|remote| link.base_unpushed(remote));
+            (changes, unpushed, compare, base)
         })
         .await
     };
-    let (changes, unpushed, compare) = match gathered {
+    let (changes, unpushed, compare, base) = match gathered {
         Ok(gathered) => gathered,
         Err(e) => {
             eprintln!("올리기 페이지: 실행 {} 의 변경 내역을 읽지 못했습니다: {e}", run.id);
@@ -259,6 +287,24 @@ async fn render(pages: &Pages, run: &Arc<Run>, session: &Session, failure: Optio
             return out.join("\n");
         }
     };
+
+    // 시작한 커밋까지의 기록에 remote 에 없는 커밋이 있으면 수만 알리고 버튼을 두지 않는다(소유자의 커밋 제목은 보이지 않는다).
+    match base {
+        Some(Ok(0)) | None => {}
+        Some(Ok(count)) => {
+            can_act = false;
+            out.push(format!(
+                "<div class=\"error\"><p>이 실행이 시작된 커밋에 원격 저장소 <code>{}</code> 에 아직 없는 커밋이 {count}개 있습니다. \
+결과 브랜치와 함께 올라가게 되므로 이 페이지에서 커밋하거나 올릴 수 없습니다. 이 PC 의 운영자에게 원본 저장소를 먼저 push(또는 fetch)해 달라고 하세요.</p></div>",
+                clean(remote.as_deref().unwrap_or_default())
+            ));
+        }
+        Some(Err(e)) => {
+            can_act = false;
+            eprintln!("올리기 페이지: 실행 {} 의 시작 커밋을 확인하지 못했습니다: {e:#}", run.id);
+            out.push("<p>시작한 커밋을 확인하지 못해 지금은 올릴 수 없습니다. 이 PC 의 운영자에게 알려 주세요.</p>".into());
+        }
+    }
 
     match unpushed {
         Some(Ok(true)) => {

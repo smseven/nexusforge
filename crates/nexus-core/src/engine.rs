@@ -61,6 +61,12 @@ pub struct Instruction {
 /// 승인 요청에 대한 사람의 답: (승인했는지, 반려 사유, 원격으로 답한 계정)
 type ApprovalAnswer = (bool, Option<String>, Option<Actor>);
 
+/// 실행 id 의 형식: 소문자 16진수 12자리(`Run::new` 가 만드는 꼴). 그 밖의 값은 경로로 쓰지 않는다.
+/// 대문자를 받으면 대소문자를 가리지 않는 파일 시스템(Windows)에서 같은 폴더를 다른 실행으로 다시 연다.
+pub fn is_run_id(id: &str) -> bool {
+    id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// 중단 요청 때문에 단계를 끝내지 못했을 때 쓰는 사유. 실패와 구분하는 데는 `Run::stop_requested` 를 쓴다.
 pub const STOPPED_BY_USER: &str = "사용자가 중단했습니다";
 
@@ -101,8 +107,8 @@ impl Run {
     /// (`snapshot`)으로 엔진이나 대화 세션을 다시 만들어야 한다.
     /// 여는 것만으로는 아무것도 기록에 덧붙이지 않는다. 끝나지 않은 채 남은 실행은 이 프로세스 안에서만 "멈춤"으로 본다.
     pub fn open(data_root: &Path, id: &str) -> anyhow::Result<Arc<Self>> {
-        // 실행 id 는 16진수 12자리다. 그 밖의 값은 경로로 쓰지 않는다.
-        if id.len() != 12 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        // 실행 id 는 소문자 16진수 12자리다. 그 밖의 값은 경로로 쓰지 않는다.
+        if !is_run_id(id) {
             anyhow::bail!("실행 id 형식이 아닙니다");
         }
         let dir = data_root.join("runs").join(id);

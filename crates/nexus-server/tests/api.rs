@@ -240,6 +240,17 @@ async fn local_json(app: &common::RemoteApp, method: &str, uri: &str, body: Opti
 }
 
 #[tokio::test]
+async fn temporary_password_responses_are_not_cached() {
+    let app = common::remote_app("admin-no-store");
+    let member = serde_json::json!({ "id": "lee", "name": "이영희", "email": "lee@example.com", "role": "viewer" }).to_string();
+    for (uri, body) in [("/api/remote/accounts", member.as_str()), ("/api/remote/accounts/lee/password", "{}")] {
+        let reply = app.built.local.clone().oneshot(request("POST", uri, &[("host", common::LOCAL_HOST)], Some(body))).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK, "{uri}");
+        assert_eq!(reply.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"), "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn remote_admin_adds_resets_and_disables_members() {
     let app = common::remote_app("admin-members");
     let member = serde_json::json!({ "id": "lee", "name": "이영희", "email": "lee@example.com", "role": "viewer" });

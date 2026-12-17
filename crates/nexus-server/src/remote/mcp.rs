@@ -245,8 +245,9 @@ engine 이 없으면 시뮬레이션 에이전트(simulated: true)다. Starts an
         self.done(run::start_chat(&self.state, &who, request).await)
     }
 
-    #[tool(description = "내가 시작한 대화에 지시를 보내고, wait_seconds 동안 진행을 기다린 뒤 get_run 과 같은 꼴로 돌려준다. \
-Sends an instruction to my chat and waits for progress.")]
+    #[tool(description = "내가 시작한 대화에 지시를 보낸다. 첫 진행이 기록되면(최대 wait_seconds) 곧 get_run 과 같은 꼴로 돌아오고, \
+지시가 끝날 때까지 기다리지 않는다. 끝날 때까지 보려면 get_run 을 next_seq 와 wait_seconds 로 되풀이한다. \
+Sends an instruction to my chat and returns as soon as progress is recorded; poll get_run to wait for the result.")]
     async fn send_message(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<SendMessageArgs>) -> Reply {
         let who = caller(&parts, "send_message")?;
         let wait = wait_seconds(args.wait_seconds);
@@ -281,7 +282,8 @@ Returns a run's status and a summary of its events after after_seq, waiting up t
     }
 
     #[tool(description = "작업 폴더의 글 파일 하나(최대 256KB, 넘으면 잘림). 보호 경로는 읽지 않는다. \
-Reads a text file from a run's workspace (up to 256 KB).")]
+돌려주는 글에서 이 PC 의 경로는 가려 바꾸므로 파일과 바이트 그대로 같지는 않다. \
+Reads a text file from a run's workspace (up to 256 KB). Paths of the host PC are replaced in the returned text, so it is not byte-exact.")]
     async fn read_file(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<ReadFileArgs>) -> Reply {
         caller(&parts, "read_file")?;
         self.done(read::read_file(&self.state, &args.run_id, &args.path).await)

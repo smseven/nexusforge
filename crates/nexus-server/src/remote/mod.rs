@@ -39,13 +39,10 @@ pub struct Remote {
 
 /// 원격 요청을 받을 수 없는 이유
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Invalid 는 승인·올리기 페이지(이후 작업)가 만든다.
 pub enum RemoteError {
     /// 없거나 원격에서 볼 수 없는 것(로컬에서 시작한 실행 포함)
     NotFound,
     Forbidden(String),
-    Conflict(String),
-    Invalid(String),
 }
 
 impl RemoteError {
@@ -53,7 +50,7 @@ impl RemoteError {
     pub(crate) fn text(self) -> String {
         match self {
             RemoteError::NotFound => "실행을 찾을 수 없습니다. 원격으로 시작한 실행만 볼 수 있습니다(run_id 는 list_runs 에서 확인).".into(),
-            RemoteError::Forbidden(why) | RemoteError::Conflict(why) | RemoteError::Invalid(why) => why,
+            RemoteError::Forbidden(why) => why,
         }
     }
 }
@@ -70,6 +67,9 @@ pub(crate) fn open(cfg: &AppConfig) -> anyhow::Result<Option<Remote>> {
         .parse()
         .with_context(|| format!("{} 의 bind 는 IP 주소여야 합니다: {:?}", remote::FILE, config.bind))?;
     let addr = SocketAddr::new(ip, config.port);
+    if let Some(warning) = bind_warning(ip, config.trusted_proxy) {
+        eprintln!("{warning}");
+    }
     let gate = authgate::Gate::open(authgate::Config {
         app_name: "NexusForge".into(),
         public_url: config.public_url.clone(),
@@ -133,6 +133,24 @@ pub(crate) fn scrub(state: &Shared, text: String) -> String {
     paths.into_iter().fold(text, |text, path| hide_path(text, &path))
 }
 
+/// 공개 창구를 루프백이 아닌 주소에 열 때 시작하면서 보여 줄 경고. `trusted_proxy` 면 더 세게 경고한다:
+/// 이 포트에 바로 닿는 누구나 `X-Forwarded-For` 로 접속 주소를 꾸며 주소별 한도를 피할 수 있다.
+pub(crate) fn bind_warning(ip: IpAddr, trusted_proxy: bool) -> Option<String> {
+    if ip.is_loopback() {
+        return None;
+    }
+    let mut text = format!(
+        "경고: 원격 창구가 루프백이 아닌 주소({ip})에 열립니다. 이 PC 에 닿는 다른 기기가 프록시를 거치지 않고 바로 접속할 수 있습니다."
+    );
+    if trusted_proxy {
+        text.push_str(
+            " 그리고 trusted_proxy = true 이므로 이 포트에 바로 닿는 누구나 X-Forwarded-For 로 접속 주소를 꾸며 로그인·등록 한도를 피할 수 있습니다. \
+방화벽으로 앞단 프록시만 이 포트에 닿게 하세요.",
+        );
+    }
+    Some(text)
+}
+
 /// 토큰의 계정을 실행 기록에 남길 요청자로 바꾼다.
 pub(crate) fn actor(identity: &authgate::Identity) -> Actor {
     Actor { account_id: identity.account_id.clone(), name: identity.name.clone() }
@@ -147,8 +165,8 @@ pub(crate) fn account_actor(account: &authgate::accounts::AccountView) -> Actor 
 /// 로컬에서 시작한 실행(요청자 없음), 스냅샷을 읽을 수 없는 실행, 없는 실행은 모두 NotFound 다.
 /// 요청자를 먼저 확인하므로, 원격 호출로 로컬 실행을 서버의 기억에 올리거나 되살리지 않는다.
 pub(crate) fn remote_run(state: &Shared, id: &str) -> Result<(Arc<Run>, Actor), RemoteError> {
-    // 실행 id 는 16진수 12자리다(`Run::open` 과 같은 규칙). 그 밖의 값은 경로로 쓰지 않는다.
-    if id.len() != 12 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+    // 실행 id 는 소문자 16진수 12자리다(`Run::open` 과 같은 규칙). 대문자는 같은 폴더를 다른 실행으로 연다.
+    if !nexus_core::engine::is_run_id(id) {
         return Err(RemoteError::NotFound);
     }
     let dir = state.cfg.data.join("runs").join(id);
@@ -222,6 +240,16 @@ mod tests {
 
     use super::*;
     use crate::build_all;
+
+    #[test]
+    fn non_loopback_binds_are_warned_about() {
+        assert_eq!(bind_warning("127.0.0.1".parse().unwrap(), true), None);
+        assert_eq!(bind_warning("::1".parse().unwrap(), false), None);
+        let plain = bind_warning("0.0.0.0".parse().unwrap(), false).unwrap();
+        assert!(plain.contains("루프백이 아닌") && !plain.contains("X-Forwarded-For"), "{plain}");
+        let proxied = bind_warning("192.168.0.10".parse().unwrap(), true).unwrap();
+        assert!(proxied.contains("X-Forwarded-For"), "{proxied}");
+    }
 
     #[tokio::test]
     async fn remote_run_finds_only_runs_with_a_requester() {

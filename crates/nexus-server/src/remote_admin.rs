@@ -4,7 +4,8 @@
 //! 목록은 authgate 의 `AccountView`·`GrantView` 에서 필요한 칸만 옮겨 만들어, 해시나 TOTP 비밀키가 섞일 수 없게 한다.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use nexus_core::remote::{self, Project};
 use serde::Deserialize;
@@ -143,6 +144,19 @@ fn ok() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
+/// 임시 비밀번호를 싣는 응답. 브라우저나 프록시가 남기지 않게 `Cache-Control: no-store` 를 붙인다.
+fn password_reply(password: String) -> Response {
+    ([(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")], Json(json!({ "password": password }))).into_response()
+}
+
+/// 비밀번호를 해시하는 관리 함수를 블로킹 스레드에서 부른다(argon2 와 해시 자리 기다림이 요청 스레드를 막지 않게).
+async fn hashing<T: Send + 'static>(work: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct NewAccount {
     id: String,
@@ -152,7 +166,7 @@ pub(crate) struct NewAccount {
 }
 
 /// `POST /api/remote/accounts`: 팀원을 더하고 임시 비밀번호를 한 번 돌려준다.
-pub(crate) async fn add_account(State(state): State<Shared>, Json(req): Json<NewAccount>) -> Result<Json<Value>, ApiError> {
+pub(crate) async fn add_account(State(state): State<Shared>, Json(req): Json<NewAccount>) -> Result<Response, ApiError> {
     let gate = gate(&state)?;
     let (id, name, email) = (req.id.trim(), req.name.trim(), req.email.trim());
     check_role(&req.role)?;
@@ -170,18 +184,20 @@ pub(crate) async fn add_account(State(state): State<Shared>, Json(req): Json<New
     if admin.accounts().map_err(failed)?.iter().any(|a| a.id == id) {
         return Err(api_error(StatusCode::CONFLICT, format!("이미 있는 팀원 id 입니다: {id}")));
     }
-    let password = admin.add_account(id, name, email, &req.role).map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let (who, shown, mail, role) = (id.to_string(), name.to_string(), email.to_string(), req.role.clone());
+    let password = hashing(move || admin.add_account(&who, &shown, &mail, &role)).await?;
     gate.audit("account.added", Some(id), Some(&format!("role={}", req.role)));
-    Ok(Json(json!({ "password": password })))
+    Ok(password_reply(password))
 }
 
 /// `POST /api/remote/accounts/{id}/password`: 임시 비밀번호로 바꾼다. 그 팀원의 연결은 모두 끊긴다.
-pub(crate) async fn reset_password(State(state): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+pub(crate) async fn reset_password(State(state): State<Shared>, Path(id): Path<String>) -> Result<Response, ApiError> {
     let gate = gate(&state)?;
     existing(gate, &id)?;
-    let password = gate.admin().reset_password(&id).map_err(failed)?;
+    let (admin, who) = (gate.admin(), id.clone());
+    let password = hashing(move || admin.reset_password(&who)).await?;
     gate.audit("account.password_reset", Some(&id), None);
-    Ok(Json(json!({ "password": password })))
+    Ok(password_reply(password))
 }
 
 /// `POST /api/remote/accounts/{id}/totp`: OTP 를 지운다. 다음 로그인에서 다시 등록한다.
