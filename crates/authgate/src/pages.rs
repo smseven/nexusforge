@@ -26,7 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 
-use crate::accounts::{AccountView, HashSlot, LoginError, LoginStep, TotpSetup, MIN_PASSWORD_CHARS};
+use crate::accounts::{AccountView, ChangeError, HashSlot, LoginError, TotpSetup, MIN_PASSWORD_CHARS};
 use crate::http::{blocking, Gate};
 use crate::oauth::{AuthRequest, Checked, OAuth};
 use crate::secret::{random_token, same};
@@ -428,42 +428,46 @@ async fn login_post(State(gate): State<Gate>, request: Request) -> Response {
     let accounts = gate.accounts().clone();
     let oauth = gate.oauth().clone();
     let (who, from) = (id.clone(), addr.clone());
+    // 세션은 여기서 처음 생긴다. 값은 로그인 쿠키와 상관없는 새 난수이고, 로그인 쿠키는 지운다.
+    let old = current(&gate, &headers).map(|(value, _)| value);
+    let held = gate.clone();
     let Some(result) = blocking(move || {
-        let result = accounts.check_password_holding(&slot, &who, &password);
+        let result = accounts.verify_login(&slot, &who, &password);
         drop(slot);
         // 계정이 있는지는 기록에만 쓴다. 맞든 틀리든, 있든 없든 같은 일(조회 한 번, 기록 한 줄)을 해
         // 응답과 응답 시간으로는 드러나지 않게 한다.
         let known = accounts.exists(&who);
-        if let Err(error) = result {
-            audit_failure(&oauth, error, known.then_some(who.as_str()), "password", &from);
-        }
-        result
+        let verified = match result {
+            Ok(verified) => verified,
+            Err(error) => {
+                audit_failure(&oauth, error, known.then_some(who.as_str()), "password", &from);
+                return Err(error);
+            }
+        };
+        // 비밀번호를 확인한 뒤 관리자가 재설정하거나 멈췄으면 세션을 만들지 않는다. 계정 잠금 안에서 계정이
+        // 그대로인지 보고, 단계도 그때의 계정으로 정한 뒤 세션을 만든다(관리자는 같은 잠금 안에서 세션을 지운다).
+        // 비밀번호 변경이 남았어도 TOTP 가 있으면 코드부터 받는다(관리자가 비밀번호만 재설정한 계정).
+        accounts.while_unchanged(&verified, |account| {
+            let stage = match (account.totp_secret.is_some(), account.must_change_password) {
+                (true, false) => Stage::Totp { then_setup: false },
+                (true, true) => Stage::Totp { then_setup: true },
+                (false, _) => Stage::Setup,
+            };
+            let entry = Entry::new(&held, &who, stage);
+            (stage, held.sessions().start(old.as_deref(), entry, held.clock().now()))
+        })
     })
     .await
     else {
         return busy(&gate);
     };
-    // 비밀번호 변경이 남았어도 TOTP 가 있으면 코드부터 받는다(관리자가 비밀번호만 재설정한 계정).
-    let stage = match result {
-        Ok(LoginStep::NeedTotp) => Ok(Stage::Totp { then_setup: false }),
-        Ok(LoginStep::NeedSetup | LoginStep::Done) => match load_account(&gate, &id).await {
-            Some(account) if account.has_totp => Ok(Stage::Totp { then_setup: true }),
-            Some(_) => Ok(Stage::Setup),
-            None => Err(LoginError::Invalid),
-        },
-        Err(error) => Err(error),
-    };
-    let stage = match stage {
-        Ok(stage) => stage,
+    let (stage, fresh) = match result {
+        Ok(started) => started,
         Err(error) => {
             let text = login_failure(error, gate.clock().now());
             return login_form(&gate, &csrf, &next, &id, Some(&text));
         }
     };
-    // 세션은 여기서 처음 생긴다. 값은 로그인 쿠키와 상관없는 새 난수이고, 로그인 쿠키는 지운다.
-    let old = current(&gate, &headers).map(|(value, _)| value);
-    let entry = Entry::new(&gate, &id, stage);
-    let fresh = gate.sessions().start(old.as_deref(), entry, gate.clock().now());
     let path = if stage == Stage::Setup { "/account" } else { "/login/totp" };
     let response = with_cookie(see_other(&with_next(path, &next)), &gate, Some(&fresh));
     with_login_cookie(response, &gate, None)
@@ -536,11 +540,14 @@ async fn totp_post(State(gate): State<Gate>, request: Request) -> Response {
         return totp_form(&gate, &entry.csrf, &next, Some(&text));
     }
     let stage = if then_setup { Stage::Setup } else { Stage::Done };
+    let now = gate.clock().now();
+    // 코드를 확인한 뒤 관리자가 계정을 멈추거나 재설정해 이 세션을 지웠으면 새 세션을 만들지 않는다.
+    let Some(fresh) = gate.sessions().replace(&value, Entry::new(&gate, &entry.account_id, stage), now) else {
+        return with_cookie(to_login(&next), &gate, None);
+    };
     if !then_setup {
         audit_signed_in(&gate, &entry.account_id, &addr).await;
     }
-    let now = gate.clock().now();
-    let fresh = gate.sessions().start(Some(&value), Entry::new(&gate, &entry.account_id, stage), now);
     let target = if then_setup { with_next("/account", &next) } else { next };
     with_cookie(see_other(&target), &gate, Some(&fresh))
 }
@@ -678,12 +685,25 @@ async fn account_post(State(gate): State<Gate>, request: Request) -> Response {
     };
     match result {
         Ok(()) => finish(&gate, &value, &entry, &next, &addr).await,
-        Err(text) => account_page(&gate, &value, &entry, &account, &next, Some(&text)).await,
+        Err(Refused::Retry(text)) => account_page(&gate, &value, &entry, &account, &next, Some(&text)).await,
+        Err(Refused::Relogin) => {
+            gate.sessions().remove(&value);
+            with_cookie(to_login(&next), &gate, None)
+        }
     }
 }
 
+/// 계정 화면의 요청을 받지 않은 이유.
+enum Refused {
+    /// 글을 보여 주고 다시 받는다.
+    Retry(String),
+    /// 요청을 확인하는 사이 관리자가 계정을 멈추거나 재설정해 이 세션이 끝났다. 아무것도 바꾸지 않았다.
+    Relogin,
+}
+
 /// 비밀번호를 바꾼다. 처음 설정의 변경이 아니면 지금 비밀번호를 확인한다. 바꾸면 이 계정의
-/// 다른 세션을 지운다.
+/// 다른 세션을 지운다. 확인·해시 뒤, 저장은 계정 잠금 안에서 비밀번호 해시가 확인한 그대로이고 이 세션이 남았을
+/// 때만 한다(그 사이 관리자의 재설정·비활성이 있었으면 덮어쓰지 않는다).
 async fn change_password(
     gate: &Gate,
     value: &str,
@@ -691,62 +711,82 @@ async fn change_password(
     account: &AccountView,
     form: &HashMap<String, String>,
     addr: &str,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     let new = field(form, "new_password").to_string();
     if new != field(form, "confirm_password") {
-        return Err("새 비밀번호 두 칸이 같지 않습니다.".into());
+        return Err(Refused::Retry("새 비밀번호 두 칸이 같지 않습니다.".into()));
     }
     let need_current = !(entry.stage == Stage::Setup && account.must_change_password);
-    let current = field(form, "current_password").to_string();
+    let current = need_current.then(|| field(form, "current_password").to_string());
     // 지금 비밀번호 확인과 새 비밀번호 해시를 한 자리에서 차례로 한다.
     let Some(slot) = HashSlot::acquire().await else {
-        return Err("지금은 요청이 많아 처리하지 못했습니다. 잠시 뒤 다시 시도하세요.".into());
+        return Err(Refused::Retry("지금은 요청이 많아 처리하지 못했습니다. 잠시 뒤 다시 시도하세요.".into()));
     };
     let accounts = gate.accounts().clone();
     let id = account.id.clone();
     let now = gate.clock().now();
     let oauth = gate.oauth().clone();
     let from = addr.to_string();
+    let held = gate.clone();
+    let session = value.to_string();
     let result = blocking(move || {
-        if need_current {
-            if let Err(error) = accounts.check_password_holding(&slot, &id, &current) {
+        let change = accounts.prepare_password_change(&slot, &id, current.as_deref(), &new);
+        drop(slot);
+        let change = match change {
+            Ok(change) => change,
+            Err(ChangeError::Current(error)) => {
                 // 로그인이 아니므로 실패는 적지 않지만, 이 실패로 계정이 잠겼으면 잠금은 적는다.
                 if matches!(error, LoginError::Locked { started: true, .. }) {
                     oauth.audit("login_locked", Some(&id), None, Some(&from), Some("password"));
                 }
-                return Err(match error {
+                return Err(Refused::Retry(match error {
                     LoginError::Locked { until, .. } => locked_message(until, now),
                     _ => "지금 비밀번호가 맞지 않습니다.".to_string(),
-                });
+                }));
             }
-        }
-        accounts.change_password_holding(&slot, &id, &new).map_err(|_| {
-            format!("비밀번호를 바꾸지 못했습니다. {MIN_PASSWORD_CHARS}자 이상으로 정하세요.")
+            Err(ChangeError::Stale) => return Err(Refused::Relogin),
+            Err(ChangeError::TooShort | ChangeError::Failed) => {
+                return Err(Refused::Retry(format!("비밀번호를 바꾸지 못했습니다. {MIN_PASSWORD_CHARS}자 이상으로 정하세요.")))
+            }
+        };
+        let still_signed_in = || held.sessions().holds(&session, &id, held.clock().now());
+        accounts.commit_password_change(change, still_signed_in).map_err(|error| match error {
+            ChangeError::Stale => Refused::Relogin,
+            _ => Refused::Retry("비밀번호를 바꾸지 못했습니다. 잠시 뒤 다시 시도하세요.".to_string()),
         })
     })
     .await;
-    result.unwrap_or_else(|| Err("잠시 뒤 다시 시도하세요.".into()))?;
+    result.unwrap_or_else(|| Err(Refused::Retry("잠시 뒤 다시 시도하세요.".into())))?;
     gate.sessions().remove_others(&account.id, value);
     Ok(())
 }
 
-/// 세션에 둔 비밀키로 TOTP 를 등록한다.
+/// 세션에 둔 비밀키로 TOTP 를 등록한다. 저장은 계정 잠금 안에서 이 세션이 남았을 때만 한다.
 async fn enroll(
     gate: &Gate,
     value: &str,
     entry: &Entry,
     account: &AccountView,
     code: &str,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     let Some(totp) = entry.totp.clone() else {
-        return Err("등록할 비밀키가 없습니다. 아래 새 비밀키로 다시 등록하세요.".into());
+        return Err(Refused::Retry("등록할 비밀키가 없습니다. 아래 새 비밀키로 다시 등록하세요.".into()));
     };
     let accounts = gate.accounts().clone();
     let id = account.id.clone();
     let code = code.to_string();
-    let confirmed = blocking(move || accounts.confirm_totp(&id, &totp.secret, &code).is_ok()).await;
+    let held = gate.clone();
+    let session = value.to_string();
+    let confirmed = blocking(move || {
+        let still_signed_in = || held.sessions().holds(&session, &id, held.clock().now());
+        accounts.confirm_totp_while(&id, &totp.secret, &code, still_signed_in).is_ok()
+    })
+    .await;
     if confirmed != Some(true) {
-        return Err("코드가 맞지 않습니다. 앱에 지금 나온 코드를 적으세요.".into());
+        if !gate.sessions().holds(value, &account.id, gate.clock().now()) {
+            return Err(Refused::Relogin);
+        }
+        return Err(Refused::Retry("코드가 맞지 않습니다. 앱에 지금 나온 코드를 적으세요.".into()));
     }
     gate.sessions().set_totp(value, None);
     // 새 OTP 로 등록을 마친 세션 말고, 이 계정의 다른 세션(관리자가 OTP 를 초기화하기 전의 것)은 지운다.
@@ -755,6 +795,7 @@ async fn enroll(
 }
 
 /// 설정을 하나 마친 뒤. 처음 설정이 모두 끝났으면 로그인을 마친 세션으로 바꾸고 `next` 로 간다.
+/// 그 사이 관리자가 이 세션을 지웠으면 로그인을 마친 세션을 만들지 않고 로그인으로 보낸다.
 async fn finish(gate: &Gate, value: &str, entry: &Entry, next: &str, addr: &str) -> Response {
     if entry.stage != Stage::Setup {
         return see_other("/account");
@@ -764,7 +805,9 @@ async fn finish(gate: &Gate, value: &str, entry: &Entry, next: &str, addr: &str)
         return see_other(&with_next("/account", next));
     }
     let done = Entry::new(gate, &entry.account_id, Stage::Done);
-    let fresh = gate.sessions().start(Some(value), done, gate.clock().now());
+    let Some(fresh) = gate.sessions().replace(value, done, gate.clock().now()) else {
+        return with_cookie(to_login(next), gate, None);
+    };
     audit_signed_in(gate, &entry.account_id, addr).await;
     with_cookie(see_other(next), gate, Some(&fresh))
 }
@@ -955,14 +998,15 @@ async fn authorize_post(State(gate): State<Gate>, request: Request) -> Response 
         return forbidden(&gate);
     }
     let Some(form) = read_form(request).await else { return bad_request(&gate) };
-    let Some(found) = established(&gate, &headers).await else {
-        // 세션이 사라졌으면(서버 재시작 등) 같은 인가 요청으로 돌아오게 로그인으로 보낸다.
+    // 세션이 사라졌으면(서버 재시작, 관리자의 재설정 등) 같은 인가 요청으로 돌아오게 로그인으로 보낸다.
+    let relogin = |form: &HashMap<String, String>| {
         let pairs: Vec<(&str, &str)> = AUTH_PARAMS
             .iter()
             .filter_map(|name| form.get(*name).map(|v| (*name, v.as_str())))
             .collect();
-        return to_login(&format!("/oauth/authorize?{}", query(&pairs)));
+        to_login(&format!("/oauth/authorize?{}", query(&pairs)))
     };
+    let Some(found) = established(&gate, &headers).await else { return relogin(&form) };
     if !csrf_ok(&found.entry, &form) {
         return forbidden(&gate);
     }
@@ -985,13 +1029,21 @@ async fn authorize_post(State(gate): State<Gate>, request: Request) -> Response 
         denied.await;
         return back(&gate, &req, &[("error", "access_denied")], true);
     }
+    // 코드는 인가 코드 잠금 안에서 이 세션이 남았을 때만 낸다. 동의를 확인하는 사이 관리자가 계정을 멈추거나
+    // 재설정했으면 세션은 지워졌고, 코드도 내지 않는다(관리자는 같은 잠금 안에서 세션과 코드를 지운다).
+    let held = gate.clone();
+    let session = found.value.clone();
     let issued = blocking(move || {
-        let code = oauth.issue_code(&req, &account_id, &checked.scopes);
-        oauth.audit("consent_granted", Some(&account_id), Some(&req.client_id), Some(&addr), None);
+        let still_signed_in = || held.sessions().holds(&session, &account_id, held.clock().now());
+        let code = oauth.issue_code_while(&req, &account_id, &checked.scopes, still_signed_in);
+        if code.is_some() {
+            oauth.audit("consent_granted", Some(&account_id), Some(&req.client_id), Some(&addr), None);
+        }
         (req, code)
     })
     .await;
     let Some((req, code)) = issued else { return busy(&gate) };
+    let Some(code) = code else { return relogin(&form) };
     back(&gate, &req, &[("code", &code)], true)
 }
 

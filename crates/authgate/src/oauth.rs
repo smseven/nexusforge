@@ -282,6 +282,19 @@ impl OAuth {
 
     /// 동의를 받은 요청에 인가 코드를 내준다. `req` 는 [`OAuth::check`] 를 거친 것이어야 한다.
     pub fn issue_code(&self, req: &AuthRequest, account_id: &str, scopes: &[String]) -> String {
+        self.issue_code_while(req, account_id, scopes, || true).unwrap_or_default()
+    }
+
+    /// [`OAuth::issue_code`] 와 같고, 인가 코드 잠금을 쥔 채 `still_signed_in()`(동의한 세션이 남았는가. 세션 표
+    /// 말고 다른 잠금을 쥐지 않는다)일 때만 코드를 낸다. 관리자가 계정을 멈추거나 재설정하면 같은 잠금 안에서
+    /// 세션과 코드를 지우므로, 그 뒤에 지난 세션으로 코드가 새로 생기지 않는다. 내지 않았으면 `None`.
+    pub(crate) fn issue_code_while(
+        &self,
+        req: &AuthRequest,
+        account_id: &str,
+        scopes: &[String],
+        still_signed_in: impl FnOnce() -> bool,
+    ) -> Option<String> {
         let now = self.clock.now();
         let code = random_token();
         let scopes: Vec<String> = scopes
@@ -292,6 +305,9 @@ impl OAuth {
         let detail = scopes.join(" ");
         {
             let mut codes = lock(&self.codes);
+            if !still_signed_in() {
+                return None;
+            }
             codes.prune(now);
             codes.live.insert(
                 sha256_hex(&code),
@@ -306,7 +322,7 @@ impl OAuth {
             );
         }
         self.audit("code_issued", Some(account_id), Some(&req.client_id), None, Some(&detail));
-        code
+        Some(code)
     }
 
     /// 인가 코드를 토큰으로 바꾼다. 코드는 맞든 틀리든 한 번 보이면 다시 쓸 수 없고, 이미
@@ -1169,6 +1185,24 @@ mod tests {
         // 재설정 뒤(비밀번호를 아직 바꾸지 않은 계정)에 나간 코드도 받지 않는다.
         let code = f.code(&client, "kim", "member");
         assert_eq!(code_of(exchange(&code)), "invalid_grant");
+    }
+
+    /// 동의한 세션이 그 사이 지워졌으면(관리자가 계정을 멈추거나 재설정했으면) 코드를 내지 않는다.
+    #[test]
+    fn codes_are_issued_only_while_the_consenting_session_lives() {
+        let f = fixture();
+        let client = f.client();
+        let req = request(&client);
+        let checked = f.oauth.check(&req, "member").unwrap();
+        let before = std::fs::read_to_string(f.dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert_eq!(f.oauth.issue_code_while(&req, "kim", &checked.scopes, || false), None);
+        assert!(lock(&f.oauth.codes).live.is_empty(), "끝난 세션으로 코드가 생겼다");
+        let after = std::fs::read_to_string(f.dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert_eq!(before.matches("code_issued").count(), after.matches("code_issued").count());
+
+        let code = f.oauth.issue_code_while(&req, "kim", &checked.scopes, || true).unwrap();
+        let tokens = f.oauth.exchange_code(&code, &client.client_id, REDIRECT, VERIFIER, Some(RESOURCE));
+        assert_eq!(code_of(tokens), "ok");
     }
 
     #[test]

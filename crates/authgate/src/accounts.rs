@@ -121,6 +121,46 @@ pub enum LoginError {
     Busy,
 }
 
+/// 비밀번호를 맞힌 결과. 확인한 해시를 들고 있어, 그 뒤에 만드는 것(세션)을 계정이 그대로일 때만 만들게 한다
+/// ([`Accounts::while_unchanged`]). 해시는 화면이나 기록에 싣지 않는다.
+pub(crate) struct Verified {
+    id: String,
+    hash: String,
+    pub(crate) step: LoginStep,
+}
+
+/// 확인과 해시를 마치고 저장을 기다리는 비밀번호 변경([`Accounts::commit_password_change`]).
+pub(crate) struct PasswordChange {
+    id: String,
+    /// 확인한 때의 비밀번호 해시. 저장할 때 이것과 같아야 한다.
+    verified_hash: String,
+    new_hash: String,
+}
+
+/// 비밀번호 변경이 거절된 이유.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChangeError {
+    /// 지금 비밀번호가 맞지 않거나 잠겼다.
+    Current(LoginError),
+    /// 새 비밀번호가 짧다.
+    TooShort,
+    /// 확인한 뒤로 계정이 바뀌었거나(재설정, 비활성) 세션이 끝났다. 아무것도 쓰지 않았다. 다시 로그인해야 한다.
+    Stale,
+    /// 해시나 저장에 실패했다.
+    Failed,
+}
+
+impl std::fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChangeError::Current(_) => write!(f, "지금 비밀번호가 맞지 않는다"),
+            ChangeError::TooShort => write!(f, "비밀번호는 {MIN_PASSWORD_CHARS}자 이상이어야 한다"),
+            ChangeError::Stale => write!(f, "확인한 뒤로 계정이 바뀌었거나 없거나 비활성이다"),
+            ChangeError::Failed => write!(f, "비밀번호를 저장하지 못했다"),
+        }
+    }
+}
+
 /// 화면과 관리 목록에 보일 계정. 비밀값은 담지 않는다.
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountView {
@@ -264,6 +304,12 @@ impl Accounts {
     /// [`Accounts::check_password`] 와 같고, 해시 자리는 부르는 쪽이 잡아 둔 것을 쓴다.
     /// 32바이트보다 긴 아이디는 실패 기록에 넣지 않고(없는 아이디와 같은 검증을 한 번 한 뒤) 거절한다.
     pub fn check_password_holding(&self, slot: &HashSlot, id: &str, password: &str) -> Result<LoginStep, LoginError> {
+        self.verify_login(slot, id, password).map(|verified| verified.step)
+    }
+
+    /// 비밀번호를 확인하고, 확인한 해시를 [`Verified`] 에 담아 돌려준다. argon2 는 계정 잠금 밖에서 돌리므로,
+    /// 그 결과로 무엇을 만들 때는 [`Accounts::while_unchanged`] 로 계정이 그대로인지 다시 본다.
+    pub(crate) fn verify_login(&self, slot: &HashSlot, id: &str, password: &str) -> Result<Verified, LoginError> {
         if id.len() > MAX_ID_LEN {
             verify_password(slot, dummy_hash(slot), password);
             return Err(LoginError::Invalid);
@@ -281,11 +327,27 @@ impl Accounts {
         if account.disabled {
             return Err(LoginError::Disabled);
         }
-        if account.must_change_password || account.totp_secret.is_none() {
-            Ok(LoginStep::NeedSetup)
+        let step = if account.must_change_password || account.totp_secret.is_none() {
+            LoginStep::NeedSetup
         } else {
-            Ok(LoginStep::NeedTotp)
+            LoginStep::NeedTotp
+        };
+        Ok(Verified { id: account.id, hash: account.password_hash, step })
+    }
+
+    /// `verified` 를 확인한 뒤로 계정이 그대로일 때(있고, 활성이고, 비밀번호 해시가 같을 때)만 계정 잠금을 쥔 채
+    /// `then` 을 부른다. 관리자의 재설정·비활성은 같은 잠금 안에서 그 계정의 세션과 코드를 지우므로, `then` 이 만든
+    /// 세션은 그보다 먼저 생겨 함께 지워지거나 아예 생기지 않는다. `then` 안에서는 세션 표 말고 다른 잠금을 쥐지 않는다.
+    pub(crate) fn while_unchanged<T>(&self, verified: &Verified, then: impl FnOnce(&Account) -> T) -> Result<T, LoginError> {
+        let _held = self.ledger.hold_accounts();
+        let account = self.find(&verified.id).ok_or(LoginError::Invalid)?;
+        if account.disabled {
+            return Err(LoginError::Disabled);
         }
+        if account.password_hash != verified.hash {
+            return Err(LoginError::Invalid);
+        }
+        Ok(then(&account))
     }
 
     /// TOTP 코드를 확인한다. 받으면 그 시간 단계와 로그인 시각을 저장한다.
@@ -321,19 +383,50 @@ impl Accounts {
     }
 
     /// [`Accounts::change_password`] 와 같고, 해시 자리는 부르는 쪽이 잡아 둔 것을 쓴다.
+    /// 해시하는 사이에 비밀번호가 바뀌었으면(관리자의 재설정 등) 덮어쓰지 않는다.
     pub fn change_password_holding(&self, slot: &HashSlot, id: &str, new_password: &str) -> Result<()> {
+        let change = self.prepare_password_change(slot, id, None, new_password).map_err(|e| anyhow!("{e}"))?;
+        self.commit_password_change(change, || true).map_err(|e| anyhow!("{e}"))
+    }
+
+    /// 비밀번호 변경의 앞 절반: `current` 가 있으면 지금 비밀번호를 확인하고, 새 비밀번호를 해시한다. 저장하지 않는다.
+    /// 확인한 해시(또는 `current` 가 없으면 지금 저장된 해시)를 담아 두고, [`Accounts::commit_password_change`] 가
+    /// 그 해시가 그대로일 때만 저장한다.
+    pub(crate) fn prepare_password_change(
+        &self,
+        slot: &HashSlot,
+        id: &str,
+        current: Option<&str>,
+        new_password: &str,
+    ) -> Result<PasswordChange, ChangeError> {
         if new_password.chars().count() < MIN_PASSWORD_CHARS {
-            bail!("비밀번호는 {MIN_PASSWORD_CHARS}자 이상이어야 한다");
+            return Err(ChangeError::TooShort);
         }
-        let hash = hash_password(slot, new_password)?;
-        self.edit(id, |account| {
-            if account.disabled {
-                bail!("비활성 계정이다: {id}");
-            }
-            account.password_hash = hash;
-            account.must_change_password = false;
-            Ok(())
-        })
+        let verified_hash = match current {
+            Some(current) => self.verify_login(slot, id, current).map_err(ChangeError::Current)?.hash,
+            None => self.find(id).filter(|a| !a.disabled).ok_or(ChangeError::Stale)?.password_hash,
+        };
+        let new_hash = hash_password(slot, new_password).map_err(|_| ChangeError::Failed)?;
+        Ok(PasswordChange { id: id.to_string(), verified_hash, new_hash })
+    }
+
+    /// 비밀번호 변경의 뒤 절반. 계정 잠금을 쥔 채, 계정이 활성이고 비밀번호 해시가 확인한 것 그대로이며
+    /// `still_signed_in()`(부르는 쪽 세션이 남았는가. 계정 잠금 안에서 부르고, 세션 표 말고 다른 잠금을 쥐지 않는다)일
+    /// 때만 저장하고 첫 로그인 표시를 지운다. 아니면 아무것도 쓰지 않고 [`ChangeError::Stale`].
+    pub(crate) fn commit_password_change(
+        &self,
+        change: PasswordChange,
+        still_signed_in: impl FnOnce() -> bool,
+    ) -> Result<(), ChangeError> {
+        let _held = self.ledger.hold_accounts();
+        let mut all = self.ledger.store.accounts().map_err(|_| ChangeError::Failed)?;
+        let account = all.iter_mut().find(|a| a.id == change.id).ok_or(ChangeError::Stale)?;
+        if account.disabled || account.password_hash != change.verified_hash || !still_signed_in() {
+            return Err(ChangeError::Stale);
+        }
+        account.password_hash = change.new_hash;
+        account.must_change_password = false;
+        self.ledger.store.save_accounts(&all).map_err(|_| ChangeError::Failed)
     }
 
     /// 새 비밀키를 만든다. [`Accounts::confirm_totp`] 로 코드를 확인하기 전에는 저장하지 않는다.
@@ -358,6 +451,19 @@ impl Accounts {
     /// 비밀키로 만든 코드를 확인한 뒤 저장한다. 이때를 로그인한 때로 본다.
     /// 이미 비밀키가 있으면 거절한다. 지우는 것은 [`Admin::reset_totp`] 뿐이다.
     pub fn confirm_totp(&self, id: &str, secret: &str, code: &str) -> Result<()> {
+        self.confirm_totp_while(id, secret, code, || true)
+    }
+
+    /// [`Accounts::confirm_totp`] 와 같고, 계정 잠금을 쥔 채 `still_signed_in()`(등록을 시작한 세션이 남았는가.
+    /// 세션 표 말고 다른 잠금을 쥐지 않는다)일 때만 저장한다. 관리자가 그 사이 계정을 멈추거나 재설정했으면
+    /// 그 세션은 지워졌으므로 등록하지 않는다.
+    pub(crate) fn confirm_totp_while(
+        &self,
+        id: &str,
+        secret: &str,
+        code: &str,
+        still_signed_in: impl FnOnce() -> bool,
+    ) -> Result<()> {
         if base32_decode(secret)?.len() < 16 {
             bail!("TOTP 비밀키가 너무 짧다");
         }
@@ -365,6 +471,9 @@ impl Accounts {
         self.edit(id, |account| {
             if account.disabled {
                 bail!("비활성 계정이다: {id}");
+            }
+            if !still_signed_in() {
+                bail!("등록을 시작한 세션이 끝났다");
             }
             if account.totp_secret.is_some() {
                 bail!("이미 TOTP 가 등록된 계정이다: {id}");
@@ -435,6 +544,10 @@ impl Accounts {
 /// 계정을 멈추거나 비밀번호·TOTP 를 재설정하면 그 계정의 브라우저 세션과 아직 쓰지 않은 인가 코드를
 /// 모두 지운다. 잠금은 계정 → (클라이언트) → 인가 코드 → 토큰 묶음 순서로 쥐고, 세션 표는 그 안에서
 /// 마지막에 잠깐만 쥔다(세션 표를 쥔 채 다른 잠금을 쥐는 곳은 없다).
+///
+/// 로그인 쪽은 이 잠금으로 끼어들 틈을 막는다: 비밀번호를 맞힌 뒤 세션을 만들 때, 비밀번호를 바꾸거나 TOTP 를
+/// 등록할 때는 계정 잠금 안에서 계정이 그대로인지(와 세션이 남았는지) 보고 만들거나 쓰고, 세션을 바꿀 때는 바꿀
+/// 세션이 남았을 때만 바꾸며([`Sessions::replace`]), 인가 코드는 인가 코드 잠금 안에서 세션이 남았을 때만 낸다.
 pub struct Admin {
     accounts: Arc<Accounts>,
     roles: Vec<String>,
@@ -548,8 +661,8 @@ impl Admin {
 
     /// 계정을 고친 뒤 `drop_grants` 면 그 계정의 토큰 묶음을, `drop_sign_ins` 면 그 계정의 쓰지 않은
     /// 인가 코드와 브라우저 세션을 지운다. 잠금은 계정 → 인가 코드 → 토큰 묶음 순서로 끝까지 쥐고,
-    /// 세션은 계정 잠금을 쥔 채 마지막에 지운다(그 사이 로그인을 마치는 요청은 계정 잠금을 기다린 뒤
-    /// 바뀐 계정을 읽는다).
+    /// 세션은 인가 코드 잠금 안에서 지운다(세션이 남았을 때만 코드를 내는 쪽이 같은 잠금을 쥐므로,
+    /// 세션을 지운 뒤에 코드가 새로 생기지 않는다). 세션 표는 마지막 잠금이다.
     fn edit_dropping_grants(
         &self,
         id: &str,
@@ -573,16 +686,16 @@ impl Admin {
                 grants.retain(|g| g.account_id != id);
                 ledger.store.save_grants(&grants)?;
             }
+            if drop_sign_ins {
+                if let Some(sessions) = &self.sessions {
+                    sessions.remove_account(id);
+                }
+            }
             Ok(())
         };
         match (&self.oauth, drop_sign_ins) {
             (Some(oauth), true) => oauth.dropping_codes(id, save)?,
             _ => save()?,
-        }
-        if drop_sign_ins {
-            if let Some(sessions) = &self.sessions {
-                sessions.remove_account(id);
-            }
         }
         Ok(())
     }
@@ -1040,6 +1153,89 @@ mod tests {
         let setup = TotpSetup { secret: RFC_SECRET.into(), uri: format!("otpauth://totp/x?secret={RFC_SECRET}") };
         let shown = format!("{setup:?}");
         assert!(!shown.contains(RFC_SECRET), "{shown}");
+    }
+
+    fn stored(f: &Fixture, id: &str) -> Account {
+        f.store.accounts().unwrap().into_iter().find(|a| a.id == id).unwrap()
+    }
+
+    fn slot() -> HashSlot {
+        HashSlot::acquire_blocking().unwrap()
+    }
+
+    /// 확인·해시를 마친 비밀번호 변경과 저장 사이에 관리자가 끼어들면 저장하지 않는다(덮어쓰지 않는다).
+    #[test]
+    fn a_password_change_verified_before_an_admin_action_is_not_saved() {
+        let f = fixture();
+        f.ready("kim");
+
+        // 지금 비밀번호를 확인하고 해시한 뒤, 저장 전에 관리자가 재설정한다.
+        let change = f.accounts.prepare_password_change(&slot(), "kim", Some(NEW_PASSWORD), "another long password").unwrap();
+        let temporary = f.admin.reset_password("kim").unwrap();
+        assert_eq!(f.accounts.commit_password_change(change, || true), Err(ChangeError::Stale));
+        assert!(stored(&f, "kim").must_change_password, "재설정의 첫 로그인 표시가 지워졌다");
+        assert_eq!(f.accounts.check_password("kim", &temporary), Ok(LoginStep::NeedSetup), "임시 비밀번호가 살아 있어야 한다");
+        assert_eq!(f.accounts.check_password("kim", "another long password"), Err(LoginError::Invalid));
+
+        // 처음 설정(지금 비밀번호를 묻지 않는 변경)도 같다: 그 사이 다시 재설정되면 쓰지 않는다.
+        let change = f.accounts.prepare_password_change(&slot(), "kim", None, "another long password").unwrap();
+        let second = f.admin.reset_password("kim").unwrap();
+        assert_eq!(f.accounts.commit_password_change(change, || true), Err(ChangeError::Stale));
+        assert_eq!(f.accounts.check_password("kim", &second), Ok(LoginStep::NeedSetup));
+
+        // 그 사이 멈춘 계정, 세션이 끝난 경우에도 쓰지 않는다.
+        let change = f.accounts.prepare_password_change(&slot(), "kim", None, "another long password").unwrap();
+        f.admin.set_disabled("kim", true).unwrap();
+        assert_eq!(f.accounts.commit_password_change(change, || true), Err(ChangeError::Stale));
+        f.admin.set_disabled("kim", false).unwrap();
+        let change = f.accounts.prepare_password_change(&slot(), "kim", None, "another long password").unwrap();
+        assert_eq!(f.accounts.commit_password_change(change, || false), Err(ChangeError::Stale));
+        assert!(stored(&f, "kim").must_change_password);
+        assert_eq!(f.accounts.check_password("kim", &second), Ok(LoginStep::NeedSetup));
+
+        // 끼어든 것이 없으면 바뀐다.
+        let change = f.accounts.prepare_password_change(&slot(), "kim", Some(&second), "another long password").unwrap();
+        f.accounts.commit_password_change(change, || true).unwrap();
+        assert!(!stored(&f, "kim").must_change_password);
+        assert_eq!(f.accounts.check_password("kim", "another long password"), Ok(LoginStep::NeedTotp));
+    }
+
+    /// 비밀번호를 맞힌 뒤 세션을 만들기 전에 관리자가 재설정하거나 멈추면 아무것도 만들지 않는다.
+    #[test]
+    fn a_login_verified_before_a_reset_creates_nothing() {
+        let f = fixture();
+        f.ready("kim");
+        let made = std::cell::Cell::new(0);
+
+        let verified = f.accounts.verify_login(&slot(), "kim", NEW_PASSWORD).unwrap();
+        f.admin.reset_password("kim").unwrap();
+        assert_eq!(f.accounts.while_unchanged(&verified, |_| made.set(made.get() + 1)), Err(LoginError::Invalid));
+
+        let temporary = f.admin.reset_password("kim").unwrap();
+        let verified = f.accounts.verify_login(&slot(), "kim", &temporary).unwrap();
+        f.admin.set_disabled("kim", true).unwrap();
+        assert_eq!(f.accounts.while_unchanged(&verified, |_| made.set(made.get() + 1)), Err(LoginError::Disabled));
+        assert_eq!(made.get(), 0, "바뀐 계정으로 세션을 만들었다");
+
+        // 그대로면 그때의 계정을 보고 만든다.
+        f.admin.set_disabled("kim", false).unwrap();
+        let verified = f.accounts.verify_login(&slot(), "kim", &temporary).unwrap();
+        let seen = f.accounts.while_unchanged(&verified, |account| account.must_change_password).unwrap();
+        assert!(seen);
+    }
+
+    /// TOTP 등록은 등록을 시작한 세션이 남았을 때만 저장한다.
+    #[test]
+    fn totp_confirmation_needs_the_session_that_started_it() {
+        let f = fixture();
+        f.admin.add_account("kim", "김", "kim@h.example", "member").unwrap();
+        f.accounts.change_password("kim", NEW_PASSWORD).unwrap();
+        let setup = f.accounts.begin_totp("kim").unwrap();
+        let code = totp_code(&setup.secret, f.step()).unwrap();
+        assert!(f.accounts.confirm_totp_while("kim", &setup.secret, &code, || false).is_err());
+        assert_eq!(stored(&f, "kim").totp_secret, None, "끝난 세션으로 TOTP 가 등록됐다");
+        f.accounts.confirm_totp_while("kim", &setup.secret, &code, || true).unwrap();
+        assert_eq!(stored(&f, "kim").totp_secret, Some(setup.secret));
     }
 
     #[test]

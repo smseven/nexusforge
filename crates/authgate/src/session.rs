@@ -115,12 +115,35 @@ impl Sessions {
     /// 버리고, 그 계정의 로그인 중 세션이 한도면 그 계정의 가장 오래된 것부터 버린다. 보는 것은
     /// 이 계정의 세션뿐이다.
     pub(crate) fn start(&self, replacing: Option<&str>, entry: Entry, now: u64) -> String {
-        let value = random_token();
-        let key = sha256_hex(&value);
         let mut table = self.lock();
         if let Some(old) = replacing {
             table.remove(&sha256_hex(old));
         }
+        Self::insert(&mut table, entry, now)
+    }
+
+    /// 로그인 단계를 넘긴 세션 `old` 를 새 세션으로 바꾸고 새 쿠키 값을 돌려준다. `old` 가 이미 없으면(관리자가
+    /// 계정을 멈추거나 재설정해 지웠으면) 아무것도 만들지 않고 `None` 이다. 확인과 바꾸기는 한 잠금 안에서 한다.
+    pub(crate) fn replace(&self, old: &str, entry: Entry, now: u64) -> Option<String> {
+        let mut table = self.lock();
+        let old = sha256_hex(old);
+        let live = table.entries.get(&old).is_some_and(|e| e.account_id == entry.account_id && e.expires > now);
+        if !live {
+            return None;
+        }
+        table.remove(&old);
+        Some(Self::insert(&mut table, entry, now))
+    }
+
+    /// 세션 `value` 가 남아 있고 만료되지 않았으며 `account_id` 의 것인가. 계정 잠금이나 인가 코드 잠금을 쥔 채
+    /// 부른다(세션 표는 마지막 잠금이다).
+    pub(crate) fn holds(&self, value: &str, account_id: &str, now: u64) -> bool {
+        self.lock().entries.get(&sha256_hex(value)).is_some_and(|e| e.account_id == account_id && e.expires > now)
+    }
+
+    fn insert(table: &mut Table, entry: Entry, now: u64) -> String {
+        let value = random_token();
+        let key = sha256_hex(&value);
         let account = entry.account_id.clone();
         let mut pending = Vec::new();
         for k in table.by_account.get(&account).cloned().unwrap_or_default() {
@@ -248,6 +271,8 @@ pub(crate) fn current(gate: &Gate, headers: &HeaderMap) -> Option<(String, Entry
 
 /// 로그인을 마친 세션과 그 계정.
 pub(crate) struct Established {
+    /// 세션 쿠키 값. 이 세션이 아직 남았는지 다시 볼 때 쓴다([`Sessions::holds`]).
+    pub(crate) value: String,
     pub(crate) entry: Entry,
     pub(crate) account: AccountView,
 }
@@ -266,7 +291,7 @@ pub(crate) async fn established(gate: &Gate, headers: &HeaderMap) -> Option<Esta
     if account.must_change_password || !account.has_totp {
         return None;
     }
-    Some(Established { entry, account })
+    Some(Established { value, entry, account })
 }
 
 /// 계정 설정 화면에 쓸 수 있는 세션의 계정. 계정이 없어졌거나 비활성이면, 또는 로그인을 마친
@@ -367,6 +392,29 @@ mod tests {
         assert!(sessions.get(&value, 1 + PENDING_TTL).is_none());
         assert_eq!(sessions.len(), 0);
         assert!(sessions.lock().by_account.is_empty());
+    }
+
+    /// 바꿀 세션이 그 사이 지워졌으면(관리자가 계정을 멈추거나 재설정했으면) 새 세션을 만들지 않는다.
+    #[test]
+    fn replacing_a_removed_session_creates_nothing() {
+        let (_dir, gate) = gate("https://h.example");
+        let sessions = Sessions::default();
+        let setup = sessions.start(None, Entry::new(&gate, "kim", Stage::Setup), 1);
+        assert!(sessions.holds(&setup, "kim", 1));
+        assert!(!sessions.holds(&setup, "lee", 1));
+        sessions.remove_account("kim");
+        assert!(!sessions.holds(&setup, "kim", 1));
+        assert_eq!(sessions.replace(&setup, Entry::new(&gate, "kim", Stage::Done), 1), None);
+        assert_eq!(sessions.len(), 0, "지워진 세션 자리에 로그인한 세션이 생겼다");
+
+        // 남아 있으면 바꾸고, 옛 값은 더 쓸 수 없다. 다른 계정의 세션이나 만료된 세션으로는 바꾸지 않는다.
+        let setup = sessions.start(None, Entry::new(&gate, "kim", Stage::Setup), 1);
+        let done = sessions.replace(&setup, Entry::new(&gate, "kim", Stage::Done), 1).unwrap();
+        assert!(sessions.get(&setup, 1).is_none());
+        assert!(sessions.holds(&done, "kim", 1));
+        assert_eq!(sessions.replace(&done, Entry::new(&gate, "lee", Stage::Done), 1), None);
+        let pending = sessions.start(None, Entry::new(&gate, "kim", Stage::Setup), 1);
+        assert_eq!(sessions.replace(&pending, Entry::new(&gate, "kim", Stage::Done), 1 + PENDING_TTL), None);
     }
 
     #[test]
