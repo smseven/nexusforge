@@ -545,6 +545,127 @@ fn restore_never_removes_a_repository_under_a_file_it_would_bring_back() {
     assert_eq!(run.checkpoint_hash().unwrap().0, clean_tree);
 }
 
+/// 되돌리기가 지우거나 덮어쓸 것은 모두 "되돌리기 전" 체크포인트에 담겨 있어야 한다. 무시되는 저장소, 체크포인트 뒤에
+/// 그 폴더 안에서 만든 저장소, 무시되는 보통 파일이 되돌릴 파일 자리 안에 있으면 작업 폴더를 바꾸기 전에 거절한다.
+#[test]
+fn restore_refuses_to_remove_what_the_safety_checkpoint_does_not_hold() {
+    for case in ["ignored-repo", "init-later", "ignored-file"] {
+        let source = source_repo(&format!("hold-{case}"));
+        let data = temp(&format!("hold-{case}-data"));
+        let run = Run::with_repo("interactive", &data, &source).unwrap();
+        let workspace = run.workspace();
+        let marker = temp(&format!("hold-{case}-marker")).join("ran");
+        let (clean, _) = save(&run);
+        std::fs::remove_file(workspace.join("tracked.txt")).unwrap();
+        write(&workspace, "tracked.txt/x.txt", "x\n");
+        let place = match case {
+            "ignored-repo" => {
+                write(&workspace, ".gitignore", "tracked.txt/sub/\n");
+                hostile_repo(&workspace.join("tracked.txt/sub"), &marker);
+                "tracked.txt/sub/"
+            }
+            "init-later" => {
+                save(&run);
+                hostile_repo(&workspace.join("tracked.txt"), &marker);
+                "tracked.txt/.git"
+            }
+            _ => {
+                write(&workspace, ".gitignore", ".env\n");
+                write(&workspace, "tracked.txt/.env", "TOKEN=keep\n");
+                "tracked.txt/.env"
+            }
+        };
+        let before_hash = run.checkpoint_hash().unwrap().0;
+        let error = run.restore_checkpoint(clean).unwrap_err().to_string();
+        assert_no_marker(&marker, case);
+        assert!(error.contains(place.trim_end_matches('/')), "{case}: {error}");
+        assert!(workspace.join("tracked.txt/x.txt").is_file(), "{case}: 거절하기 전에 작업 폴더를 바꿨다");
+        assert!(workspace.join(place.trim_end_matches('/')).exists(), "{case}: {place} 이(가) 지워졌다");
+        assert_eq!(run.checkpoint_hash().unwrap().0, before_hash, "{case}");
+    }
+}
+
+/// 폴더의 목록을 읽지 못하게 막는다. 돌려준 값이 사라질 때 푼다.
+struct Unreadable(PathBuf);
+
+impl Unreadable {
+    fn lock(dir: &Path) -> Option<Unreadable> {
+        #[cfg(windows)]
+        let ok = Command::new("icacls").arg(dir).args(["/deny", "*S-1-1-0:(RD)"]).output().is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let ok = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).is_ok()
+        };
+        let locked = Unreadable(dir.to_path_buf());
+        // 관리자(root)처럼 막아도 읽히면 이 시험을 할 수 없다.
+        (ok && std::fs::read_dir(dir).is_err()).then_some(locked)
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = Command::new("icacls").arg(&self.0).args(["/remove:d", "*S-1-1-0"]).output();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+/// 되돌리기가 지울 폴더 안에 목록을 읽지 못하는 폴더가 있으면, 그 안에 무엇이 있는지 알 수 없으므로 작업 폴더를 바꾸기
+/// 전에 거절한다.
+#[test]
+fn restore_refuses_when_a_folder_it_would_remove_cannot_be_read() {
+    let source = source_repo("unreadable");
+    let data = temp("unreadable-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    let (clean, _) = save(&run);
+    std::fs::remove_file(workspace.join("tracked.txt")).unwrap();
+    write(&workspace, "tracked.txt/x.txt", "x\n");
+    write(&workspace, "tracked.txt/locked/keep.txt", "keep\n");
+    let Some(lock) = Unreadable::lock(&workspace.join("tracked.txt/locked")) else {
+        println!("SKIPPED: 폴더를 읽지 못하게 막을 수 없다");
+        return;
+    };
+    let error = run.restore_checkpoint(clean).map(|_| ()).unwrap_err().to_string();
+    drop(lock);
+    assert!(error.contains("tracked.txt/locked"), "{error}");
+    assert!(workspace.join("tracked.txt/x.txt").is_file(), "거절하기 전에 작업 폴더를 바꿨다");
+    assert_eq!(std::fs::read_to_string(workspace.join("tracked.txt/locked/keep.txt")).unwrap(), "keep\n");
+}
+
+/// 무시되는 파일이 다른 곳에 있는 평범한 되돌리기는 되고, 그 파일은 그대로 남는다. 되돌리며 지워지는 폴더 안의 무시되는
+/// 파일과 저장소도 남는다(git 은 빈 폴더만 지운다).
+#[test]
+fn ordinary_restore_keeps_ignored_files_elsewhere() {
+    let source = source_repo("ignored-elsewhere");
+    let data = temp("ignored-elsewhere-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    write(&workspace, ".gitignore", "node_modules/\n.env\n");
+    let (clean, clean_tree) = save(&run);
+    write(&workspace, "node_modules/dep/index.js", "module.exports = 1;\n");
+    write(&workspace, ".env", "TOKEN=root\n");
+    write(&workspace, "newdir/a.txt", "a\n");
+    write(&workspace, "newdir/.env", "TOKEN=inner\n");
+    let marker = temp("ignored-elsewhere-marker").join("ran");
+    hostile_repo(&workspace.join("newdir/repo"), &marker);
+    write(&workspace, "src/add.mjs", "changed\n");
+    run.restore_checkpoint(clean).unwrap();
+    assert_no_marker(&marker, "restore");
+    assert!(workspace.join("newdir/repo/.git").exists() && workspace.join("newdir/repo/inner.txt").is_file(), "지워지는 폴더 안의 저장소가 지워졌다");
+    assert_eq!(std::fs::read_to_string(workspace.join("src/add.mjs")).unwrap(), "export const add = (a, b) => a + b;\n");
+    assert!(!workspace.join("newdir/a.txt").exists());
+    assert_eq!(run.checkpoint_hash().unwrap().0, clean_tree);
+    assert_eq!(std::fs::read_to_string(workspace.join("node_modules/dep/index.js")).unwrap(), "module.exports = 1;\n");
+    assert_eq!(std::fs::read_to_string(workspace.join(".env")).unwrap(), "TOKEN=root\n");
+    assert_eq!(std::fs::read_to_string(workspace.join("newdir/.env")).unwrap(), "TOKEN=inner\n");
+}
+
 /// 이름이 UTF-8 이 아닌 파일이 인덱스에 들어가 있어도(새 폴더에서 `add -A` 가 넣었다) 그 파일이 작업 폴더에서
 /// 없어지면 다음 호출은 된다.
 #[test]
@@ -618,4 +739,52 @@ fn a_link_is_never_taken_for_a_nested_repository() {
     let changes = stage_repeatedly(&run, &link, &[], &marker);
     let gitlinks = commit_shown(&source, &link, &workspace, &changes, &marker);
     assert!(gitlinks.is_empty(), "{gitlinks:?}");
+}
+
+/// 체크포인트의 폴더 자리에 지금은 파일이 있으면(그 파일은 "되돌리기 전" 체크포인트에 담긴다) 그 폴더 아래의 경로가
+/// 여럿이어도 되돌리기는 된다. 파일을 거쳐 그 아래 경로를 읽으려 하지 않는다.
+#[test]
+fn restore_over_a_file_where_a_folder_of_several_files_was() {
+    let source = source_repo("file-over-folder");
+    let data = temp("file-over-folder-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    let (clean, clean_tree) = save(&run);
+    std::fs::remove_dir_all(workspace.join("lib")).unwrap();
+    write(&workspace, "lib", "now a file\n");
+    run.restore_checkpoint(clean).unwrap();
+    assert_eq!(std::fs::read_to_string(workspace.join("lib/a.js")).unwrap(), "a\n");
+    assert_eq!(std::fs::read_to_string(workspace.join("lib/b.js")).unwrap(), "b\n");
+    assert_eq!(run.checkpoint_hash().unwrap().0, clean_tree);
+}
+
+/// 체크포인트의 폴더 자리에 지금은 작업 폴더 밖을 가리키는 링크가 있어도, 그 아래 경로가 여럿일 때 링크를 따라가
+/// 밖의 폴더를 보지 않는다. 링크는 "되돌리기 전" 체크포인트에 담기므로 되돌리기는 되고, 밖의 폴더는 그대로다.
+#[test]
+fn restore_over_a_link_where_a_folder_of_several_files_was_never_looks_through_it() {
+    let source = source_repo("link-over-folder");
+    let data = temp("link-over-folder-data");
+    let outside = temp("link-over-folder-outside");
+    write(&outside, "a.js", "outside a\n");
+    write(&outside, "b.js", "outside b\n");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    let (clean, clean_tree) = save(&run);
+    std::fs::remove_dir_all(workspace.join("lib")).unwrap();
+    // 디렉터리 연결(junction)은 Windows 의 git 이 폴더로 보므로 쓰지 않는다. 심볼릭 링크를 만들 수 없으면 건너뛴다.
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(&outside, workspace.join("lib"));
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&outside, workspace.join("lib"));
+    if let Err(error) = made {
+        println!("SKIPPED restore_over_a_link_where_a_folder_of_several_files_was_never_looks_through_it: 링크를 만들 수 없다({error})");
+        return;
+    }
+    run.restore_checkpoint(clean).unwrap();
+    assert!(!std::fs::symlink_metadata(workspace.join("lib")).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(workspace.join("lib/a.js")).unwrap(), "a\n");
+    assert_eq!(std::fs::read_to_string(workspace.join("lib/b.js")).unwrap(), "b\n");
+    assert_eq!(run.checkpoint_hash().unwrap().0, clean_tree);
+    assert_eq!(std::fs::read_to_string(outside.join("a.js")).unwrap(), "outside a\n");
+    assert_eq!(std::fs::read_to_string(outside.join("b.js")).unwrap(), "outside b\n");
 }

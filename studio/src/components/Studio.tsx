@@ -1592,7 +1592,7 @@ export function Studio() {
               onStop={() => chat && api.stopChat(chat.id).catch((e: Error) => setError(e.message))}
             />
           )}
-          {tab === 'files' && <Files runId={activeRunId} version={fileVersion} request={fileRequest} onExport={() => setExportOpen(true)} />}
+          {tab === 'files' && <Files key={activeRunId ?? ''} runId={activeRunId} version={fileVersion} request={fileRequest} onExport={() => setExportOpen(true)} />}
           {tab === 'changes' && run.repo && activeRunId && (
             <Changes
               key={activeRunId}

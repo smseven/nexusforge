@@ -76,6 +76,10 @@ pub struct RepoLink {
 /// 실행 기록 폴더에 worktree 관리 폴더의 경로를 남기는 파일. 작업 폴더 밖이라 에이전트가 바꿀 수 없다.
 pub const ADMIN_FILE: &str = "worktree-admin";
 
+/// 실행 기록 폴더에 하네스가 이 실행에서 만든 커밋 번호를 한 줄씩 남기는 파일. 커밋 객체를 만든 뒤, 참조를 옮기기 전에 적는다.
+/// 작업 폴더 밖이라 에이전트가 바꿀 수 없다. 결과 브랜치를 올릴 때 실행 기록의 `repo.committed` 와 함께 근거가 된다.
+pub const COMMITS_FILE: &str = "harness-commits";
+
 /// 하네스의 git 이 물려받지 않는 환경 변수. 저장소·작업 트리·인덱스·설정을 다른 곳으로 돌리거나, 고정한 명령의 뜻을
 /// 바꾼다: 경로 패턴 해석(`:(exclude,literal)` 로 빼는 자리를 글자 그대로의 파일 이름으로 읽게 한다), 속성을 읽는 곳,
 /// 허용할 전송 방식(`protocol.ext.allow=never` 를 덮어쓴다), Windows 에서 표준 입출력을 파일로 돌리기, 추적 출력의
@@ -1028,15 +1032,16 @@ impl RepoLink {
         let mut cmd = self.git(workspace)?;
         cmd.args(["rev-parse", "--verify", "-q", &format!("{tree}^{{tree}}")]);
         let full = line(cmd).map_err(|_| anyhow!("이 체크포인트의 내용이 저장소에 더는 없습니다(git 이 오래된 객체를 정리했습니다)"))?;
-        // 지금 있는 파일을 모두 인덱스에 올려야, 체크포인트 뒤에 생긴 파일까지 지워진다.
-        let (_, excluded) = self.stage_listing_excluded(workspace)?;
-        // 스테이징에서 뺀 자리(작업 폴더 안 저장소, 저장소로 바뀐 파일, 빌드 캐시)에 체크포인트의 파일이 있으면
-        // git 이 그 폴더를 덮어쓰다 중간에 실패할 수 있다. 그 자리를 품은 파일이 체크포인트에 있으면 git 이 그 폴더를
-        // 알림 없이 지운다(체크포인트에 담기지 않아 되살릴 수 없다). 둘 다 작업 폴더를 바꾸기 전에 거절한다.
-        if let Some((place, path)) = self.collision(workspace, &full, &excluded)? {
+        // 지금 있는 파일을 모두 인덱스에 올려야, 체크포인트 뒤에 생긴 파일까지 지워진다. 이 트리가 "되돌리기 전" 체크포인트다.
+        let (safety, excluded) = self.stage_listing_excluded(workspace)?;
+        // git 은 체크포인트의 파일을 쓰려고 그 자리에 있는 것(무시되는 파일, 작업 폴더 안의 다른 저장소, 빌드 캐시까지)을
+        // 지우거나 덮어쓴다. 그 가운데 "되돌리기 전" 체크포인트에 담기지 않은 것이 하나라도 있으면 되살릴 수 없으므로,
+        // 작업 폴더를 바꾸기 전에 거절한다.
+        if let Some((place, path)) = self.restore_hazard(workspace, &safety, &full, &excluded)? {
             bail!(
-                "되돌릴 체크포인트의 '{path}' 자리(또는 그 안)에 지금은 스테이징하지 않는 폴더('{place}', 작업 폴더 안의 다른 git 저장소이거나 빌드 캐시)가 있어 \
-되돌리지 않았습니다. 작업 폴더는 그대로입니다. 그 폴더를 지우거나 옮긴 뒤 다시 되돌리세요"
+                "되돌릴 체크포인트의 '{path}' 을(를) 쓰려면 지금 작업 폴더의 '{place}' 을(를) 지우거나 덮어써야 합니다. 그것은 '되돌리기 전' 체크포인트에 \
+담기지 않아(작업 폴더 안의 다른 git 저장소, 빌드 캐시, .gitignore 로 무시되는 파일 등) 되살릴 수 없으므로 되돌리지 않았습니다. \
+작업 폴더는 그대로입니다. 그것을 작업 폴더 밖으로 옮기거나 지운 뒤 다시 되돌리세요"
             );
         }
         let mut cmd = self.git(workspace)?;
@@ -1045,23 +1050,94 @@ impl RepoLink {
         Ok(())
     }
 
-    /// `tree` 의 경로 가운데 `excluded` 의 자리와 같거나, 그 아래이거나, 그 위(자리를 품은 파일 자리)인 첫 경로:
-    /// (자리, 경로). 파일이 폴더가 된 자리에 스테이징하지 않는 폴더가 들었으면, 그 파일을 되돌릴 때 git 이 폴더를 통째로
-    /// 지운다. Windows 에서는 대소문자를 가리지 않는다(파일 시스템이 가리지 않는다).
-    fn collision(&self, workspace: &Path, tree: &str, excluded: &[String]) -> Result<Option<(String, String)>> {
-        if excluded.is_empty() {
+    /// 되돌리기(`read-tree --reset -u`)가 `target` 을 쓰려고 지우거나 덮어쓸 것 가운데 `safety`(지금 스테이징한 트리,
+    /// "되돌리기 전" 체크포인트)에 담기지 않은 첫 자리: (자리, `target` 의 경로).
+    ///
+    /// `safety` 와 같지 않은 `target` 의 경로마다 본다(같은 경로는 git 이 건드리지 않는다):
+    /// - 스테이징에서 뺀 자리(`excluded`: 작업 폴더 안의 저장소, 빌드 캐시)와 같거나 그 아래면 쓰지 않는다.
+    /// - 위 폴더 자리에 파일이나 링크가 있으면(git 이 지우고 폴더를 만든다) 그것이 `safety` 에 있어야 한다.
+    /// - 그 자리에 폴더가 있으면(git 이 폴더를 통째로 지운다) 그 아래의 파일·링크가 모두 `safety` 에 있어야 하고,
+    ///   `.git` 이 있으면 안 된다(빈 폴더는 세지 않는다). 그 자리에 파일이나 링크가 있으면 그것이 `safety` 에 있어야 한다.
+    ///
+    /// `target` 에서 빠지는 경로는 보지 않는다: git 은 `safety` 의 파일을 지우고 빈 폴더만 치운다(무시되는 파일이나
+    /// 저장소가 남은 폴더는 남는다). 링크는 따라가지 않는다. Windows 에서는 대소문자를 가리지 않는다.
+    fn restore_hazard(&self, workspace: &Path, safety: &str, target: &str, excluded: &[String]) -> Result<Option<(String, String)>> {
+        let fold = |text: &str| if cfg!(windows) { text.to_lowercase() } else { text.to_string() };
+        let mut cmd = self.git(workspace)?;
+        cmd.args(["diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", "--submodule=short", safety, target]);
+        let mut written = Vec::new();
+        let mut parts = paths(cmd)?.into_iter();
+        while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
+            // :<old mode> <new mode> <old oid> <new oid> <status>
+            let new_mode = meta.trim_start_matches(':').split(' ').nth(1).unwrap_or_default().to_string();
+            if new_mode != "000000" {
+                written.push((path, new_mode == GITLINK_MODE));
+            }
+        }
+        if written.is_empty() {
             return Ok(None);
         }
-        let fold = |text: &str| if cfg!(windows) { text.to_lowercase() } else { text.to_string() };
+        let mut cmd = self.git(workspace)?;
+        cmd.args(["ls-tree", "-r", "-z", "--full-tree", "--name-only", safety]);
+        let held: std::collections::HashSet<String> = paths(cmd)?.iter().map(|path| fold(path)).collect();
         let places: Vec<(String, String)> = excluded.iter().map(|place| (fold(place), place.clone())).collect();
         let under = |inner: &str, outer: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'));
-        let mut cmd = self.git(workspace)?;
-        cmd.args(["ls-tree", "-r", "-z", "--full-tree", "--name-only", tree]);
-        for path in paths(cmd)? {
+        // 이미 본 위 폴더 자리마다 그 아래를 디스크에서 볼 수 있는지(폴더면 true). 파일·링크·없는 자리는 false 로 남겨,
+        // 같은 자리 아래의 다음 경로도 그 자리를 거쳐 읽지 않게 한다.
+        let mut ancestors: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        for (path, gitlink) in written {
             let folded = fold(&path);
-            let hit = places.iter().find(|(place, _)| folded == *place || under(&folded, place) || under(place, &folded));
-            if let Some((_, place)) = hit {
+            if let Some((_, place)) = places.iter().find(|(place, _)| folded == *place || under(&folded, place)) {
                 return Ok(Some((place.clone(), path)));
+            }
+            let segments: Vec<&str> = path.split('/').collect();
+            let mut reachable = true;
+            for depth in 1..segments.len() {
+                let ancestor = segments[..depth].join("/");
+                let key = fold(&ancestor);
+                if let Some(&open) = ancestors.get(&key) {
+                    if !open {
+                        reachable = false;
+                        break;
+                    }
+                    continue;
+                }
+                match std::fs::symlink_metadata(workspace.join(&ancestor)) {
+                    Ok(meta) if meta.is_dir() => {
+                        ancestors.insert(key, true);
+                    }
+                    // 파일이나 링크: git 이 지우고 폴더를 만든다. 그 아래는 디스크에서 보지 않는다(링크를 따라가지 않는다).
+                    Ok(_) if held.contains(&key) => {
+                        ancestors.insert(key, false);
+                        reachable = false;
+                        break;
+                    }
+                    Ok(_) => return Ok(Some((ancestor, path))),
+                    // 없으면 git 이 새로 만든다. 그 밖의 오류는 그 자리에 무엇이 있는지 모르는 것이라 거절한다.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        ancestors.insert(key, false);
+                        reachable = false;
+                        break;
+                    }
+                    Err(e) => return Err(e).with_context(|| format!("'{ancestor}' 을(를) 읽지 못해 되돌리지 않았습니다. 작업 폴더는 그대로입니다")),
+                }
+            }
+            if !reachable {
+                continue;
+            }
+            match std::fs::symlink_metadata(workspace.join(&path)) {
+                // gitlink 자리의 폴더는 git 이 그대로 둔다.
+                Ok(meta) if meta.is_dir() => {
+                    if !gitlink {
+                        if let Some(found) = unheld_below(workspace, &path, &held, &fold)? {
+                            return Ok(Some((found, path)));
+                        }
+                    }
+                }
+                Ok(_) if !held.contains(&folded) => return Ok(Some((path.clone(), path))),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("'{path}' 을(를) 읽지 못해 되돌리지 않았습니다. 작업 폴더는 그대로입니다")),
             }
         }
         Ok(None)
@@ -1113,12 +1189,25 @@ impl RepoLink {
     /// 사람의 요청으로만 호출한다.
     /// 커밋할 변경에 시크릿으로 보이는 값이 있으면, 사람이 확인했다고 표시했을 때(`secrets_reviewed`)만 커밋한다.
     pub fn commit(&self, workspace: &Path, message: &str, expected_tree: &str, secrets_reviewed: bool) -> Result<Committed> {
-        self.commit_as(workspace, message, expected_tree, secrets_reviewed, None)
+        self.commit_as(workspace, message, expected_tree, secrets_reviewed, None, &[])
     }
 
     /// `commit` 과 같고, `author` 가 있으면 커밋의 작성자를 그 사람으로 적는다(원격 팀원이 올릴 때).
-    /// 커밋한 사람(committer)은 저장소 설정 그대로다.
-    pub fn commit_as(&self, workspace: &Path, message: &str, expected_tree: &str, secrets_reviewed: bool, author: Option<&Author>) -> Result<Committed> {
+    /// 커밋한 사람(committer)은 저장소 설정 그대로다. `recorded` 는 실행 기록에 남은 하네스의 커밋(`harness_commits`)이다.
+    ///
+    /// 하네스는 자기가 만든 커밋(`recorded` 와 실행 기록 폴더의 `COMMITS_FILE`) 위에만 쌓는다. 작업 폴더의 HEAD 까지의
+    /// 사슬(`base..HEAD`)에 하네스가 만들지 않은 커밋(예: 소유자가 작업 폴더에서 직접 한 커밋)이 있으면 그 위에 커밋하거나
+    /// 결과 브랜치를 그리로 옮기지 않는다. 만든 커밋은 참조를 옮기기 전에 `COMMITS_FILE` 에 적고, 결과 브랜치를 먼저
+    /// 옮긴 뒤(앞으로만, 확인한 tip 그대로일 때만) 작업 폴더의 HEAD 를 옮긴다. 그래서 기록 없이 옮겨진 커밋이 남지 않는다.
+    pub fn commit_as(
+        &self,
+        workspace: &Path,
+        message: &str,
+        expected_tree: &str,
+        secrets_reviewed: bool,
+        author: Option<&Author>,
+        recorded: &[String],
+    ) -> Result<Committed> {
         if let Some(author) = author {
             author.validate()?;
         }
@@ -1131,8 +1220,10 @@ impl RepoLink {
         if tree != expected_tree {
             bail!("확인한 뒤에 작업 폴더가 바뀌었습니다. 변경 내용을 다시 확인하세요");
         }
-        // HEAD 를 한 번만 고정해 읽고, 시크릿 검사·트리 비교·커밋 생성에 같은 커밋(`before`)을 쓴다.
+        // HEAD 를 한 번만 고정해 읽고, 사슬 검사·시크릿 검사·트리 비교·커밋 생성에 같은 커밋(`before`)을 쓴다.
         let before = self.head(workspace)?;
+        let own = self.own_commits(recorded);
+        self.refuse_foreign_head(workspace, &before, &own)?;
         self.refuse_new_gitlinks(workspace, &before, &tree)?;
         let secrets = self.secrets_between(workspace, &before, &tree)?;
         if let (Some(first), false) = (secrets.first(), secrets_reviewed) {
@@ -1154,54 +1245,136 @@ impl RepoLink {
         let tip = line(cmd).ok().filter(|t| !t.is_empty());
 
         let files = self.changed_between(workspace, &before, &tree)?;
-        let commit = if tree == head_tree {
-            // 새로 커밋할 내용은 없다. 앞선 커밋을 브랜치에 반영하지 못한 경우만 이어서 처리한다.
+        if tree == head_tree {
+            // 새로 커밋할 내용은 없다. 하네스가 만든 HEAD 를 브랜치에 반영하지 못한 경우(예전 하네스)만 이어서 처리한다.
+            // HEAD 까지의 사슬은 위에서 하네스의 커밋뿐임을 확인했다.
             if before == self.base || tip.as_deref() == Some(before.as_str()) {
                 bail!("커밋할 변경이 없습니다");
             }
-            before.clone()
-        } else {
-            // 확인한 트리 그대로 커밋 객체를 만들고, HEAD 가 그대로일 때만 옮긴다.
+            self.move_branch(workspace, &branch_ref, tip.as_deref(), &before)?;
+            return Ok(Committed { branch: self.branch.clone(), commit: before, files, secrets: secrets.len() });
+        }
+        // 확인한 트리 그대로 커밋 객체를 만들고, 참조를 옮기기 전에 하네스의 커밋으로 적는다.
+        let mut cmd = self.git(workspace)?;
+        cmd.args(["commit-tree", &tree, "-p", &before, "-m", message]);
+        // commit-tree 는 `--author` 를 받지 않는다. 작성자는 git 이 정한 환경 변수로 값 하나씩 넘긴다.
+        if let Some(author) = author {
+            cmd.env("GIT_AUTHOR_NAME", author.name.trim()).env("GIT_AUTHOR_EMAIL", author.email.trim());
+        }
+        let created = line(cmd).context("커밋하지 못했습니다")?;
+        self.record_commit(&created)?;
+        // 결과 브랜치를 먼저 옮긴다. 거절되면 작업 폴더의 HEAD 는 그대로다.
+        self.move_branch(workspace, &branch_ref, tip.as_deref(), &created)?;
+        let mut cmd = self.git(workspace)?;
+        cmd.args(["update-ref", "-m", "nexusforge: commit", "HEAD", &created, &before]);
+        if output(cmd).is_err() {
+            // 그사이 작업 폴더의 HEAD 가 바뀌었다. 결과 브랜치를 옮기기 전으로 되돌리고 아무것도 바꾸지 않는다.
             let mut cmd = self.git(workspace)?;
-            cmd.args(["commit-tree", &tree, "-p", &before, "-m", message]);
-            // commit-tree 는 `--author` 를 받지 않는다. 작성자는 git 이 정한 환경 변수로 값 하나씩 넘긴다.
-            if let Some(author) = author {
-                cmd.env("GIT_AUTHOR_NAME", author.name.trim()).env("GIT_AUTHOR_EMAIL", author.email.trim());
+            let old = tip.clone().unwrap_or_else(|| "0000000000000000000000000000000000000000".into());
+            if tip.is_some() {
+                cmd.args(["update-ref", "-m", "nexusforge: undo", &branch_ref, &old, &created]);
+            } else {
+                cmd.args(["update-ref", "-d", &branch_ref, &created]);
             }
-            let created = line(cmd).context("커밋하지 못했습니다")?;
-            let mut cmd = self.git(workspace)?;
-            cmd.args(["update-ref", "-m", "nexusforge: commit", "HEAD", &created, &before]);
-            output(cmd).context("커밋하는 사이에 작업 폴더의 커밋이 바뀌었습니다. 변경 내용을 다시 확인하세요")?;
-            created
-        };
+            let _ = output(cmd);
+            bail!("커밋하는 사이에 작업 폴더의 커밋이 바뀌어 커밋하지 않았습니다. 변경 내용을 다시 확인한 뒤 커밋하세요");
+        }
+        Ok(Committed { branch: self.branch.clone(), commit: created, files, secrets: secrets.len() })
+    }
 
+    /// 결과 브랜치를 `commit` 으로 옮긴다. 앞으로만(`tip` 이 `commit` 의 조상일 때만), 확인한 `tip` 그대로일 때만 옮긴다.
+    fn move_branch(&self, workspace: &Path, branch_ref: &str, tip: Option<&str>, commit: &str) -> Result<()> {
+        let short = |c: &str| c[..c.len().min(12)].to_string();
         match tip {
-            Some(tip) if tip == commit => {}
+            Some(tip) if tip == commit => Ok(()),
             Some(tip) => {
                 let mut cmd = self.git(workspace)?;
-                cmd.args(["merge-base", "--is-ancestor", &tip, &commit]);
+                cmd.args(["merge-base", "--is-ancestor", tip, commit]);
+                let head = self.head(workspace)?;
                 if !succeeds(cmd) {
                     bail!(
-                        "브랜치 '{}' 가 이 실행 밖에서 바뀌어 덮어쓰지 않았습니다. 커밋 {} 은(는) 작업 폴더에 남아 있습니다",
+                        "결과 브랜치 '{}' 가 이 실행 밖에서 바뀌어 덮어쓰지 않았습니다. 작업 폴더와 브랜치는 그대로입니다. \
+이 PC 의 운영자가 원본 저장소에서 `git branch -f {} {head}` 로 결과 브랜치를 이 실행의 마지막 커밋({})으로 되돌린 뒤 다시 커밋하세요",
                         self.branch,
-                        &commit[..commit.len().min(12)]
+                        self.branch,
+                        short(&head)
                     );
                 }
-                // 확인한 tip 그대로일 때만 원자적으로 브랜치를 옮긴다(그사이 밖에서 바뀌면 덮어쓰지 않는다).
                 let mut cmd = self.git(workspace)?;
-                cmd.args(["update-ref", "-m", "nexusforge: commit", &branch_ref, &commit, &tip]);
-                output(cmd).with_context(|| {
-                    format!("브랜치 '{}' 를 갱신하지 못했습니다. 다른 곳에서 바뀌었거나 체크아웃 중일 수 있습니다", self.branch)
-                })?;
+                cmd.args(["update-ref", "-m", "nexusforge: commit", branch_ref, commit, tip]);
+                output(cmd).map(|_| ()).with_context(|| {
+                    format!(
+                        "결과 브랜치 '{}' 를 갱신하지 못했습니다. 작업 폴더는 그대로입니다. 원본 저장소에서 그 브랜치를 체크아웃해 두었다면 다른 브랜치로 바꾼 뒤 다시 커밋하세요",
+                        self.branch
+                    )
+                })
             }
             None => {
                 let zero = "0000000000000000000000000000000000000000";
                 let mut cmd = self.git(workspace)?;
-                cmd.args(["update-ref", "-m", "nexusforge: commit", &branch_ref, &commit, zero]);
-                output(cmd).with_context(|| format!("브랜치 '{}' 를 만들지 못했습니다", self.branch))?;
+                cmd.args(["update-ref", "-m", "nexusforge: commit", branch_ref, commit, zero]);
+                output(cmd).map(|_| ()).with_context(|| format!("결과 브랜치 '{}' 를 만들지 못했습니다. 작업 폴더는 그대로입니다", self.branch))
             }
         }
-        Ok(Committed { branch: self.branch.clone(), commit, files, secrets: secrets.len() })
+    }
+
+    /// 실행 기록 폴더(작업 폴더 밖)
+    fn run_dir(&self) -> &Path {
+        self.hooks_off.parent().unwrap_or(&self.hooks_off)
+    }
+
+    /// 하네스가 이 실행에서 만든 커밋을 실행 기록 폴더의 `COMMITS_FILE` 에 한 줄 더한다. 참조를 옮기기 전에 부른다.
+    fn record_commit(&self, commit: &str) -> Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.run_dir().join(COMMITS_FILE))
+            .context("만든 커밋을 실행 기록에 남기지 못해 커밋하지 않았습니다")?;
+        writeln!(file, "{commit}").and_then(|()| file.sync_all()).context("만든 커밋을 실행 기록에 남기지 못해 커밋하지 않았습니다")
+    }
+
+    /// 하네스가 이 실행에서 만든 커밋: `recorded`(실행 기록의 `repo.committed`)와 `COMMITS_FILE` 을 합친 것.
+    fn own_commits(&self, recorded: &[String]) -> Vec<String> {
+        let mut own: Vec<String> = recorded.to_vec();
+        if let Ok(text) = std::fs::read_to_string(self.run_dir().join(COMMITS_FILE)) {
+            own.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_hexdigit())).map(String::from));
+        }
+        own
+    }
+
+    /// `from` 의 기록에서 `base` 위에 하네스의 커밋만으로 이어진 가장 최근 커밋. 없으면 `base`.
+    /// 거절할 때 "여기로 되돌리면 된다"고 알려 줄 커밋이다.
+    fn last_own(&self, git: impl Fn() -> Result<Command>, from: &str, own: &[String]) -> Result<String> {
+        let mut cmd = git()?;
+        cmd.args(["rev-list", from, &format!("^{}", self.base)]);
+        for candidate in output(cmd)?.split_whitespace().filter(|c| own.iter().any(|o| o == c)) {
+            let mut cmd = git()?;
+            cmd.args(["rev-list", candidate, &format!("^{}", self.base)]);
+            if output(cmd)?.split_whitespace().all(|c| own.iter().any(|o| o == c)) {
+                return Ok(candidate.to_string());
+            }
+        }
+        Ok(self.base.clone())
+    }
+
+    /// 작업 폴더의 HEAD 까지의 사슬(`base..before`)에 하네스가 만들지 않은 커밋이 있으면 거절한다.
+    fn refuse_foreign_head(&self, workspace: &Path, before: &str, own: &[String]) -> Result<()> {
+        let mut cmd = self.git(workspace)?;
+        cmd.args(["rev-list", before, &format!("^{}", self.base)]);
+        let foreign = output(cmd)?.split_whitespace().filter(|c| !own.iter().any(|o| o == c)).count();
+        if foreign > 0 {
+            let target = self.last_own(|| self.git(workspace), before, own)?;
+            // 작업 폴더의 `.git` 은 에이전트가 바꿀 수 있으므로 그것을 따라가는 명령(작업 폴더에서의 `git reset`)을 알려 주지 않는다.
+            // 고정한 관리 폴더를 `--git-dir` 로 주고 HEAD 만 옮긴다(지금 HEAD 가 `before` 일 때만). 작업 폴더의 파일은 읽지 않는다.
+            let admin = self.admin(workspace)?.to_string_lossy().replace('\\', "/");
+            bail!(
+                "작업 폴더의 커밋(HEAD)에 하네스가 이 실행에서 만들지 않은 커밋이 {foreign}개 있어 커밋하지 않았습니다(그 위에 쌓거나 결과 브랜치로 옮기지 않습니다). \
+이 PC 의 운영자가 `git --git-dir=\"{admin}\" update-ref HEAD {target} {before}` 를 실행하면 그 커밋의 내용은 커밋하지 않은 변경으로 남습니다. \
+작업 폴더의 .git 은 에이전트가 바꿀 수 있으므로 작업 폴더 안에서 git 을 실행하지 마세요. 변경 내용을 다시 확인한 뒤 커밋하세요"
+            );
+        }
+        Ok(())
     }
 
     /// 결과 브랜치의 참조 이름. `nexus/<실행 id>` 가 아니면 올리지 않는다.
@@ -1263,14 +1436,15 @@ impl RepoLink {
         Ok(())
     }
 
-    /// 결과 브랜치 `tip` 에서 `remote` 에 아직 없는 커밋 가운데 하네스가 이 실행에서 만든 것(`harness_commits`)이
-    /// 아닌 것의 수. 네트워크에 닿지 않고 원격 추적 브랜치(`refs/remotes/<remote>/*`)와 비교한다. 커밋의 작성자나
-    /// 메시지는 보지 않는다(누구나 같게 적을 수 있다).
+    /// 결과 브랜치 `tip` 에서 `remote` 에 아직 없는 커밋 가운데 하네스가 이 실행에서 만든 것(`harness_commits` 와
+    /// `COMMITS_FILE`, [`Self::own_commits`])이 아닌 것의 수. 네트워크에 닿지 않고 원격 추적 브랜치(`refs/remotes/<remote>/*`)와
+    /// 비교한다. 커밋의 작성자나 메시지는 보지 않는다(누구나 같게 적을 수 있다).
     fn foreign_in(&self, remote: &str, tip: &str, harness_commits: &[String]) -> Result<usize> {
+        let own = self.own_commits(harness_commits);
         let mut cmd = self.source_git();
         cmd.args(["rev-list", tip, "--not"]).arg(format!("--remotes={remote}"));
         let listed = output(cmd).context("결과 브랜치의 커밋을 세지 못했습니다")?;
-        Ok(listed.split_whitespace().filter(|commit| !harness_commits.iter().any(|own| own == commit)).count())
+        Ok(listed.split_whitespace().filter(|commit| !own.iter().any(|own| own == commit)).count())
     }
 
     /// 결과 브랜치에서 `remote` 로 올라갈 커밋 가운데 하네스가 이 실행에서 커밋하지 않은 것의 수.
@@ -1296,7 +1470,7 @@ impl RepoLink {
     fn check_only_harness_commits(&self, remote: &str, tip: &str, harness_commits: &[String]) -> Result<()> {
         let count = self.foreign_in(remote, tip, harness_commits)?;
         if count > 0 {
-            let record = if harness_commits.is_empty() {
+            let record = if self.own_commits(harness_commits).is_empty() {
                 " 이 실행의 기록에는 하네스가 커밋한 기록이 없습니다(커밋 기록을 남기기 전에 만든 실행일 수 있습니다)."
             } else {
                 ""
@@ -1313,7 +1487,8 @@ impl RepoLink {
     /// 결과 브랜치를 `remote` 의 같은 이름 브랜치로 올린다. 사람의 요청으로만 호출한다.
     /// 강제로 덮어쓰지 않고(앞으로만 나아간다), 다른 브랜치나 태그는 보내지 않는다. 60초 안에 끝나지 않으면 멈춘다.
     /// 시작한 커밋까지의 기록이 `remote` 에 다 있지 않거나(`check_base_pushed`), 올라갈 커밋 가운데 하네스가 이 실행에서
-    /// 만든 커밋(`harness_commits`: 실행 기록의 `repo.committed`, [`harness_commits`])이 아닌 것이 있으면 올리지 않는다.
+    /// 만든 커밋(`harness_commits`: 실행 기록의 `repo.committed`, [`harness_commits`], 그리고 `COMMITS_FILE`)이 아닌 것이 있으면
+    /// 올리지 않는다.
     /// 실패해도 커밋은 결과 브랜치에 그대로 남는다.
     pub fn push_result(&self, remote: &str, harness_commits: &[String]) -> Result<Pushed> {
         self.push_result_within(remote, harness_commits, PUSH_LIMIT)
@@ -1404,6 +1579,34 @@ fn find_cache_dirs(workspace: &Path, rel: &str, found: &mut Vec<String>) -> Resu
         }
     }
     Ok(())
+}
+
+/// 폴더 `rel`(작업 폴더 기준) 아래에서 `held`(접은 경로들)에 없는 첫 파일·링크, 또는 `.git` 의 경로. 없으면 `None`.
+/// 링크는 따라가지 않고(링크 자체를 본다), 빈 폴더는 세지 않는다. 이름이 UTF-8 이 아니거나 폴더·항목을 읽지 못하면
+/// 거절한다(안에 무엇이 있는지 모르면 지워도 되는지 알 수 없다).
+fn unheld_below(workspace: &Path, rel: &str, held: &std::collections::HashSet<String>, fold: &dyn Fn(&str) -> String) -> Result<Option<String>> {
+    let unreadable = || format!("'{rel}' 의 내용을 읽지 못해 되돌리지 않았습니다. 작업 폴더는 그대로입니다");
+    for entry in std::fs::read_dir(workspace.join(rel)).with_context(unreadable)? {
+        let entry = entry.with_context(unreadable)?;
+        let raw = entry.file_name();
+        let Some(name) = raw.to_str() else {
+            return Err(not_utf8(&[rel.as_bytes(), b"/", raw.as_encoded_bytes()].concat()));
+        };
+        let child = format!("{rel}/{name}");
+        let is_dir = entry.file_type().with_context(|| format!("'{child}' 을(를) 읽지 못해 되돌리지 않았습니다. 작업 폴더는 그대로입니다"))?.is_dir();
+        let dot_git = if cfg!(windows) { name.eq_ignore_ascii_case(".git") } else { name == ".git" };
+        if dot_git {
+            return Ok(Some(child));
+        }
+        if is_dir {
+            if let Some(found) = unheld_below(workspace, &child, held, fold)? {
+                return Ok(Some(found));
+            }
+        } else if !held.contains(&fold(&child)) {
+            return Ok(Some(child));
+        }
+    }
+    Ok(None)
 }
 
 /// 추적하던 파일·링크 자리(gitlink 가 아닌 인덱스 항목) 가운데 지금 작업 폴더에서 저장소 폴더(`.git` 이 파일이든

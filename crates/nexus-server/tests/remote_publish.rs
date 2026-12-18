@@ -296,6 +296,56 @@ async fn commits_the_harness_did_not_make_block_publishing() {
     app.built.control.shutdown().await;
 }
 
+/// 팀원이 올리기 페이지를 연 뒤에 소유자가 실행의 작업 폴더에서 직접 커밋하면, 그 페이지로 보낸 커밋은 거절되고
+/// 소유자의 커밋은 하네스의 커밋으로 기록되지도 올라가지도 않는다. 소유자가 안내대로 고정한 관리 폴더에서 HEAD 를
+/// 되돌리면 같은 페이지로 다시 커밋하고 올릴 수 있다.
+#[tokio::test]
+async fn a_commit_made_in_the_workspace_after_the_page_opened_is_not_published() {
+    let (app, repos) = publish_app("owner-head", true);
+    let (kim, mut browser) = token_and_browser(&app, "kim", "member").await;
+    let id = stopped_run(&app, &kim).await;
+    let public = app.public();
+    let page = open_publish(&mut browser, &app, &id).await;
+
+    // 소유자가 작업 폴더에서 팀원이 본 그 내용을 직접 커밋한다(트리가 같아 페이지의 확인 값은 그대로 맞는다).
+    let ws = workspace(&app, &id);
+    let base = git_out(&ws, &["rev-parse", "HEAD"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-q", "-m", "owner private plan"]);
+    let owner = git_out(&ws, &["rev-parse", "HEAD"]);
+
+    let refused = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "기능 추가")]).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(refused.body.contains("하네스가 이 실행에서 만들지 않은 커밋이 1개"), "{}", refused.body);
+    assert!(!refused.body.contains("owner private plan") && !refused.body.contains("git reset"), "{}", refused.body);
+    assert_no_local_paths(&app, &refused.body);
+    assert_nothing_published(&repos, &id);
+    assert!(events_of(&app, &id, "repo.committed").is_empty());
+    let account = browser.get(&public, "/account").await;
+    let push = browser.submit(&public, &format!("{}/push", publish_path(&id)), &account.body, &[]).await;
+    assert_eq!(push.status, StatusCode::CONFLICT, "{}", push.body);
+    assert_nothing_published(&repos, &id);
+
+    // 소유자가 안내대로 작업 폴더의 .git 을 거치지 않고 HEAD 를 되돌린다.
+    let admin = std::fs::read_to_string(app.data.join("runs").join(&id).join(nexus_core::repo::ADMIN_FILE)).unwrap();
+    let out = std::process::Command::new("git")
+        .arg(format!("--git-dir={}", admin.trim()))
+        .args(["update-ref", "HEAD", &base, &owner])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let done = browser.submit(&public, &publish_path(&id), &page.body, &[("message", "기능 추가")]).await;
+    assert_eq!(done.location(), publish_path(&id));
+    let branch = format!("nexus/{id}");
+    assert_eq!(git_out(&repos.origin, &["log", "--format=%s", &branch]).lines().collect::<Vec<_>>(), ["기능 추가", "init"]);
+    assert_eq!(git_out(&repos.origin, &["log", "-1", "--format=%an <%ae>", &branch]), "이름-kim <kim@example.com>");
+    let committed = events_of(&app, &id, "repo.committed");
+    assert_eq!(committed.len(), 1, "{committed:?}");
+    assert_ne!(committed[0]["commit"].as_str(), Some(owner.as_str()));
+    app.built.control.shutdown().await;
+}
+
 #[tokio::test]
 async fn project_without_push_remote_cannot_publish() {
     let (app, repos) = publish_app("no-remote", false);

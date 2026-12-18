@@ -1203,9 +1203,10 @@ pub(crate) async fn commit_reviewed(
     let workspace = run.workspace();
     let message = message.trim().to_string();
     let (author, actor) = by.unzip();
+    let recorded = repo::harness_commits(&run.events());
     let done = {
         let message = message.clone();
-        tokio::task::spawn_blocking(move || link.commit_as(&workspace, &message, &tree, secrets_reviewed, author.as_ref()))
+        tokio::task::spawn_blocking(move || link.commit_as(&workspace, &message, &tree, secrets_reviewed, author.as_ref(), &recorded))
             .await
             .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
             .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?

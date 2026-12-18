@@ -282,7 +282,7 @@ fn commit_as_sets_the_author() {
     write(&workspace, "src/sub.mjs", "export const sub = (a, b) => a - b;\n");
     let changes = link.changes(&workspace).unwrap();
     let author = repo::Author { name: "홍길동".into(), email: "hong@example.com".into() };
-    let done = link.commit_as(&workspace, "sub 추가", &changes.tree, false, Some(&author)).unwrap();
+    let done = link.commit_as(&workspace, "sub 추가", &changes.tree, false, Some(&author), &[]).unwrap();
     assert_eq!(git(&source, &["log", "-1", "--format=%an <%ae>", &link.branch]), "홍길동 <hong@example.com>");
     // 커밋한 사람(committer)은 지금처럼 저장소 설정을 쓴다.
     assert_eq!(git(&source, &["log", "-1", "--format=%cn <%ce>", &link.branch]), "Tester <tester@example.invalid>");
@@ -291,6 +291,43 @@ fn commit_as_sets_the_author() {
     // 작성자를 주지 않으면(로컬 커밋) 지금처럼 저장소 설정을 쓴다.
     let local = commit_file(&link, &workspace, "src/mul.mjs", "mul 추가");
     assert_eq!(git(&source, &["log", "-1", "--format=%an <%ae>", &local]), "Tester <tester@example.invalid>");
+}
+
+/// 작업 폴더의 HEAD 에 하네스가 만들지 않은 커밋이 있으면 커밋을 거절하고, 작업 폴더의 `.git` 을 거치지 않는 풀기
+/// 명령(고정한 관리 폴더를 `--git-dir` 로 준 `update-ref`)을 알려 준다. 그 명령을 그대로 실행하면 다시 커밋할 수 있다.
+#[test]
+fn foreign_head_refusal_names_a_command_that_unblocks_without_the_workspace_git() {
+    let (source, _origin, link, workspace) = linked("foreign-head");
+    let own = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+    let admin = std::fs::read_to_string(workspace.parent().unwrap().join(repo::ADMIN_FILE)).unwrap();
+    let admin = admin.trim();
+    // 소유자가 작업 폴더에서 직접 커밋한 것처럼 HEAD 를 하네스가 만들지 않은 커밋으로 옮긴다.
+    let tree = git(&source, &["rev-parse", &format!("{own}^{{tree}}")]);
+    let foreign = git(&source, &["commit-tree", &tree, "-p", &own, "-m", "owner"]);
+    let at_admin = |args: &[&str]| {
+        let out = Command::new("git").arg(format!("--git-dir={admin}")).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    at_admin(&["update-ref", "HEAD", &foreign]);
+    write(&workspace, "src/mul.mjs", "export const mul = 1;\n");
+    let changes = link.changes(&workspace).unwrap();
+    let err = link.commit(&workspace, "mul 추가", &changes.tree, false).unwrap_err().to_string();
+    assert!(!err.contains("git reset"), "작업 폴더에서 git 을 실행하게 하면 안 된다: {err}");
+
+    // 안내의 명령: git --git-dir="<관리 폴더>" update-ref HEAD <되돌릴 커밋> <지금 커밋>
+    let command = err.split('`').find(|part| part.starts_with("git --git-dir=")).unwrap_or_else(|| panic!("{err}"));
+    let (dir, rest) = command.trim_start_matches("git --git-dir=\"").split_once('"').unwrap();
+    assert_eq!(std::fs::canonicalize(dir).unwrap(), std::fs::canonicalize(admin).unwrap());
+    let args: Vec<&str> = rest.split_whitespace().collect();
+    assert_eq!(args, ["update-ref", "HEAD", own.as_str(), foreign.as_str()]);
+    let out = Command::new("git").arg(format!("--git-dir={dir}")).args(&args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // 풀린 뒤에는 그 커밋의 내용이 커밋하지 않은 변경으로 남아, 확인하고 다시 커밋할 수 있다.
+    let changes = link.changes(&workspace).unwrap();
+    let next = link.commit(&workspace, "mul 추가", &changes.tree, false).unwrap().commit;
+    assert_eq!(git(&source, &["rev-parse", &format!("{next}^")]), own);
 }
 
 #[test]
@@ -308,7 +345,7 @@ fn author_with_angle_brackets_is_refused() {
     ];
     for (name, email) in bad {
         let author = repo::Author { name: name.into(), email: email.into() };
-        let err = link.commit_as(&workspace, "sub 추가", &changes.tree, false, Some(&author)).unwrap_err().to_string();
+        let err = link.commit_as(&workspace, "sub 추가", &changes.tree, false, Some(&author), &[]).unwrap_err().to_string();
         assert!(err.contains("작성자"), "{name:?} {email:?}: {err}");
     }
     // 거절하면 아무것도 커밋하지 않는다.
@@ -401,7 +438,7 @@ fn push_refuses_commits_the_harness_did_not_make_for_this_run() {
     let author = repo::Author { name: "홍길동".into(), email: "hong@example.com".into() };
     write(&workspace, "src/sub.mjs", "export const sub = 1;\n");
     let changes = link.changes(&workspace).unwrap();
-    let own = link.commit_as(&workspace, "sub 추가", &changes.tree, false, Some(&author)).unwrap().commit;
+    let own = link.commit_as(&workspace, "sub 추가", &changes.tree, false, Some(&author), &[]).unwrap().commit;
     assert_eq!(link.foreign_unpushed("origin", std::slice::from_ref(&own)).unwrap(), 0);
 
     // 소유자가 올리지 않은 커밋을 같은 작성자·메시지로 만들어 결과 브랜치에 병합한다.
@@ -426,8 +463,15 @@ fn push_refuses_commits_the_harness_did_not_make_for_this_run() {
     assert!(!err.contains("owner secret plan") && !err.contains(&side), "커밋 내용을 싣지 않는다: {err}");
     assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main", "origin 에 새 참조가 생기면 안 된다");
 
-    // 기록에 커밋이 없으면(예전 실행) 하네스가 만든 커밋도 거절하고 그 사실을 알린다.
+    // 실행 이벤트에 커밋이 없어도(커밋한 뒤 이벤트를 남기기 전에 멈췄다) 실행 기록 폴더의 `harness-commits` 가 근거가 된다.
     git(&source, &["update-ref", &format!("refs/heads/{}", link.branch), &own]);
+    assert_eq!(link.foreign_unpushed("origin", &[]).unwrap(), 0);
+    link.check_harness_commits("origin", &[]).unwrap();
+
+    // 두 기록 모두에 커밋이 없으면(예전 실행) 하네스가 만든 커밋도 거절하고 그 사실을 알린다.
+    let commits_file = workspace.parent().unwrap().join(repo::COMMITS_FILE);
+    let recorded = std::fs::read_to_string(&commits_file).unwrap();
+    std::fs::remove_file(&commits_file).unwrap();
     let err = link.push_result("origin", &[]).unwrap_err().to_string();
     assert!(err.contains("1개") && err.contains("기록"), "{err}");
     assert_eq!(git(&origin, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main");
@@ -435,9 +479,10 @@ fn push_refuses_commits_the_harness_did_not_make_for_this_run() {
     // 이 실행의 커밋만 남으면 올리고, 다시 올리기와 다음 커밋도 된다.
     assert_eq!(link.push_result("origin", std::slice::from_ref(&own)).unwrap().commit, own);
     assert_eq!(link.push_result("origin", std::slice::from_ref(&own)).unwrap().commit, own);
+    std::fs::write(&commits_file, recorded).unwrap();
     let next = commit_file(&link, &workspace, "src/mul.mjs", "mul 추가");
-    assert_eq!(link.foreign_unpushed("origin", std::slice::from_ref(&own)).unwrap(), 1, "기록에 없는 새 커밋은 센다");
-    assert_eq!(link.push_result("origin", &[own, next.clone()]).unwrap().commit, next);
+    assert_eq!(link.foreign_unpushed("origin", &[]).unwrap(), 0, "하네스가 만든 새 커밋은 `harness-commits` 에 남는다");
+    assert_eq!(link.push_result("origin", &[]).unwrap().commit, next);
     assert_eq!(git(&origin, &["rev-parse", &link.branch]), next);
 }
 

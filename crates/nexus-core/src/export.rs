@@ -81,8 +81,10 @@ pub const EDITOR_SCAN_LIMIT: usize = 20_000;
 /// VS Code 의 git 기능은 작업 영역을 신뢰하면 폴더에서 찾은 git 저장소의 설정(필터, fsmonitor 등)대로 git 을
 /// 실행한다. 그래서 편집기로 열기 전에 작업 폴더에서 에이전트가 만들었을 수 있는 저장소의 자리(`.git`)를 찾는다.
 /// 맨 위의 `.git` 은 `pinned_root`(저장소를 연결한 실행에서 하네스가 만든 그대로인 것, `RepoLink::pinned_dot_git`)이면
-/// 빼고, 그 밖의 `.git`(파일이든 폴더든 링크든)은 모두 돌려준다. 링크는 따라가지 않고, 빌드 캐시나 `node_modules` 도
-/// 건너뛰지 않는다. 폴더가 [`EDITOR_SCAN_LIMIT`] 개를 넘으면 그 사실을 한 줄로 더한다.
+/// 빼고, 그 밖의 `.git`(파일이든 폴더든 링크든)은 모두 돌려준다. `.git` 없이 폴더 자체가 저장소 모양인 곳
+/// ([`is_git_directory`], 맨 위는 `pinned_root` 가 아닐 때만)은 그 폴더(`/` 로 끝남, 맨 위는 `./`)를 돌려준다.
+/// 링크는 따라가지 않고, 빌드 캐시나 `node_modules` 도 건너뛰지 않는다. 폴더가 [`EDITOR_SCAN_LIMIT`] 개를 넘으면 그 사실을
+/// 한 줄로 더한다.
 pub fn agent_repositories(workspace: &Path, pinned_root: bool) -> Vec<String> {
     let is_dot_git = |name: &str| if cfg!(windows) { name.eq_ignore_ascii_case(".git") } else { name == ".git" };
     let mut found = Vec::new();
@@ -93,6 +95,10 @@ pub fn agent_repositories(workspace: &Path, pinned_root: bool) -> Vec<String> {
         if visited > EDITOR_SCAN_LIMIT {
             found.push(format!("(폴더가 {EDITOR_SCAN_LIMIT}개를 넘어 끝까지 확인하지 못했습니다)"));
             break;
+        }
+        // git 은 폴더마다 `.git` 다음으로 그 폴더 자체가 저장소인지 본다. 맨 위에 하네스의 `.git` 이 있으면 그것을 먼저 쓴다.
+        if !(rel.is_empty() && pinned_root) && is_git_directory(&dir) {
+            found.push(if rel.is_empty() { "./".to_string() } else { rel.clone() });
         }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
@@ -110,6 +116,34 @@ pub fn agent_repositories(workspace: &Path, pinned_root: bool) -> Vec<String> {
     }
     found.sort();
     found
+}
+
+/// `dir` 이 `.git` 없이도 git 이 저장소로 쓰는 폴더인지. git 의 `is_git_directory` 기준을 따른다: `HEAD` 가 올바른 참조이고,
+/// `commondir` 이 있거나 `objects` 와 `refs` 가 있다. `commondir` 이 가리키는 곳은 따라가지 않고 있으면 저장소로 센다
+/// (더 많이 알리는 쪽). 링크는 따라가지 않고 링크 자체도 자리로 센다.
+fn is_git_directory(dir: &Path) -> bool {
+    let present = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok();
+    valid_head(&dir.join("HEAD")) && (present("commondir") || (present("objects") && present("refs")))
+}
+
+/// git 의 `validate_headref` 기준: `refs/` 를 가리키는 링크, `ref: refs/...` 이거나 커밋 번호(16진 40자로 시작)인 파일.
+/// 다른 곳을 가리키는 링크는 git 이 따라가 읽으므로 올바른 것으로 센다(더 많이 알리는 쪽).
+fn valid_head(head: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(head) else { return false };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(head) else { return false };
+    let text = &bytes[..bytes.len().min(256)];
+    if let Some(rest) = text.strip_prefix(b"ref:") {
+        let rest = rest.trim_ascii_start();
+        return rest.starts_with(b"refs/");
+    }
+    // git 은 앞의 40자가 16진수면 뒤는 보지 않는다.
+    text.len() >= 40 && text[..40].iter().all(u8::is_ascii_hexdigit)
 }
 
 /// 작업 폴더를 연다. 경로는 하네스가 정한 것이고, 셸을 거치지 않고 인자 하나로 넘긴다.
@@ -177,6 +211,44 @@ mod tests {
         std::fs::remove_dir_all(workspace.join("node_modules")).unwrap();
         std::fs::remove_file(workspace.join("src/deep/er/.git")).unwrap();
         assert!(agent_repositories(&workspace, true).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `.git` 이 없어도 git 이 저장소로 쓰는 폴더(올바른 `HEAD` 와 `objects`·`refs`, 또는 `commondir`)를 찾는다.
+    /// 이름만 비슷한 보통 폴더(HEAD 내용이 참조가 아닌 것, `objects` 나 `refs` 가 없는 것)는 알리지 않는다.
+    #[test]
+    fn finds_repositories_laid_out_without_a_dot_git() {
+        let base = std::env::temp_dir().join(format!("nexus-export-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("workspace");
+        let bare = |rel: &str, head: &str, parts: &[&str]| {
+            let dir = workspace.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("HEAD"), head).unwrap();
+            for part in parts {
+                std::fs::create_dir_all(dir.join(part)).unwrap();
+            }
+        };
+        bare("src/bare", "ref: refs/heads/main\n", &["objects", "refs"]);
+        bare("detached", &format!("{}\n", "a".repeat(40)), &["objects", "refs"]);
+        bare("linked", "ref: refs/heads/x\n", &[]);
+        std::fs::write(workspace.join("linked/commondir"), "../elsewhere\n").unwrap();
+        // 이름만 비슷한 보통 폴더
+        bare("docs/not-a-ref", "hello\n", &["objects", "refs"]);
+        bare("docs/no-objects", "ref: refs/heads/main\n", &["refs"]);
+        bare("docs/no-refs", "ref: refs/heads/main\n", &["objects"]);
+        std::fs::create_dir_all(workspace.join("docs/head-folder/HEAD")).unwrap();
+        std::fs::create_dir_all(workspace.join("docs/head-folder/objects")).unwrap();
+        std::fs::create_dir_all(workspace.join("docs/head-folder/refs")).unwrap();
+        assert_eq!(agent_repositories(&workspace, false), ["detached/", "linked/", "src/bare/"]);
+
+        // 작업 폴더 맨 위가 그런 모양이어도 찾는다. 하네스가 만든 `.git` 이 있으면 git 은 그것을 먼저 쓴다.
+        std::fs::write(workspace.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(workspace.join("objects")).unwrap();
+        std::fs::create_dir_all(workspace.join("refs")).unwrap();
+        assert_eq!(agent_repositories(&workspace, false), ["./", "detached/", "linked/", "src/bare/"]);
+        std::fs::write(workspace.join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert_eq!(agent_repositories(&workspace, true), ["detached/", "linked/", "src/bare/"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

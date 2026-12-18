@@ -10,8 +10,9 @@
 //!
 //! 실행이 시작된 커밋까지의 기록에 그 remote 에 아직 없는 커밋(소유자가 올리지 않은 커밋)이 있으면, 결과 브랜치와
 //! 함께 올라가므로 페이지는 그 수만 알리고 버튼을 두지 않으며, 두 POST 도 커밋·push 하기 전에 거절한다.
-//! 결과 브랜치에서 올라갈 커밋 가운데 하네스가 이 실행에서 커밋하지 않은 것(실행 기록의 `repo.committed` 에 없는 것,
-//! 예를 들어 소유자가 결과 브랜치에 손으로 병합한 커밋)이 있을 때도 같다.
+//! 결과 브랜치에서 올라갈 커밋 가운데 하네스가 이 실행에서 커밋하지 않은 것(실행 기록의 `repo.committed` 와
+//! 실행 기록 폴더의 `harness-commits` 어디에도 없는 것, 예를 들어 소유자가 결과 브랜치에 손으로 병합한 커밋)이 있을 때도 같다.
+//! 소유자가 작업 폴더에서 직접 커밋했으면 커밋할 때 `RepoLink::commit_as` 가 거절한다.
 
 use std::sync::Arc;
 
@@ -58,7 +59,8 @@ fn path_of(run: &Run) -> String {
     format!("/publish/{}", run.id)
 }
 
-/// 하네스가 이 실행에서 만든 커밋(실행 기록의 `repo.committed`). 커밋 작성자나 메시지로 가리지 않는다.
+/// 하네스가 이 실행에서 만든 커밋(실행 기록의 `repo.committed`). `RepoLink` 가 `harness-commits` 와 합쳐 쓴다.
+/// 커밋 작성자나 메시지로 가리지 않는다.
 fn own_commits(run: &Run) -> Vec<String> {
     nexus_core::repo::harness_commits(&run.events())
 }

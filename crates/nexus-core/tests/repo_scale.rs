@@ -126,3 +126,28 @@ fn timing_changes_on_twenty_thousand_files() {
     }
     println!("TIMING changes() on 20000 tracked files: first {:?}, second {:?}, third {:?}", times[0], times[1], times[2]);
 }
+
+/// 2만 개 파일을 모두 바꾼 뒤 체크포인트로 되돌리는 데(`restore_tree`, 되돌리기 전 확인 포함) 걸리는 시간.
+/// `cargo test --test repo_scale -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn timing_restore_on_twenty_thousand_files() {
+    let files: Vec<String> = (0..20_000).map(|n| format!("src/d{:03}/f{n:05}.txt", n / 100)).collect();
+    let source = source_repo("restore-timing", &files);
+    let data = temp("restore-timing-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let link = run.repo().unwrap().clone();
+    let workspace = run.workspace();
+    let (hash, _) = link.checkpoint(&workspace).unwrap();
+    let mut times = Vec::new();
+    for round in 0..3 {
+        for file in &files {
+            std::fs::write(workspace.join(file), format!("changed {round}\n")).unwrap();
+        }
+        let start = Instant::now();
+        link.restore_tree(&workspace, &hash).unwrap();
+        times.push(start.elapsed());
+        assert_eq!(std::fs::read_to_string(workspace.join(&files[0])).unwrap(), "x\n");
+    }
+    println!("TIMING restore_tree() with 20000 changed files: first {:?}, second {:?}, third {:?}", times[0], times[1], times[2]);
+}
