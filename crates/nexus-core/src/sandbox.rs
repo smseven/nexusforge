@@ -78,8 +78,24 @@ fn isolation_args(cfg: &HarnessConfig, name: &str, workspace: &Path) -> Vec<Stri
     .map(|s| s.to_string())
     .collect();
     args.push(format!("{}:{}", workspace.to_string_lossy(), CONTAINER_WORKSPACE));
+    args.extend(user_args(workspace));
     args.push(sb.image.clone());
     args
+}
+
+/// 컨테이너를 띄울 사용자. Linux 처럼 마운트한 폴더의 권한을 그대로 따르는 곳에서는, 권한을 모두 버린(`--cap-drop ALL`)
+/// root 가 다른 사용자 소유인 작업 폴더에 쓰지 못한다. 그래서 작업 폴더의 주인으로 띄운다.
+/// Windows 의 Docker Desktop 은 마운트한 폴더의 주인을 따지지 않으므로 붙이지 않는다.
+fn user_args(workspace: &Path) -> Vec<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(meta) = std::fs::metadata(workspace) {
+            return vec!["--user".into(), format!("{}:{}", meta.uid(), meta.gid())];
+        }
+    }
+    let _ = workspace;
+    Vec::new()
 }
 
 /// 다시 쓰는 컨테이너가 명령 없이 버티는 최소 시간(분). 서버가 정리하지 못하고 꺼져도 컨테이너가 스스로 사라진다.
@@ -377,7 +393,7 @@ pub fn preview_host(cfg: &HarnessConfig) -> &'static str {
 fn docker_serve_args(cfg: &HarnessConfig, preview: &Preview, name: &str, workspace: &Path, port: u16) -> Vec<String> {
     let sb = &cfg.sandbox;
     let command = fill_preview(&preview.command, port, CONTAINER_HOST);
-    vec![
+    let mut args: Vec<String> = vec![
         "run".into(),
         "--rm".into(),
         "--pull".into(),
@@ -416,11 +432,10 @@ fn docker_serve_args(cfg: &HarnessConfig, preview: &Preview, name: &str, workspa
         CONTAINER_WORKSPACE.into(),
         "-v".into(),
         format!("{}:{}", workspace.to_string_lossy(), CONTAINER_WORKSPACE),
-        sb.image.clone(),
-        "sh".into(),
-        "-c".into(),
-        command,
-    ]
+    ];
+    args.extend(user_args(workspace));
+    args.extend([sb.image.clone(), "sh".into(), "-c".into(), command]);
+    args
 }
 
 const CONTAINER_HOST: &str = "0.0.0.0";
@@ -726,6 +741,25 @@ mod tests {
         assert!(!serde_json::to_string(&cfg).unwrap().contains("reuse_container"));
         let off = HarnessConfig::parse("[sandbox]\nreuse_container = false\n").unwrap();
         assert!(!off.sandbox.reuse_container && serde_json::to_string(&off).unwrap().contains("reuse_container"));
+    }
+
+    /// 권한을 모두 버린 root 는 다른 사용자 소유인 작업 폴더에 쓰지 못한다. 컨테이너는 작업 폴더의 주인으로 뜬다.
+    #[cfg(unix)]
+    #[test]
+    fn containers_run_as_the_owner_of_the_workspace() {
+        use std::os::unix::fs::MetadataExt as _;
+        let ws = std::env::temp_dir().join(format!("nexusforge-sandbox-user-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let meta = std::fs::metadata(&ws).unwrap();
+        let user = format!("--user {}:{}", meta.uid(), meta.gid());
+        let cfg = HarnessConfig::parse("[sandbox]\nruntime = 'docker'\n[preview]\ncommand = 'npm start'\n").unwrap();
+        let once = docker_args(&cfg, "n", &ws, "node -v").join(" ");
+        assert!(once.contains(&format!("{user} {}", cfg.sandbox.image)), "{once}");
+        assert!(shape_of(&cfg, &ws).join(" ").contains(&user), "다시 쓰는 컨테이너도 같은 사용자로 뜬다");
+        let preview = cfg.preview.clone().unwrap();
+        let serve = docker_serve_args(&cfg, &preview, "p", &ws, 5123).join(" ");
+        assert!(serve.contains(&format!("{user} {} sh -c npm start", cfg.sandbox.image)), "{serve}");
+        let _ = std::fs::remove_dir(&ws);
     }
 
     #[test]

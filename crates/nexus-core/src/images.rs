@@ -110,6 +110,7 @@ pub fn find_for<'a>(defs: &'a [ImageDefinition], image: &str) -> Option<&'a Imag
 }
 
 fn docker() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut c = Command::new("docker");
     #[cfg(windows)]
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW

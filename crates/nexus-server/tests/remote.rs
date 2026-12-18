@@ -1123,6 +1123,8 @@ async fn stale_and_repeated_approval_forms_are_refused() {
     assert_eq!(ok.location(), approve_path(&id));
     let twice = browser.submit(&public, &approve_path(&id), &current.body, &[("decision", "reject"), ("reason", "늦은 반려")]).await;
     assert_eq!(twice.status, StatusCode::CONFLICT, "{}", twice.body);
+    // 승인 기록은 페이지가 답한 뒤 엔진이 남긴다. 실행이 끝날 때까지 기다린 뒤 센다.
+    until_status(&app, &kim, &id, "completed").await;
     let answers = audit_of(&app, &id).into_iter().filter(|e| e["type"] == "approval.resolved").count();
     assert_eq!(answers, 2, "반려 한 번, 승인 한 번만 남는다");
     app.built.control.shutdown().await;

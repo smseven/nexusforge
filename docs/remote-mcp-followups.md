@@ -14,8 +14,16 @@
 
 - [ ] 실제 공개 HTTPS 주소에서 Claude, Codex 등 쓸 클라이언트의 커스텀 커넥터로 연결한다. 로컬 주소에서만 시험했다.
 - [ ] 팀원이 이 PC 에 로그인된 구독 계정의 엔진을 쓰는 것을 구독 약관이 허용하는지 확인한다.
-- [ ] 서버를 Linux 에 둔다면 그 환경에서 `cargo test --workspace` 를 돌린다. UTF-8 이 아닌 이름을 다루는 테스트
-  (`repo_gitlinks` 의 `a_repository_whose_name_is_not_utf8_is_refused_not_staged`)는 Linux 에서 컴파일도 실행도 해 보지 않았다.
+- 2026-12-18 에 Linux(WSL2 Ubuntu 22.04, git 2.34, Node 22.14, Docker Desktop 의 WSL 연동)에서
+  `cargo test --workspace --exclude nexusforge-desktop` 를 돌렸다. UTF-8 이 아닌 이름 시험
+  (`a_repository_whose_name_is_not_utf8_is_refused_not_staged`)은 통과했다. 이때 찾은 것:
+  - Linux 에서는 샌드박스 컨테이너가 작업 폴더에 쓰지 못했다. 권한을 모두 버린 root 는 다른 사용자 소유인 폴더에 쓸 수 없다.
+    이제 Unix 에서는 작업 폴더의 주인(uid:gid)으로 띄운다(`sandbox.rs` 의 `user_args`). 명령, 다시 쓰는 컨테이너, 미리보기가 같다.
+  - 시험 두 개(`repo_env`, `stale_and_repeated_approval_forms_are_refused`)가 git 버전과 부하에 따라 실패해 고쳤다.
+  - `expo-react-native` 프리셋의 TypeScript 검사는 Node 22.14 처럼 오래된 Node 의 오류 형식에서 줄 번호를 1 로 읽는다.
+    샌드박스 이미지(node 24)와 Node 22.22 는 맞다. 호스트 실행에서만 생긴다.
+- [ ] 서버를 Linux 에 둔다면 그 PC 에서 더 확인한다: Docker Desktop 이 아닌 Docker Engine 에서의 샌드박스, 스택 이미지(`verify-images`)를
+  root 가 아닌 사용자로 돌리기, `verify-*` 스크립트(서버 실행 파일과 Chrome 경로가 Windows 로 고정돼 있다), 데스크톱 앱 빌드(webkit2gtk 필요).
 
 ## 1순위: 확인과 보강
 

@@ -255,15 +255,14 @@ pub(crate) async fn revoke_grant(State(state): State<Shared>, Path(id): Path<Str
     Ok(ok())
 }
 
-#[cfg(test)]
+/// 예시의 `repo_path` 는 Windows 경로라 다른 OS 에서는 절대 경로가 아니다. 그래서 Windows 에서만 시험한다.
+#[cfg(all(test, windows))]
 mod tests {
     use std::path::PathBuf;
 
     use super::*;
 
-    /// 화면에 보여 주는 예시(`remote.toml.example`)는 그대로 복사해도 읽히는 `remote.toml` 이다. 예시의 `repo_path` 는
-    /// Windows 경로라 다른 OS 에서는 절대 경로가 아니다.
-    #[cfg(windows)]
+    /// 화면에 보여 주는 예시(`remote.toml.example`)는 그대로 복사해도 읽히는 `remote.toml` 이다.
     #[test]
     fn the_example_is_a_valid_remote_toml() {
         let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

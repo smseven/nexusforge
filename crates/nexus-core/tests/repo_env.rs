@@ -81,7 +81,6 @@ fn inherited_git_environment_cannot_redirect_the_harness() {
     std::fs::write(workspace.join("note.up"), "shout\n").unwrap();
     let changes = link.changes(&workspace).unwrap();
     let done = link.commit(&workspace, "up", &changes.tree, false).unwrap();
-    std::env::remove_var("GIT_CONFIG_GLOBAL");
     assert_eq!(git(&source, &["show", &format!("{}:note.up", done.commit)]), "SHOUT");
 
     // 경로 패턴을 글자 그대로(또는 대소문자 무시, glob/noglob)로 읽게 하거나, 속성을 다른 곳에서 읽게 하거나,
@@ -106,4 +105,6 @@ fn inherited_git_environment_cannot_redirect_the_harness() {
     assert_eq!(changes.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["c.txt"]);
     let tree = git(&source, &["ls-tree", "-r", "--name-only", &done.commit]);
     assert_eq!(tree.lines().collect::<Vec<_>>(), [".gitattributes", "a.txt", "b.txt", "c.txt", "note.up"]);
+    // 필터 설정은 끝까지 둔다. 지우면 git 이 필터 없이 note.up 을 다시 읽어 바뀐 파일로 볼 수 있다(Linux 의 git 2.34).
+    std::env::remove_var("GIT_CONFIG_GLOBAL");
 }
