@@ -172,6 +172,43 @@ steps:
 }
 
 #[tokio::test]
+async fn every_gate_of_a_parallel_group_that_asks_for_rework_spends_a_round() {
+    let root = temp("parallel-rounds");
+    // 처음에는 두 리뷰가 함께 P1 을 낸다. 다시 하면 코드 리뷰는 통과하고 테스트 리뷰는 또 P1 이다.
+    std::fs::write(
+        root.join("sops/layers.sim.yaml"),
+        format!(
+            r#"
+steps:
+  build:
+    attempts:
+      - - write: {{ path: a.txt, content: "x" }}
+  review:
+    attempts:
+      - - finding: {P1}
+    revisits:
+      - - - finding: {P3}
+  test-review:
+    attempts:
+      - - finding: {P1}
+"#
+        ),
+    )
+    .unwrap();
+    let mut sop = sop();
+    sop.steps[1].max_rounds = Some(1);
+    sop.steps[2].max_rounds = Some(1);
+    let run = Run::new("layers", &root).unwrap();
+    sim_engine(&root).execute(run.clone(), sop, "목표".into()).await;
+    let k = kinds(&run.events());
+    assert_eq!(run.status(), RunStatus::Failed, "{k:?}");
+    assert!(k.contains(&"rework:build<-review:1".to_string()), "{k:?}");
+    assert!(k.contains(&"rework:build<-test-review:1".to_string()), "함께 요청한 게이트도 기록한다: {k:?}");
+    assert!(k.contains(&"review:test-review:1:2".to_string()), "테스트 리뷰의 두 번째는 2번째로 센다: {k:?}");
+    assert_eq!(k.iter().filter(|s| *s == "start:build").count(), 2, "재작업은 한도인 한 번만: {k:?}");
+}
+
+#[tokio::test]
 async fn read_only_roles_cannot_write_or_run_even_when_the_script_tries() {
     let root = temp("readonly");
     std::fs::write(

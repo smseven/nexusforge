@@ -89,10 +89,8 @@ Claude Code 안에서 서버를 띄워 `claude` 엔진을 쓸 때는 `CLAUDECODE
 | 메서드·경로 | 내용 |
 | --- | --- |
 | `GET /api/bootstrap` | SOP·스킬·엔진·하네스·프리셋·브리프 템플릿 목록 |
-| `GET /api/runs` | 지난 실행 목록(최근 100개). 실행마다 종류, 제목, 상태, 저장소와 결과 브랜치, 커밋 수, `live`(이어서 쓸 수 있는지: 서버가 기억하고 있거나 실행 설정 스냅샷으로 되살릴 수 있다) |
-| `POST /api/runs` | SOP 실행 시작. `{ sopId, goal, harnessToml?, engine?, repoPath?, skipSteps? }`. `engine` 을 생략하면 시뮬레이션. `repoPath` 를 주면 그 git 저장소를 작업 폴더로 가져온다. `skipSteps` 는 이번 실행에서 뺄 단계 id 로, SOP 에 `optional: true` 로 적힌 단계만 뺄 수 있다(아니면 400) |
 | `GET /api/runs` | 지난 실행 목록(최근 300개와 고정한 실행). `pinned` 는 고정 여부. 실행마다 종류, 제목, 상태, 저장소와 결과 브랜치, 커밋 수, `live`(이어서 쓸 수 있는지: 서버가 기억하고 있거나 실행 설정 스냅샷으로 되살릴 수 있다) |
-| `POST /api/runs` | SOP 실행 시작. `{ sopId, goal, harnessToml?, engine?, model?, repoPath?, referencePath?, attachments? }`. `engine` 을 생략하면 시뮬레이션(이때 `attachments` 를 주면 400). `repoPath` 를 주면 그 git 저장소를 작업 폴더로 가져온다. `attachments` 는 목표에 붙인 자료(`[{ name, data }]`, base64) |
+| `POST /api/runs` | SOP 실행 시작. `{ sopId, goal, harnessToml?, engine?, model?, repoPath?, referencePath?, skipSteps?, attachments? }`. `engine` 을 생략하면 시뮬레이션(이때 `attachments` 를 주면 400). `repoPath` 를 주면 그 git 저장소를 작업 폴더로 가져온다. `skipSteps` 는 이번 실행에서 뺄 단계 id 로, SOP 에 `optional: true` 로 적힌 단계만 뺄 수 있다(아니면 400). `attachments` 는 목표에 붙인 자료(`[{ name, data }]`, base64) |
 | `POST /api/runs/{id}/restore` | 작업 폴더를 체크포인트로 되돌린다. `{ seq }`(그 `checkpoint.saved` 의 번호). 되돌리기 직전 상태를 먼저 체크포인트로 남긴다. 진행 중이면 409. SOP 실행은 멈춤이 되고 재개하면 그 단계 다음부터 다시 한다 |
 | `POST /api/runs/{id}/chat` | 완료한 SOP 실행을 같은 작업 폴더에서 대화로 바꾼다. `{ engine, model? }`. 하네스는 SOP 때의 것, 브리프는 SOP 의 목표다. 완료하지 않았으면 409 |
 | `GET /api/runs/{id}/review` | 대기 중인 승인의 검토 자료: 열어 볼 산출물(`files`)과, 앞서 반려했으면 그 뒤로 바뀐 내용(`rework`: 사유, diff) |

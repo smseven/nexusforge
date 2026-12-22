@@ -187,6 +187,15 @@ export const api = {
 /** 연결이 끊긴 뒤 브라우저가 다시 붙기를 기다리는 시간. 넘으면 끊긴 것으로 알린다. */
 const RECONNECT_GRACE_MS = 15_000;
 
+/** 서버가 보낸 한 줄을 읽는다. 읽지 못한 줄은 버린다(구독을 끊지 않는다). */
+function parseMessage<T>(data: unknown): T | null {
+  try {
+    return JSON.parse(String(data)) as T;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 실행 이벤트를 구독한다. 실행이 완료되면 스스로 닫는다. 돌려주는 함수로 직접 닫을 수도 있다.
  * `keepOpen` 이면 완료된 뒤에도 열어 둔다(저장소를 연결한 실행은 끝난 뒤에 커밋 이벤트가 온다).
@@ -203,7 +212,12 @@ export function subscribe(
   onProgress?: (p: CallProgress) => void,
 ): () => void {
   const source = new EventSource(`${BASE}/api/runs/${runId}/events`);
-  if (onProgress) source.addEventListener('progress', (m) => onProgress(JSON.parse((m as MessageEvent).data) as CallProgress));
+  if (onProgress) {
+    source.addEventListener('progress', (m) => {
+      const progress = parseMessage<CallProgress>((m as MessageEvent).data);
+      if (progress) onProgress(progress);
+    });
+  }
   let lastSeq = 0;
   let giveUp: ReturnType<typeof setTimeout> | null = null;
   const settle = () => {
@@ -217,8 +231,8 @@ export function subscribe(
   source.onopen = settle;
   source.onmessage = (m) => {
     settle();
-    const event = JSON.parse(m.data) as RunEvent;
-    if (event.seq <= lastSeq) return;
+    const event = parseMessage<RunEvent>(m.data);
+    if (!event || event.seq <= lastSeq) return;
     lastSeq = event.seq;
     onEvent(event);
     if (!keepOpen && event.type === 'run.completed') close();

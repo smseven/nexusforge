@@ -706,7 +706,7 @@ impl Engine {
             } else {
                 join_all((index..end).map(|i| self.run_step(run, sop, i, goal, state)).collect()).await
             };
-            let mut rework: Option<(usize, String, u32)> = None;
+            let mut reworks: Vec<(usize, String, u32)> = Vec::new();
             let mut failure: Option<String> = None;
             for outcome in outcomes {
                 match outcome {
@@ -714,12 +714,7 @@ impl Engine {
                         worst_attempts = worst_attempts.max(attempts);
                         hooks_ok &= ok;
                     }
-                    Ok(StepOutcome::Rework { target, gate, round }) => {
-                        // 묶음에서 여러 리뷰가 재작업을 요청하면 가장 앞 단계로 돌아간다.
-                        if rework.as_ref().is_none_or(|r| target < r.0) {
-                            rework = Some((target, gate, round));
-                        }
-                    }
+                    Ok(StepOutcome::Rework { target, gate, round }) => reworks.push((target, gate, round)),
                     Err(reason) => {
                         failure.get_or_insert(reason);
                     }
@@ -728,9 +723,14 @@ impl Engine {
             if let Some(reason) = failure {
                 return Err(reason);
             }
-            if let Some((target, gate, round)) = rework {
+            // 묶음에서 여러 리뷰가 재작업을 요청하면 가장 앞 단계로 돌아간다.
+            if let Some(target) = reworks.iter().map(|r| r.0).min() {
                 let step = &sop.steps[target];
-                run.emit(EventBody::ReworkStarted { step_id: step.id.clone(), role: step.role.clone(), from: gate, round });
+                // 요청한 게이트마다 기록한다. 게이트는 자기 이름의 기록으로 횟수를 세므로, 하나만 남기면
+                // 함께 요청한 다른 게이트의 횟수가 오르지 않아 재작업이 한도(`max_rounds`)보다 많이 돈다.
+                for (_, gate, round) in reworks {
+                    run.emit(EventBody::ReworkStarted { step_id: step.id.clone(), role: step.role.clone(), from: gate, round });
+                }
                 // 재개와 같게 다시 하는 단계부터 훅 통과 여부를 센다.
                 hooks_ok = true;
                 index = target;

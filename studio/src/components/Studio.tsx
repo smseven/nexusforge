@@ -59,6 +59,9 @@ interface SavedSession {
 /** 여러 줄 글의 첫 줄 */
 const firstLine = (text: string) => text.split('\n')[0].trimEnd();
 
+/** 이벤트를 목록 끝에 붙인다. 구독이 겹쳐 같은 번호(`seq`)가 다시 와도 한 번만 남긴다. */
+const appendEvent = (list: RunEvent[], event: RunEvent) => (list.some((x) => x.seq === event.seq) ? list : [...list, event]);
+
 
 const SESSION_KEY = 'nexusforge.session';
 const ARCHIVED_NOTE = '끝나지 않고 중단됨';
@@ -332,7 +335,7 @@ export function Studio() {
       chatStream.current = subscribe(
         chatId,
         (event) => {
-          setChatEvents((list) => [...list, event]);
+          setChatEvents((list) => appendEvent(list, event));
           pulse(event);
         },
         () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
@@ -610,7 +613,7 @@ export function Studio() {
     sopStream.current = subscribe(
       id,
       (event) => {
-        setSopEvents((list) => (list.some((x) => x.seq === event.seq) ? list : [...list, event]));
+        setSopEvents((list) => appendEvent(list, event));
         pulse(event);
       },
       () => {
@@ -742,7 +745,7 @@ export function Studio() {
       chatStream.current = subscribe(
         picked.id,
         (event) => {
-          setChatEvents((list) => [...list, event]);
+          setChatEvents((list) => appendEvent(list, event));
           pulse(event);
         },
         () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
@@ -794,7 +797,7 @@ export function Studio() {
       chatStream.current = subscribe(
         created.sessionId,
         (event) => {
-          setChatEvents((list) => (list.some((x) => x.seq === event.seq) ? list : [...list, event]));
+          setChatEvents((list) => appendEvent(list, event));
           pulse(event);
         },
         () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),
@@ -842,7 +845,7 @@ export function Studio() {
         chatStream.current = subscribe(
           session.id,
           (event) => {
-            setChatEvents((list) => [...list, event]);
+            setChatEvents((list) => appendEvent(list, event));
             pulse(event);
           },
           () => setError('서버와의 연결이 끊겼습니다. 새 대화를 시작하세요.'),

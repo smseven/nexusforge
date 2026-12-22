@@ -320,7 +320,7 @@ export function deriveRun(sop: Sop, all: RunEvent[]): RunView {
             view.steps[s.id] = 'pending';
             delete view.skipped[s.id];
             if (!keptRoles.has(s.role)) {
-              Object.assign(role(s.role), { status: 'idle', activity: '', tone: 'muted' });
+              Object.assign(role(s.role), { status: 'idle', activity: '', tone: 'neutral' });
             }
           }
         } else if (view.steps[e.stepId] === 'failed') {

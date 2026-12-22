@@ -143,10 +143,29 @@ fn close(open: Option<Open>, group: &mut Group) {
     }
 }
 
+fn close_all(opens: &mut Vec<Open>, group: &mut Group) {
+    for open in opens.drain(..) {
+        close(Some(open), group);
+    }
+}
+
+/// 진행 중인 단계에서 `step_id` 의 것을 꺼낸다.
+fn take(opens: &mut Vec<Open>, step_id: &str) -> Option<Open> {
+    let at = opens.iter().rposition(|o| o.step_id == step_id)?;
+    Some(opens.remove(at))
+}
+
+/// 이벤트가 속한 진행 중인 단계. 단계 id 가 맞는 것이 없으면 가장 최근에 시작한 단계로 본다.
+fn open_for<'a>(opens: &'a mut [Open], step_id: &str) -> Option<&'a mut Open> {
+    let at = opens.iter().rposition(|o| o.step_id == step_id).or(opens.len().checked_sub(1))?;
+    opens.get_mut(at)
+}
+
 fn read_run(text: &str, totals: &mut Totals) {
     let mut segment = Segment::default();
     let mut sop_id = String::new();
-    let mut open: Option<Open> = None;
+    // 병렬 묶음의 단계는 함께 진행 중이다. 단계마다 따로 센다.
+    let mut opens: Vec<Open> = Vec::new();
     let mut started = false;
     for e in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
         let str_of = |key: &str| e.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -165,23 +184,25 @@ fn read_run(text: &str, totals: &mut Totals) {
             "chat.user" => started = true,
             // 완료한 SOP 를 대화로 이어 갔다. 앞부분과 따로 센다(앞은 시뮬레이션이었을 수 있다).
             "chat.continued" => {
-                close(open.take(), &mut segment.group);
+                close_all(&mut opens, &mut segment.group);
                 segment.group.runs = 1;
                 totals.segments.push(std::mem::take(&mut segment));
                 sop_id.clear();
                 started = false;
             }
             // 재개하면 앞선 결과가 바뀔 수 있다. 마지막 결과만 센다.
-            "run.resumed" => (segment.group.completed, segment.group.failed) = (0, 0),
+            // 완료한 실행을 체크포인트로 되돌리면 멈춘 실행이다. 그동안 한 판정과 엔진 호출은 실제로 한 일이므로 그대로 센다.
+            "run.resumed" | "checkpoint.restored" => (segment.group.completed, segment.group.failed) = (0, 0),
             "run.completed" => (segment.group.completed, segment.group.failed) = (1, 0),
             "run.failed" => {
                 (segment.group.completed, segment.group.failed) = (0, 1);
-                close(open.take(), &mut segment.group);
+                close_all(&mut opens, &mut segment.group);
             }
-            "run.stopped" => close(open.take(), &mut segment.group),
+            "run.stopped" => close_all(&mut opens, &mut segment.group),
             "step.started" => {
-                close(open.take(), &mut segment.group);
-                open = Some(Open {
+                // 끝내지 못하고 다시 시작한 단계(재작업, 재개)는 앞의 것을 닫는다.
+                close(take(&mut opens, &str_of("stepId")), &mut segment.group);
+                opens.push(Open {
                     step_id: str_of("stepId"),
                     title: str_of("title"),
                     ts,
@@ -192,12 +213,12 @@ fn read_run(text: &str, totals: &mut Totals) {
                 });
             }
             "approval.requested" => {
-                if let Some(step) = &mut open {
+                if let Some(step) = open_for(&mut opens, &str_of("stepId")) {
                     step.human = true;
                 }
             }
             "step.completed" => {
-                if let Some(step) = open.take() {
+                if let Some(step) = take(&mut opens, &str_of("stepId")) {
                     if !sop_id.is_empty() && !step.human && !segment.simulated {
                         let sum = totals.steps.entry((sop_id.clone(), step.step_id.clone())).or_default();
                         sum.title.clone_from(&step.title);
@@ -215,7 +236,7 @@ fn read_run(text: &str, totals: &mut Totals) {
                 let ran = e["result"]["commands"].as_array().is_some_and(|c| !c.is_empty());
                 let passed = e["result"]["passed"].as_bool().unwrap_or(false);
                 // 검사할 것이 없던 파일(문서 등)은 통과로 치지 않는다. 통과율이 부풀지 않게 한다.
-                if let (Some(step), true) = (&mut open, ran || !passed) {
+                if let (Some(step), true) = (open_for(&mut opens, &str_of("stepId")), ran || !passed) {
                     if step.first.is_none() {
                         step.first = Some(passed);
                         segment.group.first_checks += 1;
@@ -225,7 +246,7 @@ fn read_run(text: &str, totals: &mut Totals) {
                 }
             }
             "engine.call" => {
-                if let Some(step) = &mut open {
+                if let Some(step) = open_for(&mut opens, &str_of("stepId")) {
                     step.calls += 1;
                 }
                 let sum = totals.engines.entry(str_of("engine")).or_default();
@@ -244,7 +265,7 @@ fn read_run(text: &str, totals: &mut Totals) {
             _ => {}
         }
     }
-    close(open, &mut segment.group);
+    close_all(&mut opens, &mut segment.group);
     if started {
         segment.group.runs = 1;
         totals.segments.push(segment);
@@ -361,5 +382,46 @@ mod tests {
         assert_eq!((engine.calls, engine.failures, engine.avg_ms, engine.avg_prompt_chars), (4, 2, 200, 10));
         assert_eq!(engine.errors["timeout"], 2);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    fn one_run(lines: &[&str]) -> Dashboard {
+        let data = std::env::temp_dir().join(format!("nexus-stats-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(data.join("runs/a")).unwrap();
+        std::fs::write(data.join("runs/a/audit.jsonl"), lines.join("\n")).unwrap();
+        let d = dashboard(&data);
+        let _ = std::fs::remove_dir_all(&data);
+        d
+    }
+
+    #[test]
+    fn steps_of_a_parallel_group_are_counted_each_on_its_own() {
+        let d = one_run(&[
+            r#"{"ts":1,"type":"run.started","sopId":"s","goal":"g","provider":"Claude","harness":"project"}"#,
+            r#"{"ts":10,"type":"step.started","stepId":"review","role":"r","title":"코드 리뷰"}"#,
+            r#"{"ts":10,"type":"step.started","stepId":"test-review","role":"t","title":"테스트 리뷰"}"#,
+            r#"{"ts":20,"type":"engine.call","stepId":"review","role":"r","engine":"E","durationMs":5,"ok":true}"#,
+            r#"{"ts":30,"type":"engine.call","stepId":"test-review","role":"t","engine":"E","durationMs":5,"ok":true}"#,
+            r#"{"ts":40,"type":"engine.call","stepId":"review","role":"r","engine":"E","durationMs":5,"ok":true}"#,
+            r#"{"ts":50,"type":"step.completed","stepId":"review","role":"r"}"#,
+            r#"{"ts":110,"type":"step.completed","stepId":"test-review","role":"t"}"#,
+            r#"{"ts":111,"type":"run.completed"}"#,
+        ]);
+        let stat = |id: &str| d.steps.iter().find(|s| s.step_id == id).map(|s| (s.count, s.avg_ms, s.max_calls));
+        assert_eq!(stat("review"), Some((1, 40, 2)));
+        assert_eq!(stat("test-review"), Some((1, 100, 1)));
+    }
+
+    #[test]
+    fn a_completed_run_restored_to_a_checkpoint_is_no_longer_counted_as_completed() {
+        let d = one_run(&[
+            r#"{"ts":1,"type":"run.started","sopId":"s","goal":"g","provider":"Claude","harness":"project"}"#,
+            r#"{"ts":2,"type":"step.started","stepId":"build","role":"dev","title":"구현"}"#,
+            r#"{"ts":3,"type":"engine.call","stepId":"build","role":"dev","engine":"E","durationMs":5,"ok":true}"#,
+            r#"{"ts":4,"type":"step.completed","stepId":"build","role":"dev"}"#,
+            r#"{"ts":5,"type":"run.completed"}"#,
+            r#"{"ts":6,"type":"checkpoint.restored","stepId":"build","role":"dev","hash":"h","files":1,"toSeq":2}"#,
+        ]);
+        assert_eq!((d.real.runs, d.real.completed, d.real.failed), (1, 0, 0));
+        assert_eq!(d.engines[0].calls, 1, "되돌린 구간의 엔진 호출도 실제로 한 호출이다");
     }
 }
