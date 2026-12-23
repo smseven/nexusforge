@@ -48,7 +48,7 @@
 ## 검증
 
 - Rust: `cargo test --workspace`, `cargo clippy --workspace`. 서버 경계(API 를 부를 수 있는 출처, 파일 조회, 이벤트 이어받기)를 바꿨으면 `crates/nexus-server/tests/api.rs` 에 테스트를 더한다. Docker 테스트는 Docker 가 꺼져 있으면 `SKIPPED` 를 출력하고 건너뛰므로, 샌드박스를 고쳤으면 Docker 를 켜고 `-- --nocapture` 로 건너뛰지 않았는지 확인한다.
-- Studio: `cd studio && npx tsc --noEmit && npm test && npm run build`. 화면 상태 계산(`runState.ts`)이나 순수 도우미를 바꿨으면 `src/**/*.test.ts` 에 단위 테스트를 더한다.
+- Studio: `cd studio && npm run lint && npx tsc --noEmit && npm test && npm run build`. 린트는 Biome 의 권장 규칙이고(`studio/biome.json`, 포매터는 쓰지 않는다) 지적이 하나라도 있으면 실패한다. 규칙을 끄거나 `biome-ignore` 로 예외를 둘 때는 이유를 적는다. 훅의 의존성에 "다시 실행할 때를 알리는 값"을 일부러 넣거나 뺀 곳은 그 이유를 `biome-ignore lint/correctness/useExhaustiveDependencies` 에 적는다. 화면 상태 계산(`runState.ts`)이나 순수 도우미를 바꿨으면 `src/**/*.test.ts` 에 단위 테스트를 더한다.
 - 화면을 바꿨으면 서버를 띄워 SOP 를 끝까지 실행해 보고(승인 포함), 대화형 개발로 지시 하나를 끝까지 보내 본다. `node scripts/verify-studio.mjs` 가 이 과정을 브라우저로 자동 확인한다.
 - SOP 실행이나 대화 루프(`chat.rs`, `engine.rs`, `provider.rs`)를 바꿨으면 서버를 띄워 `node scripts/verify-live.mjs` 로 실제 엔진 검증을 다시 돌린다. Docker 를 쓸 수 없는 PC 에서만 `--host` 를 붙이고, 그 사실을 보고에 적는다.
 - 기존 저장소 연결(`repo.rs`, 변경 탭, 커밋 경로)을 바꿨으면 `node scripts/verify-repo.mjs` 로 실제 엔진과 브라우저 검증을 다시 돌린다.

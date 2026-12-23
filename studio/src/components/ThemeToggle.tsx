@@ -26,7 +26,7 @@ export function ThemeToggle() {
 
   const label = theme === 'dark' ? '밝은 테마로 바꾸기' : '어두운 테마로 바꾸기';
   return (
-    <button className="btn theme-toggle" onClick={toggle} title={label} aria-label={label} aria-pressed={theme === 'light'}>
+    <button type="button" className="btn theme-toggle" onClick={toggle} title={label} aria-label={label} aria-pressed={theme === 'light'}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
         {theme === 'dark' ? (
           <>

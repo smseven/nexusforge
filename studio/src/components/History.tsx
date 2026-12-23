@@ -169,6 +169,7 @@ export function History({
   const cleanable = (c: (typeof CLEANUPS)[number]) => (runs ?? []).filter((r) => c.pick(r) && !r.pinned && !openIds.includes(r.id));
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 대화 상자 바깥을 누르면 닫는 배경이다. 키보드로는 Esc 와 닫기 버튼으로 닫는다
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={dialog} className="modal" role="dialog" aria-modal="true" aria-label="지난 실행">
         <header className="modal-head">
@@ -178,7 +179,7 @@ export function History({
               열면 기록과 파일을 다시 볼 수 있고, 저장소를 연결한 실행은 남은 변경을 커밋할 수 있습니다. 이어서 쓸 수 없는 실행은 읽기 전용으로 열립니다. 필요 없는 실행은 지울 수 있습니다.
             </p>
           </div>
-          <button className="btn btn-ghost" onClick={onClose} aria-label="닫기">
+          <button type="button" className="btn btn-ghost" onClick={onClose} aria-label="닫기">
             닫기
           </button>
         </header>
@@ -192,7 +193,7 @@ export function History({
             <div className="history-tools">
               <div className="filter-chips" role="group" aria-label="실행 거르기">
                 {FILTERS.map((f) => (
-                  <button key={f.id} className={`chip${filter === f.id ? ' chip-ok' : ''}`} aria-pressed={filter === f.id} onClick={() => setFilter(f.id)} disabled={f.id === 'uncommitted' && uncommitted === null}>
+                  <button type="button" key={f.id} className={`chip${filter === f.id ? ' chip-ok' : ''}`} aria-pressed={filter === f.id} onClick={() => setFilter(f.id)} disabled={f.id === 'uncommitted' && uncommitted === null}>
                     {f.label}
                     {f.id === 'uncommitted' && uncommitted !== null && ` ${Object.keys(uncommitted).length}`}
                   </button>
@@ -200,7 +201,7 @@ export function History({
               </div>
               <div className="filter-chips" role="group" aria-label="한꺼번에 정리">
                 {CLEANUPS.map((c) => (
-                  <button key={c.id} className="btn btn-ghost" disabled={deleting || cleanable(c).length === 0} onClick={() => setCleanup(c)}>
+                  <button type="button" key={c.id} className="btn btn-ghost" disabled={deleting || cleanable(c).length === 0} onClick={() => setCleanup(c)}>
                     {c.label} 정리 {cleanable(c).length}
                   </button>
                 ))}
@@ -212,10 +213,10 @@ export function History({
               <span>
                 {cleanup.label} {cleanable(cleanup).length}개의 기록과 작업 폴더를 지웁니다. 고정한 실행, 화면에 열린 실행, 커밋하지 않은 변경이 있는 실행은 남깁니다. 결과 브랜치는 지우지 않습니다.
               </span>
-              <button className="btn btn-danger" onClick={() => void runCleanup(cleanable(cleanup))} disabled={deleting}>
+              <button type="button" className="btn btn-danger" onClick={() => void runCleanup(cleanable(cleanup))} disabled={deleting}>
                 {deleting ? '지우는 중…' : '지우기'}
               </button>
-              <button className="btn" onClick={() => setCleanup(null)} disabled={deleting}>
+              <button type="button" className="btn" onClick={() => setCleanup(null)} disabled={deleting}>
                 취소
               </button>
             </div>
@@ -253,7 +254,7 @@ export function History({
                       </small>
                     )}
                   </div>
-                  <button
+                  <button type="button"
                     className={`pin${r.pinned ? ' is-on' : ''}`}
                     onClick={() => void pin(r)}
                     aria-pressed={r.pinned}
@@ -271,10 +272,10 @@ export function History({
                   <span className={`chip${r.live ? ' chip-ok' : ''}`} title={r.live ? '이어서 쓸 수 있습니다. 서버를 다시 시작했어도 시작할 때 고정한 설정으로 이어 갑니다.' : '기록으로만 남은 실행입니다(실행 설정이 남아 있지 않거나 그 엔진을 쓸 수 없습니다). 보고 커밋할 수는 있지만 이어서 실행할 수는 없습니다.'}>
                     {r.live ? '이어서 가능' : '읽기 전용'}
                   </span>
-                  <button className="btn" onClick={() => onOpen(r)} disabled={current} aria-label={`${r.title} 열기`}>
+                  <button type="button" className="btn" onClick={() => onOpen(r)} disabled={current} aria-label={`${r.title} 열기`}>
                     {current ? '열려 있음' : '열기'}
                   </button>
-                  <button
+                  <button type="button"
                     className="btn btn-ghost"
                     onClick={() => setConfirming({ id: r.id, uncommitted: 0 })}
                     disabled={held || r.pinned || deleting || asking !== null}
@@ -297,10 +298,10 @@ export function History({
                           : '기록, 작업 폴더, 붙인 자료를 지웁니다. 되돌릴 수 없습니다.'}
                         {r.repo && ` 결과 브랜치 ${r.repo.branch} 는 지우지 않습니다.`}
                       </span>
-                      <button className="btn btn-danger" onClick={() => void remove(r, asking.uncommitted > 0)} disabled={deleting}>
+                      <button type="button" className="btn btn-danger" onClick={() => void remove(r, asking.uncommitted > 0)} disabled={deleting}>
                         {deleting ? '지우는 중…' : asking.uncommitted > 0 ? '변경까지 지우기' : '지우기'}
                       </button>
-                      <button className="btn" onClick={() => setConfirming(null)} disabled={deleting}>
+                      <button type="button" className="btn" onClick={() => setConfirming(null)} disabled={deleting}>
                         취소
                       </button>
                     </div>

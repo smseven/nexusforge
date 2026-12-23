@@ -56,7 +56,12 @@ export function useAttachments(mediaKinds: string[], engineName: string) {
   // 화면을 떠날 때 미리보기 주소를 놓아준다.
   const latest = useRef(files);
   latest.current = files;
-  useEffect(() => () => latest.current.forEach((f) => f.preview && URL.revokeObjectURL(f.preview)), []);
+  useEffect(
+    () => () => {
+      for (const f of latest.current) if (f.preview) URL.revokeObjectURL(f.preview);
+    },
+    [],
+  );
 
   const attach = async (incoming: File[]) => {
     if (incoming.length === 0) return;
@@ -104,7 +109,7 @@ export function useAttachments(mediaKinds: string[], engineName: string) {
     });
 
   const clear = () => {
-    latest.current.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
+    for (const f of latest.current) if (f.preview) URL.revokeObjectURL(f.preview);
     setFiles([]);
     setError(null);
   };
@@ -120,7 +125,6 @@ export function PendingFiles({ files, onRemove, disabled = false }: { files: Pen
       {files.map((f) => (
         <li key={f.id} className={f.kind === 'image' ? 'is-image' : ''} title={`${f.name} · ${sizeLabel(f.file.size)}`}>
           {f.preview ? (
-            // eslint-disable-next-line @next/next/no-img-element
             <img src={f.preview} alt={f.name} />
           ) : (
             <>

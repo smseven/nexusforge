@@ -55,7 +55,7 @@ function KindIcon({ kind }: { kind: RoleKind }) {
   switch (kind) {
     case 'orchestrator':
       return (
-        <svg viewBox="0 0 24 24" width="18" height="18" {...p}>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" {...p}>
           <circle cx="12" cy="5" r="2.2" />
           <circle cx="5" cy="19" r="2.2" />
           <circle cx="19" cy="19" r="2.2" />
@@ -64,21 +64,21 @@ function KindIcon({ kind }: { kind: RoleKind }) {
       );
     case 'human':
       return (
-        <svg viewBox="0 0 24 24" width="18" height="18" {...p}>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" {...p}>
           <circle cx="12" cy="8" r="3.4" />
           <path d="M5 20c.8-3.6 3.5-5.5 7-5.5s6.2 1.900 7 5.500" />
         </svg>
       );
     case 'harness':
       return (
-        <svg viewBox="0 0 24 24" width="18" height="18" {...p}>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" {...p}>
           <path d="M12 3 4.500 6v5.500c0 4.600 3.100 8 7.500 9.500 4.400-1.500 7.500-4.900 7.500-9.500V6z" />
           <path d="m8.800 12 2.300 2.300 4.200-4.600" />
         </svg>
       );
     default:
       return (
-        <svg viewBox="0 0 24 24" width="18" height="18" {...p}>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" {...p}>
           <rect x="5" y="7" width="14" height="11" rx="3" />
           <path d="M12 7V4M9.500 12v1.500M14.500 12v1.500" />
         </svg>
@@ -127,6 +127,8 @@ const RoleNodeView = memo(function RoleNodeView({ data, selected }: NodeProps<Ro
       </div>
       {view.status === 'waiting' && onApprove ? (
         rejecting ? (
+          // biome-ignore lint/a11y/noStaticElementInteractions: 누를 수 있는 요소가 아니다. 안쪽 입력 칸을 눌렀을 때 노드 선택으로 번지지 않게 막을 뿐이다
+          // biome-ignore lint/a11y/useKeyWithClickEvents: 위와 같다. 키보드 동작은 안쪽 입력 칸과 버튼이 받는다
           <div className="node-reject nodrag" onClick={(e) => e.stopPropagation()}>
             <input
               className="node-reject-input"
@@ -144,21 +146,22 @@ const RoleNodeView = memo(function RoleNodeView({ data, selected }: NodeProps<Ro
               placeholder="반려 사유 (선택)"
               aria-label="반려 사유"
               maxLength={2000}
+              // biome-ignore lint/a11y/noAutofocus: 사람이 "반려"를 눌러 연 칸이다. 바로 사유를 적게 한다
               autoFocus
             />
             <div className="node-approve">
-              <button className="btn" onClick={() => onApprove(false, reason)}>
+              <button type="button" className="btn" onClick={() => onApprove(false, reason)}>
                 반려 확정
               </button>
-              <button className="btn btn-ghost" onClick={() => setRejecting(false)}>
+              <button type="button" className="btn btn-ghost" onClick={() => setRejecting(false)}>
                 취소
               </button>
             </div>
           </div>
         ) : (
           <div className="node-approve nodrag">
-            {onReview && <button className="btn" onClick={(e) => { e.stopPropagation(); onReview(); }}>시안 보기</button>}
-            <button
+            {onReview && <button type="button" className="btn" onClick={(e) => { e.stopPropagation(); onReview(); }}>시안 보기</button>}
+            <button type="button"
               className="btn btn-primary"
               onClick={(e) => {
                 e.stopPropagation(); // 노드 선택(타임라인 필터)까지 걸리지 않게
@@ -168,7 +171,7 @@ const RoleNodeView = memo(function RoleNodeView({ data, selected }: NodeProps<Ro
               <FlowBadge n={7} inline />
               승인
             </button>
-            <button
+            <button type="button"
               className="btn"
               onClick={(e) => {
                 e.stopPropagation();
@@ -228,7 +231,7 @@ function Packet({ a, c, b, kind }: { a: Pt; c: Pt; b: Pt; kind: HandoffKind }) {
     const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const tick = (now: number) => {
       const raw = still ? 0.9 : Math.min(1, (now - started) / 1100);
-      const t = raw < 0.5 ? 2 * raw * raw : 1 - Math.pow(-2 * raw + 2, 2) / 2;
+      const t = raw < 0.5 ? 2 * raw * raw : 1 - (-2 * raw + 2) ** 2 / 2;
       const { a, c, b } = geo.current;
       const p = quad(a, c, b, t);
       if (ref.current) {
@@ -329,6 +332,7 @@ export function Graph({
   const [nodes, setNodes, onNodesChange] = useNodesState<RoleNode>([]);
 
   // SOP 가 바뀌면 배치를 새로 잡는다. 사용자가 끌어 옮긴 위치는 같은 SOP 안에서 유지된다.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 노드는 SOP 가 바뀔 때만 새로 놓는다(사람이 옮긴 자리를 지킨다). 실행 상태는 그릴 때 노드에 입힌다(viewNodes)
   useEffect(() => {
     setNodes(
       sop.roles.map((role, i) => ({
@@ -338,12 +342,13 @@ export function Graph({
         data: { role, view: run.roles[role.id], stepIndex: [] },
       })),
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sop.id]);
 
   const stepIndex = useMemo(() => {
     const map: Record<string, number[]> = {};
-    sop.steps.forEach((s, i) => (map[s.role] ??= []).push(i + 1));
+    sop.steps.forEach((s, i) => {
+      map[s.role] = [...(map[s.role] ?? []), i + 1];
+    });
     return map;
   }, [sop]);
 

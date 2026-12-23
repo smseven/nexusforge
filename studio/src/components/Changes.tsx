@@ -73,6 +73,7 @@ export function Changes({
   // 해결되지 않은 P1 지적을 확인했다는 표시. 확인한 내용(tree)이 바뀌면 다시 확인해야 한다.
   const [p1Tree, setP1Tree] = useState<string | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: version·busy·reload 는 다시 읽을 때를 알리는 값이다(파일이 바뀜, 에이전트가 멈춤, 커밋 뒤)
   useEffect(() => {
     let stale = false;
     api
@@ -248,7 +249,7 @@ export function Changes({
               rows={message.includes('\n') ? 5 : 1}
               disabled={working || committing}
             />
-            <button
+            <button type="button"
               className="btn btn-primary"
               onClick={commit}
               disabled={working || committing || needsReview || needsP1 || !(message.trim() || defaultMessage)}

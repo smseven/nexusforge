@@ -74,7 +74,7 @@ export function useDialog<T extends HTMLElement>(onClose: () => void) {
     el?.addEventListener('keydown', onKey);
     return () => {
       el?.removeEventListener('keydown', onKey);
-      if (before && before.isConnected) before.focus({ preventScroll: true });
+      if (before?.isConnected) before.focus({ preventScroll: true });
     };
   }, []);
   return ref;
@@ -88,6 +88,7 @@ export function useDialog<T extends HTMLElement>(onClose: () => void) {
 export function useStickToBottom<T extends HTMLElement>(change: unknown) {
   const ref = useRef<T>(null);
   const atBottom = useRef(true);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: change 는 내용이 바뀐 때를 알리는 값이다. 그때 맨 아래에 있었으면 따라 내려간다
   useEffect(() => {
     const el = ref.current;
     if (el && atBottom.current) el.scrollTop = el.scrollHeight;

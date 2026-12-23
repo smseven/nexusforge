@@ -35,7 +35,7 @@ function PasswordDialog({ shown, loginUrl, onClose }: { shown: { id: string; pas
         <div className="history">
           <div className="remote-password">
             <code aria-label="임시 비밀번호">{shown.password}</code>
-            <button
+            <button type="button"
               className="btn"
               onClick={() => void copyText(shown.password).then((ok) => setCopy(ok ? 'done' : 'failed'))}
             >
@@ -60,7 +60,7 @@ function PasswordDialog({ shown, loginUrl, onClose }: { shown: { id: string; pas
           <span className="foot-msg" role="status">
             {escaped ? 'Esc 로는 닫히지 않습니다. 비밀번호를 전한 뒤 버튼으로 닫으세요.' : ''}
           </span>
-          <button className="btn btn-primary" onClick={onClose}>
+          <button type="button" className="btn btn-primary" onClick={onClose}>
             전달했습니다 · 닫기
           </button>
         </footer>
@@ -90,6 +90,7 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
       .then(setView)
       .catch((e: Error) => setError(e.message));
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 처음 열 때 한 번만 읽는다. 그 뒤로는 바꾼 뒤에 직접 다시 읽는다
   useEffect(() => {
     void reload();
   }, []);
@@ -146,10 +147,10 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
     pending?.key === key && (
       <div className="history-confirm" role="alertdialog" aria-label="확인">
         <span>{pending.text}</span>
-        <button className="btn btn-danger" onClick={() => void act(pending.run)} disabled={busy}>
+        <button type="button" className="btn btn-danger" onClick={() => void act(pending.run)} disabled={busy}>
           {busy ? '처리 중…' : pending.label}
         </button>
-        <button className="btn" onClick={() => setPending(null)} disabled={busy}>
+        <button type="button" className="btn" onClick={() => setPending(null)} disabled={busy}>
           취소
         </button>
       </div>
@@ -159,6 +160,7 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
   const loginUrl = view?.publicUrl ? `${view.publicUrl}/login` : null;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 대화 상자 바깥을 누르면 닫는 배경이다. 키보드로는 Esc 와 닫기 버튼으로 닫는다
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !password && onClose()}>
       <div ref={dialog} className="modal" role="dialog" aria-modal="true" aria-label="원격 접속">
         <header className="modal-head">
@@ -172,7 +174,7 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
                 <span>
                   상태: <b className="msg-ok">켜짐</b> · <code>{view.mcpUrl}</code>
                 </span>
-                <button className="btn" onClick={() => void copyText(view.mcpUrl ?? '').then((ok) => setCopied(ok ? 'done' : 'failed'))}>
+                <button type="button" className="btn" onClick={() => void copyText(view.mcpUrl ?? '').then((ok) => setCopied(ok ? 'done' : 'failed'))}>
                   {copied === 'done' ? '복사했습니다' : copied === 'failed' ? '복사하지 못했습니다 · 직접 선택해 복사하세요' : '주소 복사'}
                 </button>
               </>
@@ -181,7 +183,7 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
                 상태: <b className="msg-warn">꺼짐</b>
               </span>
             )}
-            <button className="btn btn-ghost" onClick={onClose}>
+            <button type="button" className="btn btn-ghost" onClick={onClose}>
               닫기
             </button>
           </div>
@@ -207,7 +209,7 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
               <section className="remote-section" aria-label="팀원">
                 <div className="remote-section-head">
                   <h4>팀원</h4>
-                  <button className="btn" onClick={() => setAdding((v) => !v)} aria-expanded={adding} disabled={busy}>
+                  <button type="button" className="btn" onClick={() => setAdding((v) => !v)} aria-expanded={adding} disabled={busy}>
                     {adding ? '추가 취소' : '팀원 추가'}
                   </button>
                 </div>
@@ -258,18 +260,18 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
                       {a.disabled && <span className="chip chip-bad">비활성</span>}
                       {!a.disabled && a.mustChangePassword && <span className="chip chip-warn" title="임시 비밀번호를 아직 바꾸지 않았습니다.">첫 로그인 전</span>}
                       {!a.disabled && !a.mustChangePassword && !a.hasTotp && <span className="chip chip-warn" title="다음 로그인에서 OTP 를 등록합니다.">OTP 미등록</span>}
-                      <button className="btn btn-ghost" onClick={() => resetPassword(a)} disabled={busy || pending !== null} aria-label={`${a.name} 비밀번호 재설정`}>
+                      <button type="button" className="btn btn-ghost" onClick={() => resetPassword(a)} disabled={busy || pending !== null} aria-label={`${a.name} 비밀번호 재설정`}>
                         비밀번호 재설정
                       </button>
-                      <button className="btn btn-ghost" onClick={() => resetTotp(a)} disabled={busy || pending !== null || !a.hasTotp} aria-label={`${a.name} OTP 재설정`}>
+                      <button type="button" className="btn btn-ghost" onClick={() => resetTotp(a)} disabled={busy || pending !== null || !a.hasTotp} aria-label={`${a.name} OTP 재설정`}>
                         OTP 재설정
                       </button>
                       {a.disabled ? (
-                        <button className="btn" onClick={() => void act(() => api.setRemoteDisabled(a.id, false).then(() => undefined))} disabled={busy || pending !== null} aria-label={`${a.name} 다시 활성화`}>
+                        <button type="button" className="btn" onClick={() => void act(() => api.setRemoteDisabled(a.id, false).then(() => undefined))} disabled={busy || pending !== null} aria-label={`${a.name} 다시 활성화`}>
                           다시 활성화
                         </button>
                       ) : (
-                        <button className="btn btn-danger" onClick={() => disable(a)} disabled={busy || pending !== null} aria-label={`${a.name} 비활성화`}>
+                        <button type="button" className="btn btn-danger" onClick={() => disable(a)} disabled={busy || pending !== null} aria-label={`${a.name} 비활성화`}>
                           비활성화
                         </button>
                       )}
@@ -294,7 +296,7 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
                       </b>
                       <span className="remote-email">{g.scopes.join(' ')}</span>
                       <small className="remote-when">마지막 사용 {time.format(new Date(g.lastUsedTs))}</small>
-                      <button className="btn btn-danger" onClick={() => revoke(g, nameOf(g.accountId))} disabled={busy || pending !== null} aria-label={`${g.accountId} ${g.clientName} 연결 끊기`}>
+                      <button type="button" className="btn btn-danger" onClick={() => revoke(g, nameOf(g.accountId))} disabled={busy || pending !== null} aria-label={`${g.accountId} ${g.clientName} 연결 끊기`}>
                         끊기
                       </button>
                       {confirmRow(`grant:${g.id}`)}

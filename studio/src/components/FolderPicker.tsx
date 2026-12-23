@@ -51,6 +51,7 @@ export function FolderPicker({
   };
 
   // 적어 둔 경로에서 시작하고, 그 폴더를 열 수 없으면 홈 폴더에서 시작한다.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 처음 열 때 한 번만 읽는다. 그 뒤로는 사람이 고른 폴더를 따라간다
   useEffect(() => {
     const start = initial?.trim();
     const ticket = ++latest.current;
@@ -66,13 +67,13 @@ export function FolderPicker({
       .catch((e: Error) => ticket === latest.current && setError(e.message))
       .finally(() => ticket === latest.current && setLoading(false));
     // 처음 열 때 한 번만 읽는다.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const needle = query.trim().toLowerCase();
   const dirs = (listing?.dirs ?? []).filter((d) => !needle || d.name.toLowerCase().includes(needle));
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 대화 상자 바깥을 누르면 닫는 배경이다. 키보드로는 Esc 와 닫기 버튼으로 닫는다
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={dialog} className="modal modal-narrow" role="dialog" aria-modal="true" aria-label={title}>
         <header className="modal-head">
@@ -83,7 +84,7 @@ export function FolderPicker({
               {wantRepo && ' git 저장소인 폴더에는 표시가 붙고, 바로 선택할 수 있습니다.'}
             </p>
           </div>
-          <button className="btn btn-ghost" onClick={onClose} aria-label="닫기">
+          <button type="button" className="btn btn-ghost" onClick={onClose} aria-label="닫기">
             닫기
           </button>
         </header>
@@ -110,16 +111,16 @@ export function FolderPicker({
           </form>
 
           <div className="folder-jump">
-            <button className="btn" onClick={() => listing?.parent && void go(listing.parent)} disabled={!listing?.parent} title="한 단계 위 폴더로 갑니다.">
+            <button type="button" className="btn" onClick={() => listing?.parent && void go(listing.parent)} disabled={!listing?.parent} title="한 단계 위 폴더로 갑니다.">
               ↑ 상위 폴더
             </button>
             {listing?.home && (
-              <button className="btn" onClick={() => void go(listing.home ?? undefined)}>
+              <button type="button" className="btn" onClick={() => void go(listing.home ?? undefined)}>
                 홈
               </button>
             )}
             {listing?.roots.map((root) => (
-              <button key={root.path} className="btn" onClick={() => void go(root.path)}>
+              <button type="button" key={root.path} className="btn" onClick={() => void go(root.path)}>
                 {root.name}
               </button>
             ))}
@@ -140,13 +141,13 @@ export function FolderPicker({
             {listing && dirs.length === 0 && <li className="folder-empty">{needle ? '찾는 폴더가 없습니다.' : '하위 폴더가 없습니다.'}</li>}
             {dirs.map((d) => (
               <li key={d.path}>
-                <button className="folder-enter" onClick={() => void go(d.path)} title={`${d.path} 로 들어갑니다.`}>
+                <button type="button" className="folder-enter" onClick={() => void go(d.path)} title={`${d.path} 로 들어갑니다.`}>
                   <span aria-hidden>📁</span>
                   <code>{d.name}</code>
                   {d.repo && <span className="chip chip-ok">git 저장소</span>}
                 </button>
                 {d.repo && wantRepo && (
-                  <button className="btn" onClick={() => onPick(d.path)} aria-label={`${d.name} 선택`}>
+                  <button type="button" className="btn" onClick={() => onPick(d.path)} aria-label={`${d.name} 선택`}>
                     선택
                   </button>
                 )}
@@ -169,7 +170,7 @@ export function FolderPicker({
                 <code>{listing.path}</code>
               ))}
           </div>
-          <button className="btn btn-primary" disabled={!listing} onClick={() => listing && onPick(listing.path)}>
+          <button type="button" className="btn btn-primary" disabled={!listing} onClick={() => listing && onPick(listing.path)}>
             이 폴더 선택
           </button>
         </footer>

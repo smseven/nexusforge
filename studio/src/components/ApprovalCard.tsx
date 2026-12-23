@@ -31,6 +31,7 @@ export function ApprovalCard({
   const [review, setReview] = useState<ApprovalReview | null>(null);
   const [showDiff, setShowDiff] = useState(true);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 승인 요청(단계)이 바뀔 때마다 검토 자료를 다시 읽으려고 approval.stepId 를 넣었다
   useEffect(() => {
     let stale = false;
     setReview(null);
@@ -51,11 +52,11 @@ export function ApprovalCard({
     <div className="approval">
       <b>승인이 필요합니다</b>
       <span>{approval.summary}</span>
-      {onReview && <button className="btn" onClick={onReview}>시안 보기</button>}
+      {onReview && <button type="button" className="btn" onClick={onReview}>시안 보기</button>}
       {review && review.files.length > 0 && (
         <div className="approval-files" aria-label="검토할 산출물">
           {[...named, ...written].map((f) => (
-            <button key={f.path} className={`file-chip${f.named ? ' is-named' : ''}`} onClick={() => onOpen(f.path)} title={f.named ? '승인 단계가 검토하라고 한 파일입니다. 눌러서 엽니다.' : '앞선 승인 뒤에 에이전트가 쓴 파일입니다. 눌러서 엽니다.'}>
+            <button type="button" key={f.path} className={`file-chip${f.named ? ' is-named' : ''}`} onClick={() => onOpen(f.path)} title={f.named ? '승인 단계가 검토하라고 한 파일입니다. 눌러서 엽니다.' : '앞선 승인 뒤에 에이전트가 쓴 파일입니다. 눌러서 엽니다.'}>
               <span>{f.path}</span>
             </button>
           ))}
@@ -63,7 +64,7 @@ export function ApprovalCard({
       )}
       {rework && (
         <div className="approval-rework">
-          <button className="link" onClick={() => setShowDiff((v) => !v)} aria-expanded={showDiff}>
+          <button type="button" className="link" onClick={() => setShowDiff((v) => !v)} aria-expanded={showDiff}>
             {showDiff ? '▾' : '▸'} 반려한 뒤 바뀐 내용
           </button>
           {rework.reason && <small>반려 사유: {rework.reason}</small>}
@@ -85,10 +86,10 @@ export function ApprovalCard({
         aria-label="반려 사유"
       />
       <div>
-        <button className="btn btn-primary" onClick={() => onApprove(true)}>
+        <button type="button" className="btn btn-primary" onClick={() => onApprove(true)}>
           승인
         </button>
-        <button className="btn" onClick={() => onApprove(false)}>
+        <button type="button" className="btn" onClick={() => onApprove(false)}>
           반려
         </button>
       </div>

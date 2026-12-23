@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { api } from '@/lib/api';
 import type { MemoryEntry } from '@/lib/types';
@@ -17,22 +17,36 @@ export function Memory({ version, runId, repoPath }: { version: number; runId: s
   const [error, setError] = useState<string | null>(null);
   const target = runId ? { run: runId } : { repo: repoPath.trim() || null };
 
-  const load = () =>
-    api
+  /** 가장 최근에 보낸 요청의 번호. 실행이나 저장소를 빠르게 바꾸면 앞 요청의 답이 늦게 올 수 있다. 그 답은 버린다. */
+  const latest = useRef(0);
+
+  const load = () => {
+    const ticket = ++latest.current;
+    return api
       .memory(target)
       .then((r) => {
+        if (ticket !== latest.current) return;
         setEntries(r.entries);
         setRepo(r.repo);
         setError(null);
       })
-      .catch((e: Error) => setError(e.message));
+      .catch((e: Error) => {
+        if (ticket === latest.current) setError(e.message);
+      });
+  };
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: version 은 다시 읽을 때를 알리는 값이다. load 는 runId·repoPath 로만 정해진다
   useEffect(() => {
     load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version, runId, repoPath]);
 
-  const act = (work: Promise<unknown>) => work.then(load).catch((e: Error) => setError(e.message));
+  /** 지우기·옮기기를 한 뒤 목록을 다시 읽는다. 그사이 다른 실행으로 옮겼으면 그 실행의 화면에 오류를 띄우지 않는다. */
+  const act = (work: Promise<unknown>) => {
+    const ticket = latest.current;
+    return work.then(load).catch((e: Error) => {
+      if (ticket === latest.current) setError(e.message);
+    });
+  };
 
   const groups: MemoryEntry['scope'][] = repo ? ['repo', 'global'] : ['global'];
 
@@ -71,7 +85,7 @@ export function Memory({ version, runId, repoPath }: { version: number; runId: s
                     <small>{new Date(m.ts).toLocaleString('ko-KR')}</small>
                   </div>
                   {repo && (
-                    <button
+                    <button type="button"
                       className="btn btn-ghost"
                       onClick={() => act(api.moveMemory(m.id, m.scope, target))}
                       title={scope === 'repo' ? '모든 프로젝트에서 쓰도록 옮깁니다.' : '이 저장소에서만 쓰도록 옮깁니다.'}
@@ -79,7 +93,7 @@ export function Memory({ version, runId, repoPath }: { version: number; runId: s
                       {scope === 'repo' ? '전역으로' : '이 저장소로'}
                     </button>
                   )}
-                  <button className="btn btn-ghost" onClick={() => act(api.forget(m.id, m.scope, target))} aria-label={`메모 지우기: ${m.text}`}>
+                  <button type="button" className="btn btn-ghost" onClick={() => act(api.forget(m.id, m.scope, target))} aria-label={`메모 지우기: ${m.text}`}>
                     지우기
                   </button>
                 </div>

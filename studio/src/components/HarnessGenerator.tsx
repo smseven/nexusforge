@@ -127,6 +127,7 @@ export function HarnessGenerator({
   const label = `${chosen.map((id) => presets.find((p) => p.id === id)?.name ?? id).join(' + ')} · ${levelName}`;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 대화 상자 바깥을 누르면 닫는 배경이다. 키보드로는 Esc 와 닫기 버튼으로 닫는다
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={dialog} className="modal" role="dialog" aria-modal="true" aria-label="하네스 생성기">
         <header className="modal-head">
@@ -134,7 +135,7 @@ export function HarnessGenerator({
             <h2>하네스 생성기</h2>
             <p>스택과 수준을 고르면 가드레일, 검증 훅, 완료 조건을 담은 harness.toml 을 만듭니다.</p>
           </div>
-          <button className="btn btn-ghost" onClick={onClose} aria-label="닫기">
+          <button type="button" className="btn btn-ghost" onClick={onClose} aria-label="닫기">
             닫기
           </button>
         </header>
@@ -190,7 +191,7 @@ export function HarnessGenerator({
               <span>수준</span>
               <div className="segmented">
                 {LEVELS.map((l) => (
-                  <button key={l.id} className={level === l.id ? 'is-on' : ''} onClick={() => setLevel(l.id)}>
+                  <button type="button" key={l.id} className={level === l.id ? 'is-on' : ''} onClick={() => setLevel(l.id)}>
                     <b>{l.name}</b>
                     <small>{l.hint}</small>
                   </button>
@@ -213,7 +214,7 @@ export function HarnessGenerator({
           <section className="gen-preview">
             <div className="preview-head">
               <span>harness.toml 미리보기</span>
-              <button className="btn btn-ghost" onClick={copy} disabled={!result}>
+              <button type="button" className="btn btn-ghost" onClick={copy} disabled={!result}>
                 복사
               </button>
             </div>
@@ -236,10 +237,10 @@ export function HarnessGenerator({
             )}
             {!error && !confirmOverwrite && notice && <span className="msg-ok">{notice}</span>}
           </div>
-          <button className="btn" onClick={save} disabled={!result || !path.trim()}>
+          <button type="button" className="btn" onClick={save} disabled={!result || !path.trim()}>
             {confirmOverwrite ? '덮어쓰기' : '프로젝트에 저장'}
           </button>
-          <button
+          <button type="button"
             className="btn btn-primary"
             disabled={!result}
             onClick={() => result && onApply({ toml: result.toml, label, config: result.config })}

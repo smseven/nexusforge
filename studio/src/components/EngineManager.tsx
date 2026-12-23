@@ -79,6 +79,7 @@ export function EngineManager({ engines, onChanged, onClose }: { engines: Engine
   };
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 대화 상자 바깥을 누르면 닫는 배경이다. 키보드로는 Esc 와 닫기 버튼으로 닫는다
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={dialog} className="modal" role="dialog" aria-modal="true" aria-label="엔진 점검">
         <header className="modal-head">
@@ -86,7 +87,7 @@ export function EngineManager({ engines, onChanged, onClose }: { engines: Engine
             <h2>엔진 점검 · 모델</h2>
             <p>엔진 CLI 가 설치돼 있는지, 구독 계정으로 실제 답을 받는지 확인합니다. 시험 호출은 짧은 질문 하나라 사용량을 조금 씁니다.</p>
           </div>
-          <button className="btn btn-ghost" onClick={onClose}>
+          <button type="button" className="btn btn-ghost" onClick={onClose}>
             닫기
           </button>
         </header>
@@ -103,7 +104,7 @@ export function EngineManager({ engines, onChanged, onClose }: { engines: Engine
                     <b>{engine.name}</b>
                     <small>{engine.description}</small>
                   </div>
-                  <button className="btn" onClick={() => void check(engine.id)} disabled={checking !== null}>
+                  <button type="button" className="btn" onClick={() => void check(engine.id)} disabled={checking !== null}>
                     {checking === engine.id ? '점검 중…' : '점검'}
                   </button>
                 </div>
@@ -114,7 +115,7 @@ export function EngineManager({ engines, onChanged, onClose }: { engines: Engine
                       <li key={m.id}>
                         <code>{m.id}</code>
                         <span>{m.name}</span>
-                        <button
+                        <button type="button"
                           className="btn btn-ghost"
                           disabled={busy}
                           onClick={() => void act(api.removeModel(engine.id, m.id))}

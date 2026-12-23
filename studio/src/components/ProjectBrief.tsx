@@ -226,12 +226,12 @@ export function ProjectBrief({
 
   // 목표 칸 옆의 AI 버튼으로 열었으면 한 번만 곧바로 초안을 받는다.
   const autoStarted = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 자동 초안은 화면을 열 때 한 번만 시작한다(autoStarted). 엔진이나 요약이 바뀐다고 다시 시작하지 않는다
   useEffect(() => {
     if (autoDraft && !autoStarted.current && draftEngine && value.summary.trim()) {
       autoStarted.current = true;
       void draftWithAi();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoDraft]);
 
   const harnessId = pick('language', value.picks.language)?.harness ?? aiHarness;
@@ -241,6 +241,7 @@ export function ProjectBrief({
   const ready = value.summary.trim() !== '' && !tooLong;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 대화 상자 바깥을 누르면 닫는 배경이다. 키보드로는 Esc 와 닫기 버튼으로 닫는다
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={dialog} className="modal modal-wide" role="dialog" aria-modal="true" aria-label="프로젝트 설정">
         <header className="modal-head">
@@ -250,7 +251,7 @@ export function ProjectBrief({
               업종·아키텍처·언어를 고르면 PRD, design stack, 아키텍처, 코딩 규칙의 초안이 채워집니다. 한 줄 요약만 적고 "AI 로 나머지 채우기"를 누르면 AI 가 요약의 의도를 읽어 초안을 씁니다. 고쳐 쓴 뒤 적용하면 SOP 의 목표와 대화의 프로젝트 브리프로 전달됩니다.
             </p>
           </div>
-          <button className="btn btn-ghost" onClick={onClose} aria-label="닫기">
+          <button type="button" className="btn btn-ghost" onClick={onClose} aria-label="닫기">
             닫기
           </button>
         </header>
@@ -395,11 +396,11 @@ export function ProjectBrief({
             )}
           </div>
           {onClear && (
-            <button className="btn" onClick={onClear} title="브리프를 해제하고 한 줄 목표로 돌아갑니다.">
+            <button type="button" className="btn" onClick={onClear} title="브리프를 해제하고 한 줄 목표로 돌아갑니다.">
               해제
             </button>
           )}
-          <button
+          <button type="button"
             className="btn btn-primary"
             disabled={!ready}
             title={value.summary.trim() === '' ? '한 줄 요약을 적어야 적용할 수 있습니다.' : undefined}

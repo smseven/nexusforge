@@ -64,6 +64,7 @@ export function Dashboard({ onClose }: { onClose: () => void }) {
   const longest = data ? Math.max(1, ...data.steps.map((s) => s.avgMs)) : 1;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 대화 상자 바깥을 누르면 닫는 배경이다. 키보드로는 Esc 와 닫기 버튼으로 닫는다
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={dialog} className="modal modal-wide" role="dialog" aria-modal="true" aria-label="실행 통계">
         <header className="modal-head">
@@ -71,7 +72,7 @@ export function Dashboard({ onClose }: { onClose: () => void }) {
             <h2>실행 통계</h2>
             <p>감사 로그에서 하네스의 판정과 엔진 호출을 모았습니다. 하네스를 고칠 근거로 쓰세요.</p>
           </div>
-          <button className="btn btn-ghost" onClick={onClose}>
+          <button type="button" className="btn btn-ghost" onClick={onClose}>
             닫기
           </button>
         </header>

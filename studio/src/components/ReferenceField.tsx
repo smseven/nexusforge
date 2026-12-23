@@ -103,7 +103,7 @@ export function ReferenceField({
         aria-label="참조 문서 폴더"
         disabled={disabled}
       />
-      <button className="btn" onClick={onBrowse} disabled={disabled} title="이 PC 의 폴더를 둘러보고 참조 문서 폴더를 고릅니다." aria-label="참조 문서 폴더 찾아보기">
+      <button type="button" className="btn" onClick={onBrowse} disabled={disabled} title="이 PC 의 폴더를 둘러보고 참조 문서 폴더를 고릅니다." aria-label="참조 문서 폴더 찾아보기">
         <FolderIcon />
       </button>
     </div>

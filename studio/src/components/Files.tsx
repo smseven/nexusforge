@@ -37,8 +37,10 @@ export function Files({
   const shownWarning = repoWarning && repoWarning.runId === runId ? repoWarning : null;
 
   // 다른 실행으로 옮기면 앞 실행의 저장소 경고는 지운다.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 실행이 바뀔 때 앞 실행의 경고를 지우려고 runId 를 넣었다
   useEffect(() => setRepoWarning(null), [runId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: version 은 파일 목록을 다시 읽을 때를 알리는 값이다
   useEffect(() => {
     if (!runId) {
       setFiles([]);
@@ -61,6 +63,7 @@ export function Files({
   }, [runId, version]);
 
   // 열어 둔 파일은 내용이 바뀌었을 수 있으니 함께 다시 읽는다.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 열어 둔 파일은 version 이 바뀔 때만 다시 읽는다. open 을 넣으면 읽을 때마다 다시 읽는다. runId 는 이 화면이 실행마다 새로 만들어져(key) 바뀌지 않는다
   useEffect(() => {
     if (!runId || !open) return;
     let stale = false;
@@ -71,12 +74,11 @@ export function Files({
     return () => {
       stale = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 열어 달라는 요청(n)이 새로 올 때만 연다. runId 는 이 화면이 실행마다 새로 만들어져(key) 바뀌지 않는다
   useEffect(() => {
     if (request && runId) show(request.path);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request?.n]);
 
   /** `confirmRepositories` 는 저장소 경고를 본 사람이 "그래도 열기"를 눌렀을 때만 참이고, 그때 `target` 은 경고를 받은 실행이다. */
@@ -120,7 +122,7 @@ export function Files({
     return (
       <div className="files">
         <div className="file-head">
-          <button className="btn btn-ghost" onClick={() => setOpen(null)}>
+          <button type="button" className="btn btn-ghost" onClick={() => setOpen(null)}>
             ← 목록
           </button>
           <code>{open.path}</code>
@@ -145,14 +147,14 @@ export function Files({
           ZIP 받기
         </a>
         {onExport && (
-          <button className="btn" onClick={onExport} disabled={files.length === 0} title="고른 폴더 아래에 새 폴더를 만들어 복사합니다. 있던 파일은 덮어쓰지 않습니다.">
+          <button type="button" className="btn" onClick={onExport} disabled={files.length === 0} title="고른 폴더 아래에 새 폴더를 만들어 복사합니다. 있던 파일은 덮어쓰지 않습니다.">
             폴더로 내보내기
           </button>
         )}
-        <button className="btn" onClick={() => openWith('folder')} title="이 PC 의 파일 탐색기로 작업 폴더를 엽니다.">
+        <button type="button" className="btn" onClick={() => openWith('folder')} title="이 PC 의 파일 탐색기로 작업 폴더를 엽니다.">
           탐색기에서 열기
         </button>
-        <button className="btn" onClick={() => openWith('editor')} title="VS Code(code 명령)로 작업 폴더를 엽니다.">
+        <button type="button" className="btn" onClick={() => openWith('editor')} title="VS Code(code 명령)로 작업 폴더를 엽니다.">
           VS Code 로 열기
         </button>
       </div>
@@ -172,10 +174,10 @@ export function Files({
           </ul>
           {shownWarning.total > shownWarning.places.length && <p>외 {shownWarning.total - shownWarning.places.length}곳</p>}
           <p>그 폴더를 지우거나 옮긴 뒤 다시 여는 것이 안전합니다. 그래도 열려면 VS Code 에서 이 폴더를 신뢰하지 마세요.</p>
-          <button className="btn" onClick={() => openWith('editor', shownWarning.runId, true)}>
+          <button type="button" className="btn" onClick={() => openWith('editor', shownWarning.runId, true)}>
             확인했습니다. 그래도 VS Code 로 열기
           </button>{' '}
-          <button className="btn btn-ghost" onClick={() => setRepoWarning(null)}>
+          <button type="button" className="btn btn-ghost" onClick={() => setRepoWarning(null)}>
             취소
           </button>
         </div>
@@ -207,7 +209,7 @@ export function Files({
           <ul className="file-list">
             {shown.map((f) => (
               <li key={f.path}>
-                <button onClick={() => show(f.path)}>
+                <button type="button" onClick={() => show(f.path)}>
                   <code>{f.path}</code>
                   <small>{f.bytes} B</small>
                 </button>

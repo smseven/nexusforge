@@ -57,7 +57,7 @@ function RestoreButton({ onRestore, disabled }: { onRestore: () => Promise<void>
   const [busy, setBusy] = useState(false);
   if (!asking) {
     return (
-      <button className="link" onClick={() => setAsking(true)} disabled={disabled} title={disabled ? '에이전트가 작업 중일 때는 되돌릴 수 없습니다.' : '작업 폴더를 이 시점의 상태로 되돌립니다.'}>
+      <button type="button" className="link" onClick={() => setAsking(true)} disabled={disabled} title={disabled ? '에이전트가 작업 중일 때는 되돌릴 수 없습니다.' : '작업 폴더를 이 시점의 상태로 되돌립니다.'}>
         이 시점으로 되돌리기
       </button>
     );
@@ -65,7 +65,7 @@ function RestoreButton({ onRestore, disabled }: { onRestore: () => Promise<void>
   return (
     <span className="restore-ask" role="alertdialog" aria-label="체크포인트 되돌리기">
       그 뒤의 파일 변경이 사라집니다. 지금 상태는 따로 남겨 다시 되돌릴 수 있습니다.
-      <button
+      <button type="button"
         className="btn btn-danger"
         disabled={busy}
         onClick={() => {
@@ -78,7 +78,7 @@ function RestoreButton({ onRestore, disabled }: { onRestore: () => Promise<void>
       >
         {busy ? '되돌리는 중…' : '되돌리기'}
       </button>
-      <button className="btn btn-ghost" onClick={() => setAsking(false)} disabled={busy}>
+      <button type="button" className="btn btn-ghost" onClick={() => setAsking(false)} disabled={busy}>
         취소
       </button>
     </span>

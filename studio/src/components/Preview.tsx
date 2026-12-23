@@ -65,6 +65,7 @@ export function Preview({ runId, version }: { runId: string | null; version: num
     if (state === 'exited' || state === 'failed') setShowLog(true);
   }, [state]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 출력이 늘거나 출력 칸을 펼 때마다 맨 아래로 내린다. 둘 다 그때를 알리는 값이다
   useEffect(() => {
     const el = logRef.current;
     if (el) el.scrollTop = el.scrollHeight;
@@ -132,21 +133,21 @@ export function Preview({ runId, version }: { runId: string | null; version: num
         )}
         <div className="preview-actions">
           {state === 'ready' && (
-            <button className="btn btn-ghost" onClick={() => setFrameKey((k) => k + 1)} title="화면 다시 읽기">
+            <button type="button" className="btn btn-ghost" onClick={() => setFrameKey((k) => k + 1)} title="화면 다시 읽기">
               새로 고침
             </button>
           )}
           {status && (
-            <button className={`btn btn-ghost${showLog ? ' is-on' : ''}`} onClick={() => setShowLog((v) => !v)} aria-pressed={showLog}>
+            <button type="button" className={`btn btn-ghost${showLog ? ' is-on' : ''}`} onClick={() => setShowLog((v) => !v)} aria-pressed={showLog}>
               서버 출력
             </button>
           )}
           {running ? (
-            <button className="btn" onClick={() => act(api.stopPreview)} disabled={busy}>
+            <button type="button" className="btn" onClick={() => act(api.stopPreview)} disabled={busy}>
               멈춤
             </button>
           ) : (
-            <button className="btn btn-primary" onClick={() => act(api.startPreview)} disabled={busy || !info}>
+            <button type="button" className="btn btn-primary" onClick={() => act(api.startPreview)} disabled={busy || !info}>
               {busy ? '띄우는 중…' : status ? '다시 시작' : '미리보기 시작'}
             </button>
           )}

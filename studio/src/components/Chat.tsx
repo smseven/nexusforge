@@ -94,7 +94,6 @@ export function Chat({
         {attachments.map((a) =>
           a.kind === 'image' ? (
             <a key={a.name} href={attachmentUrl(a.name)} target="_blank" rel="noreferrer" title={`${a.name} · 눌러서 크게 봅니다`}>
-              {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src={attachmentUrl(a.name)} alt={a.name} />
             </a>
           ) : (
@@ -109,6 +108,7 @@ export function Chat({
     );
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 파일을 끌어다 놓는 자리다. 누르는 요소가 아니고, 같은 일을 하는 버튼(자료 붙이기)이 따로 있다
     <div
       className={`chat${dragging ? ' is-dragging' : ''}`}
       onDragOver={(e) => {
@@ -135,7 +135,7 @@ export function Chat({
             </span>
             <div className="chat-examples">
               {EXAMPLES.map((ex) => (
-                <button key={ex} onClick={() => void send(ex)} disabled={busy || !!blocked}>
+                <button type="button" key={ex} onClick={() => void send(ex)} disabled={busy || !!blocked}>
                   {ex}
                 </button>
               ))}

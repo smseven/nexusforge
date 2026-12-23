@@ -211,7 +211,6 @@ export function Studio() {
   const [brief, setBrief] = useState<ProjectBriefValue | null>(null);
   const [briefOpen, setBriefOpen] = useState(false);
   // 저장해 둔 초안은 설정 화면을 열 때 한 번만 읽는다. 그리는 동안마다 저장소를 읽고 풀지 않는다.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const savedDraft = useMemo(() => (briefOpen ? loadDraft() : null), [briefOpen]);
   // 목표 칸 옆의 AI 버튼으로 열었을 때: 그 줄을 한 줄 요약으로 넣고 곧바로 AI 초안을 받는다.
   const [briefAuto, setBriefAuto] = useState<string | null>(null);
@@ -352,6 +351,7 @@ export function Studio() {
     return true;
   };
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 앱을 켤 때 한 번만 한다(설정 읽기, 지난 실행으로 돌아가기). 끝날 때 구독을 닫는다
   useEffect(() => {
     api
       .bootstrap()
@@ -547,6 +547,7 @@ export function Studio() {
     return view;
   }, [sop, events, archived]);
   const designStep = run?.approval?.designPreviews.length ? run.approval.stepId : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 설계 승인이 시작되거나 다른 실행을 열 때 시안 탭으로 옮긴다. openRunId 는 그때를 알리는 값이다
   useEffect(() => {
     if (designStep) {
       setCanvasTab('design');
@@ -570,6 +571,7 @@ export function Studio() {
 
   // 보낸 지시가 이벤트로 도착하면 "보내는 중"을 끈다. 그때부터는 이벤트가 진행 상태를 알려 준다.
   const chatAsks = useMemo(() => chatEvents.filter((e) => e.type === 'chat.user').length, [chatEvents]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 보낸 지시가 기록에 나타나면(chat.user) 보내는 중 표시를 푼다. chatAsks 는 그때를 알리는 값이다
   useEffect(() => {
     setSending(false);
   }, [chatAsks]);
@@ -914,7 +916,7 @@ export function Studio() {
       <div className="fatal">
         <b>NexusForge 서버에 연결하지 못했습니다</b>
         <span>{bootError}</span>
-        <button className="btn btn-primary" onClick={() => location.reload()}>
+        <button type="button" className="btn btn-primary" onClick={() => location.reload()}>
           다시 시도
         </button>
       </div>
@@ -977,12 +979,12 @@ export function Studio() {
           ? `Docker 샌드박스 · ${sandbox.image} · 네트워크 ${sandbox.network === 'none' ? '차단' : sandbox.network}`
           : '호스트 실행 · 격리 없음'}
       {sandbox.problem === 'image' && !sandbox.definition && (
-        <button onClick={pullImage} disabled={pulling}>
+        <button type="button" onClick={pullImage} disabled={pulling}>
           {pulling ? '받는 중…' : '이미지 받기'}
         </button>
       )}
       {sandbox.definition && (sandbox.problem === 'image' || sandbox.outdated || building) && (
-        <button
+        <button type="button"
           onClick={buildImage}
           disabled={building}
           title={`${sandbox.definition.description}\n정의: templates/images/${sandbox.definition.id}. 빌드할 때만 네트워크로 도구와 패키지를 받고, 몇 분 걸린다.`}
@@ -998,7 +1000,7 @@ export function Studio() {
         </span>
       )}
       {!sandbox.ready && (
-        <button onClick={recheckSandbox} disabled={checkingSandbox} title="Docker 를 켰거나 이미지를 받았으면 눌러서 다시 확인합니다.">
+        <button type="button" onClick={recheckSandbox} disabled={checkingSandbox} title="Docker 를 켰거나 이미지를 받았으면 눌러서 다시 확인합니다.">
           {checkingSandbox ? '확인 중…' : '다시 확인'}
         </button>
       )}
@@ -1046,7 +1048,7 @@ export function Studio() {
         aria-label="기존 저장소 경로"
         disabled={repoInputLocked}
       />
-      <button
+      <button type="button"
         className="btn"
         onClick={() => setFolderOpen(true)}
         disabled={repoInputLocked}
@@ -1090,7 +1092,7 @@ export function Studio() {
           {repoCheck.repo.dirty > 0 && ` · 커밋 안 된 변경 ${repoCheck.repo.dirty}개는 제외`}
           {repoCheck.stacks.length > 0 && ` · ${repoCheck.stacks.join(', ')}`}
           {suggestHarness && (
-            <button onClick={() => applyRepoHarness(repoCheck)} title="이 저장소의 스택에 맞는 하네스 프리셋을 표준 수준으로 적용합니다.">
+            <button type="button" onClick={() => applyRepoHarness(repoCheck)} title="이 저장소의 스택에 맞는 하네스 프리셋을 표준 수준으로 적용합니다.">
               맞는 하네스 적용
             </button>
           )}
@@ -1134,16 +1136,16 @@ export function Studio() {
         </div>
 
         <div className="mode" role="tablist" aria-label="모드">
-          <button role="tab" aria-selected={isChat} className={isChat ? 'is-on' : ''} onClick={() => switchMode('chat')} disabled={!interactiveSop}>
+          <button type="button" role="tab" aria-selected={isChat} className={isChat ? 'is-on' : ''} onClick={() => switchMode('chat')} disabled={!interactiveSop}>
             대화형 개발
           </button>
-          <button role="tab" aria-selected={!isChat} className={!isChat ? 'is-on' : ''} onClick={() => switchMode('sop')}>
+          <button type="button" role="tab" aria-selected={!isChat} className={!isChat ? 'is-on' : ''} onClick={() => switchMode('sop')}>
             SOP 실행
           </button>
         </div>
 
         <div className="topbar-tools">
-        <button
+        <button type="button"
           className={`btn harness-btn${brief ? ' is-applied' : ''}`}
           onClick={() => setBriefOpen(true)}
           disabled={locked}
@@ -1157,7 +1159,7 @@ export function Studio() {
           <span>프로젝트 설정</span>
           {brief && <small>{brief.summary}</small>}
         </button>
-        <button
+        <button type="button"
           className={`btn harness-btn${applied ? ' is-applied' : ''}`}
           onClick={() => setGeneratorOpen(true)}
           disabled={locked}
@@ -1168,25 +1170,25 @@ export function Studio() {
           {applied && <small>{applied.label}</small>}
         </button>
         {applied && !locked && (
-          <button className="btn btn-ghost" onClick={() => setApplied(null)} title="프로젝트 harness.toml 로 되돌리기">
+          <button type="button" className="btn btn-ghost" onClick={() => setApplied(null)} title="프로젝트 harness.toml 로 되돌리기">
             해제
           </button>
         )}
 
-        <button className="btn" onClick={() => setHistoryOpen(true)} title="지난 대화와 SOP 실행을 다시 엽니다. 기록과 파일을 보고, 저장소 변경을 커밋할 수 있습니다.">
+        <button type="button" className="btn" onClick={() => setHistoryOpen(true)} title="지난 대화와 SOP 실행을 다시 엽니다. 기록과 파일을 보고, 저장소 변경을 커밋할 수 있습니다.">
           지난 실행
         </button>
-        <button className="btn" onClick={() => setInsightsOpen(true)} title="실행 기록의 실패 패턴에서 스킬·하네스 개선안을 제안받습니다">
+        <button type="button" className="btn" onClick={() => setInsightsOpen(true)} title="실행 기록의 실패 패턴에서 스킬·하네스 개선안을 제안받습니다">
           개선 제안
         </button>
 
-        <button className="btn" onClick={() => setStatsOpen(true)} title="첫 검증 통과율, 자가 수정 성공률, 단계별 소요, 엔진 호출 통계를 봅니다.">
+        <button type="button" className="btn" onClick={() => setStatsOpen(true)} title="첫 검증 통과율, 자가 수정 성공률, 단계별 소요, 엔진 호출 통계를 봅니다.">
           통계
         </button>
-        <button className="btn" onClick={() => setEnginesOpen(true)} title="엔진 CLI 설치·로그인을 점검하고, 고를 수 있는 모델을 추가합니다.">
+        <button type="button" className="btn" onClick={() => setEnginesOpen(true)} title="엔진 CLI 설치·로그인을 점검하고, 고를 수 있는 모델을 추가합니다.">
           엔진 점검
         </button>
-        <button
+        <button type="button"
           className={`btn${boot.remote?.enabled ? ' is-applied' : ''}`}
           onClick={() => setRemoteOpen(true)}
           title={boot.remote?.enabled ? `팀원이 MCP 클라이언트로 붙는 원격 접속이 켜져 있습니다: ${boot.remote.mcpUrl ?? ''}` : '팀원이 MCP 클라이언트로 붙는 원격 접속(remote.toml)을 켜는 방법과 팀원 계정을 봅니다.'}
@@ -1194,7 +1196,7 @@ export function Studio() {
           원격 접속
         </button>
         {!boot.desktop && (
-          <button
+          <button type="button"
             className={`btn${notify ? ' is-applied' : ''}`}
             onClick={() => void toggleNotify()}
             aria-pressed={notify}
@@ -1333,7 +1335,7 @@ export function Studio() {
                 e.target.value = '';
               }}
             />
-            <button
+            <button type="button"
               className={`btn${sopFiles.files.length > 0 ? ' is-applied' : ''}`}
               onClick={() => sopPicker.current?.click()}
               disabled={running || !sopEngine}
@@ -1347,26 +1349,26 @@ export function Studio() {
 
         <div className="topbar-run">
         {isChat ? (
-          <button className="btn run-btn" onClick={() => void leave('새 대화 시작', newChat)} disabled={!chat}>
+          <button type="button" className="btn run-btn" onClick={() => void leave('새 대화 시작', newChat)} disabled={!chat}>
             새 대화
           </button>
         ) : (
           <>
             {running && (
-              <button className="btn run-btn" onClick={stopSop} disabled={stopRequested}
+              <button type="button" className="btn run-btn" onClick={stopSop} disabled={stopRequested}
                 title="진행 중인 엔진 호출이나 승인 대기를 끊고 멈춥니다. 끝내지 못한 단계는 재개할 때 다시 합니다.">
                 {stopRequested ? '멈추는 중…' : '중단'}
               </button>
             )}
             {!sopArchived && (run.status === 'stopped' || (run.status === 'failed' && runId)) && (
-              <button className="btn btn-primary run-btn" onClick={resumeSop} disabled={sandboxDown}
+              <button type="button" className="btn btn-primary run-btn" onClick={resumeSop} disabled={sandboxDown}
                 title={run.status === 'failed'
                   ? '실패한 단계부터 같은 작업 폴더에서 다시 실행합니다. 승인 반려·완료 조건 미달이면 앞 작업 단계부터 다시 합니다.'
                   : '같은 작업 폴더에서 끝내지 못한 단계부터 이어서 실행합니다.'}>
                 {run.status === 'failed' ? '실패한 단계부터 다시' : '재개'}
               </button>
             )}
-            <button
+            <button type="button"
               className={`btn run-btn${run.status === 'stopped' || run.status === 'failed' ? '' : ' btn-primary'}`}
               onClick={() => void leave('새로 실행', startSop)}
               disabled={running || !goal.trim() || sandboxDown || repoBad || referenceBad}
@@ -1481,13 +1483,13 @@ export function Studio() {
       <main className={`main${isChat ? ' main-chat' : ''}`}>
         <section className="canvas">
           <nav className="canvas-tabs" role="tablist" aria-label="왼쪽 영역">
-            <button role="tab" aria-selected={canvasTab === 'graph'} className={canvasTab === 'graph' ? 'is-on' : ''} onClick={() => setCanvasTab('graph')}>
+            <button type="button" role="tab" aria-selected={canvasTab === 'graph'} className={canvasTab === 'graph' ? 'is-on' : ''} onClick={() => setCanvasTab('graph')}>
               역할 그래프
             </button>
-            <button role="tab" aria-selected={canvasTab === 'preview'} className={canvasTab === 'preview' ? 'is-on' : ''} onClick={() => setCanvasTab('preview')}>
+            <button type="button" role="tab" aria-selected={canvasTab === 'preview'} className={canvasTab === 'preview' ? 'is-on' : ''} onClick={() => setCanvasTab('preview')}>
               미리보기
             </button>
-            {designStep && <button role="tab" aria-selected={canvasTab === 'design'} className={canvasTab === 'design' ? 'is-on' : ''} onClick={() => setCanvasTab('design')}>
+            {designStep && <button type="button" role="tab" aria-selected={canvasTab === 'design'} className={canvasTab === 'design' ? 'is-on' : ''} onClick={() => setCanvasTab('design')}>
               설계 시안
             </button>}
           </nav>
@@ -1517,7 +1519,7 @@ export function Studio() {
                 커밋하지 않은 변경이 {pendingLeave.count}개 있습니다. 지금 떠나도 작업 폴더는 남고, "지난 실행"에서 다시 열어 커밋할 수 있습니다.
               </span>
               <div>
-                <button
+                <button type="button"
                   className="btn btn-primary"
                   onClick={() => {
                     setTab('changes');
@@ -1526,7 +1528,7 @@ export function Studio() {
                 >
                   변경 보기
                 </button>
-                <button
+                <button type="button"
                   className="btn"
                   onClick={() => {
                     const go = pendingLeave.go;
@@ -1536,7 +1538,7 @@ export function Studio() {
                 >
                   두고 {pendingLeave.label}
                 </button>
-                <button className="btn btn-ghost" onClick={() => setPendingLeave(null)}>
+                <button type="button" className="btn btn-ghost" onClick={() => setPendingLeave(null)}>
                   취소
                 </button>
               </div>
@@ -1546,7 +1548,7 @@ export function Studio() {
             <div className="banner banner-bad" role="alert">
               <span>{error ?? run.failReason}</span>
               {error && (
-                <button className="banner-close" onClick={() => setError(null)} aria-label="오류 알림 닫기" title="닫기">
+                <button type="button" className="banner-close" onClick={() => setError(null)} aria-label="오류 알림 닫기" title="닫기">
                   ×
                 </button>
               )}
@@ -1556,7 +1558,7 @@ export function Studio() {
             <div className="banner banner-ok">
               <span>완료 조건을 충족해 실행을 마쳤습니다</span>
               {!sopArchived && runId && (
-                <button
+                <button type="button"
                   className="btn"
                   onClick={() => void continueAsChat()}
                   disabled={!engine?.available}
@@ -1577,7 +1579,7 @@ export function Studio() {
         <aside className="side">
           <nav className="tabs" role="tablist" aria-label="실행 정보">
             {tabs.map((t) => (
-              <button key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? 'is-on' : ''} onClick={() => setTab(t.id)}>
+              <button type="button" key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? 'is-on' : ''} onClick={() => setTab(t.id)}>
                 {t.id === 'changes' && !isChat && <FlowBadge n={8} inline />}
                 {t.label}
                 {t.count !== undefined && <small>{t.count}</small>}
@@ -1618,7 +1620,7 @@ export function Studio() {
                     <b>{selectedRole.name}</b>
                     <span>{selectedRole.description ?? selectedRole.title}</span>
                   </div>
-                  <button className="btn btn-ghost" onClick={() => setSelected(null)}>
+                  <button type="button" className="btn btn-ghost" onClick={() => setSelected(null)}>
                     전체 보기
                   </button>
                 </div>
@@ -1720,7 +1722,7 @@ export function Studio() {
           <span>
             내보냈습니다: <code>{exported}</code>
           </span>
-          <button className="banner-close" onClick={() => setExported(null)} aria-label="알림 닫기">
+          <button type="button" className="banner-close" onClick={() => setExported(null)} aria-label="알림 닫기">
             ×
           </button>
         </div>

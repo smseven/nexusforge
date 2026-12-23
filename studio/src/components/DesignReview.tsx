@@ -8,6 +8,7 @@ import type { DesignPreview } from '@/lib/types';
 function DesignFrame({ runId, preview, version }: { runId: string; preview: DesignPreview; version: number }) {
   const [result, setResult] = useState<{ document?: string; error?: string } | null>(null);
   const [retry, setRetry] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: version·retry 는 다시 읽을 때를 알리는 값이다(파일이 바뀜, 다시 시도)
   useEffect(() => {
     let stale = false;
     setResult(null);
@@ -26,7 +27,7 @@ function DesignFrame({ runId, preview, version }: { runId: string; preview: Desi
       <b>{preview.title}을 볼 수 없습니다</b>
       <span>{result.error}</span>
       <span>반려 사유에 시안 보완을 요청한 뒤 재개할 수 있습니다.</span>
-      <button className="btn" onClick={() => setRetry((n) => n + 1)}>다시 불러오기</button>
+      <button type="button" className="btn" onClick={() => setRetry((n) => n + 1)}>다시 불러오기</button>
     </div>
   );
   return <iframe className="design-frame" title={preview.title} srcDoc={result.document} sandbox="" referrerPolicy="no-referrer" />;
@@ -44,11 +45,11 @@ export function DesignReview({ runId, previews, version }: { runId: string; prev
           <b>설계 시안</b>
           <p>화면 구성과 스타일을 확인하고 오른쪽에서 승인하거나 반려해 주세요. 버튼 동작은 구현 후 확인합니다.</p>
         </div>
-        <button className={`btn${mobile ? ' btn-primary' : ''}`} aria-pressed={mobile} onClick={() => setMobile((value) => !value)}>모바일 폭</button>
+        <button type="button" className={`btn${mobile ? ' btn-primary' : ''}`} aria-pressed={mobile} onClick={() => setMobile((value) => !value)}>모바일 폭</button>
       </header>
       <nav className="design-tabs" aria-label="시안 선택">
         {previews.map((item, index) => (
-          <button key={`${index}:${item.path}`} className={`btn${preview === item ? ' btn-primary' : ''}`}
+          <button type="button" key={`${index}:${item.path}`} className={`btn${preview === item ? ' btn-primary' : ''}`}
             aria-pressed={preview === item} onClick={() => setSelected(index)}>{item.title}</button>
         ))}
       </nav>

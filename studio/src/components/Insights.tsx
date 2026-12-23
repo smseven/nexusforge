@@ -71,10 +71,10 @@ function ProposalCard({
       {p.status === 'pending' && (
         <footer>
           <small>{p.engine} 이(가) 제안 · 승인하기 전에는 아무것도 바뀌지 않습니다</small>
-          <button className="btn" onClick={() => onResolve(false)} disabled={busy}>
+          <button type="button" className="btn" onClick={() => onResolve(false)} disabled={busy}>
             반려
           </button>
-          <button className="btn btn-primary" onClick={() => onResolve(true)} disabled={busy}>
+          <button type="button" className="btn btn-primary" onClick={() => onResolve(true)} disabled={busy}>
             승인하고 반영
           </button>
         </footer>
@@ -154,6 +154,7 @@ export function Insights({
   const hasEvidence = stats !== null && (stats.blocked.length > 0 || stats.hookFailures.length > 0 || stats.circuitOpens > 0);
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: 대화 상자 바깥을 누르면 닫는 배경이다. 키보드로는 Esc 와 닫기 버튼으로 닫는다
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={dialog} className="modal" role="dialog" aria-modal="true" aria-label="개선 제안">
         <header className="modal-head">
@@ -161,7 +162,7 @@ export function Insights({
             <h2>개선 제안</h2>
             <p>실행 기록의 차단과 검증 실패를 모아, AI 엔진이 스킬과 하네스 규칙의 개선안을 제안합니다. 반영은 승인한 것만 됩니다.</p>
           </div>
-          <button className="btn btn-ghost" onClick={onClose}>
+          <button type="button" className="btn btn-ghost" onClick={onClose}>
             닫기
           </button>
         </header>
@@ -227,7 +228,7 @@ export function Insights({
                     </option>
                   ))}
                 </select>
-                <button className="btn btn-primary" onClick={propose} disabled={drafting || !hasEvidence || !selected?.available}>
+                <button type="button" className="btn btn-primary" onClick={propose} disabled={drafting || !hasEvidence || !selected?.available}>
                   {drafting ? '분석 중…' : '제안 만들기'}
                 </button>
               </div>
