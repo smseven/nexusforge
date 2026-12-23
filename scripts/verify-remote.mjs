@@ -15,6 +15,7 @@ import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.
 import { Client } from '../.nexus/browser-check/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { StreamableHTTPClientTransport } from '../.nexus/browser-check/node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js';
 import { UnauthorizedError } from '../.nexus/browser-check/node_modules/@modelcontextprotocol/sdk/dist/esm/client/auth.js';
+import { chromeOptions, serverBinary } from './lib/env.mjs';
 
 const LOCAL = 'http://127.0.0.1:4792';
 const PUBLIC = 'http://127.0.0.1:4793';
@@ -74,7 +75,7 @@ push_remote = "origin"
 const serverEnv = { ...process.env, PATH: join(homedir(), '.local', 'bin') + delimiter + process.env.PATH,
   NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: '4792', NEXUS_PACE_MS: '0' };
 delete serverEnv.CLAUDECODE;
-const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true, env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+const server = spawn(serverBinary(), [], { windowsHide: true, env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
 server.stdout.on('data', (data) => process.stdout.write(data));
 server.stderr.on('data', (data) => process.stderr.write(data));
 
@@ -233,7 +234,7 @@ try {
   const memberPassword = (await admin('/accounts', member)).password;
   const viewerPassword = (await admin('/accounts', viewer)).password;
 
-  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+  browser = await chromium.launch(chromeOptions());
   const memberBrowser = await browser.newContext();
   const kim = await connect(memberBrowser, member, memberPassword);
   clients.push(kim.client);

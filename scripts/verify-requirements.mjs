@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
+import { serverBinary } from './lib/env.mjs';
 
 const base = 'http://127.0.0.1:4786';
 const engine = process.env.NEXUS_ENGINE ?? 'claude';
@@ -61,7 +62,7 @@ const goal = `할인 계산 모듈 (src/discount.mjs)
 const env = { ...process.env, NEXUS_ROOT: fixture, NEXUS_DATA: data, NEXUS_STUDIO: resolve('studio/out'), PORT: '4786', NEXUS_PACE_MS: '0' };
 // Claude Code 안에서 돌려도 claude 엔진이 중첩 실행으로 거절되지 않게 한다.
 delete env.CLAUDECODE;
-const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true, env, stdio: ['ignore', 'ignore', 'inherit'] });
+const server = spawn(serverBinary(), [], { windowsHide: true, env, stdio: ['ignore', 'ignore', 'inherit'] });
 async function api(path, body) {
   const res = await fetch(base + path, body === undefined ? undefined : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   return { status: res.status, json: await res.json().catch(() => ({})) };

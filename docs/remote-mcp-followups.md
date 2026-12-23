@@ -27,7 +27,7 @@
   - `expo-react-native` 프리셋의 TypeScript 검사는 Node 22.14 처럼 오래된 Node 의 오류 형식에서 줄 번호를 1 로 읽는다.
     샌드박스 이미지(node 24)와 Node 22.22 는 맞다. 호스트 실행에서만 생긴다.
 - [ ] 서버를 Linux 에 둔다면 그 PC 에서 더 확인한다: Docker Desktop 이 아닌 Docker Engine 에서의 샌드박스, 스택 이미지(`verify-images`)를
-  root 가 아닌 사용자로 돌리기, `verify-*` 스크립트(서버 실행 파일과 Chrome 경로가 Windows 로 고정돼 있다), 데스크톱 앱 빌드(webkit2gtk 필요).
+  root 가 아닌 사용자로 돌리기, `verify-*` 스크립트(서버 실행 파일과 Chrome 은 이제 운영체제에 맞게 찾지만 Linux 에서 돌려 보지는 않았다), 데스크톱 앱 빌드(webkit2gtk 필요).
 
 ## 1순위: 확인과 보강
 

@@ -9,6 +9,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { resolve, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
+import { chromeOptions, serverBinary } from './lib/env.mjs';
 
 const fixture = resolve('.nexus/reference-fixture');
 // 한글과 공백이 든 경로
@@ -59,7 +60,7 @@ const data = join(fixture, 'data');
 const serverEnv = { ...process.env, PATH: join(homedir(), '.local', 'bin') + delimiter + process.env.PATH,
   NEXUS_ROOT: fixture, NEXUS_DATA: data, NEXUS_STUDIO: resolve('studio/out'), PORT: '4783', NEXUS_PACE_MS: '0' };
 delete serverEnv.CLAUDECODE;
-const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true, env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+const server = spawn(serverBinary(), [], { windowsHide: true, env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
 server.stdout.on('data', (chunk) => process.stdout.write(chunk));
 server.stderr.on('data', (chunk) => process.stderr.write(chunk));
 
@@ -95,7 +96,7 @@ try {
   const sandbox = (await post('/api/sandbox/status', {})).body;
   assert(sandbox.ready, sandbox.detail);
 
-  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+  browser = await chromium.launch(chromeOptions());
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));

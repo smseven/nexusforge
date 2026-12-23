@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
+import { chromeOptions } from './lib/env.mjs';
 
 const report = JSON.parse(await readFile('.nexus/live-verification.json', 'utf8'));
 assert(report.passed, 'Run the live CLI fixture successfully first.');
-const browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+const browser = await chromium.launch(chromeOptions());
 try {
   const page = await browser.newPage();
   const errors = [];

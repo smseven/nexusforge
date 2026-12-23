@@ -9,6 +9,7 @@ import { deflateSync } from 'node:zlib';
 import { resolve, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
+import { chromeOptions, serverBinary } from './lib/env.mjs';
 
 const fixture = resolve('.nexus/attach-fixture');
 const inputs = join(fixture, 'inputs');
@@ -94,7 +95,7 @@ await writeFile(join(inputs, 'app.zip'), Buffer.from([0x50, 0x4b, 3, 4, 0, 0, 0,
 const serverEnv = { ...process.env, PATH: join(homedir(), '.local', 'bin') + delimiter + process.env.PATH,
   NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: '4782', NEXUS_PACE_MS: '0' };
 delete serverEnv.CLAUDECODE;
-const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true, env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+const server = spawn(serverBinary(), [], { windowsHide: true, env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
 server.stdout.on('data', (data) => process.stdout.write(data));
 server.stderr.on('data', (data) => process.stderr.write(data));
 
@@ -110,7 +111,7 @@ try {
   const sandbox = await (await fetch(`${base}/api/sandbox/status`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json();
   assert(sandbox.ready, sandbox.detail);
 
-  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+  browser = await chromium.launch(chromeOptions());
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));

@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process';
 import { delimiter, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
+import { chromeOptions, serverBinary } from './lib/env.mjs';
 
 const PORT = 4790;
 const URL = `http://127.0.0.1:${PORT}`;
@@ -28,7 +29,7 @@ await writeFile(join(fixture, 'harness.toml'), harness);
 const env = { ...process.env, PATH: join(homedir(), '.local', 'bin') + delimiter + process.env.PATH,
   NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: String(PORT), NEXUS_PACE_MS: '0' };
 delete env.CLAUDECODE;
-const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
+const server = spawn(serverBinary(), [], { windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
 server.stdout.on('data', (d) => process.stdout.write(d));
 server.stderr.on('data', (d) => process.stderr.write(d));
 const api = async (path, body) => {
@@ -42,7 +43,7 @@ try {
     try { if ((await fetch(`${URL}/api/bootstrap`)).ok) break; } catch {}
     await new Promise((done) => setTimeout(done, 100));
   }
-  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+  browser = await chromium.launch(chromeOptions());
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, acceptDownloads: true });
   const page = await context.newPage();
   const errors = [];

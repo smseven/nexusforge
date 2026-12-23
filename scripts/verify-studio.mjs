@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { resolve, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
+import { chromeOptions, serverBinary } from './lib/env.mjs';
 
 const fixture = resolve('.nexus/studio-fixture');
 const runtime = process.argv.includes('--host') ? 'host' : 'docker';
@@ -69,7 +70,7 @@ if (simulated) {
 const serverEnv = { ...process.env, PATH: join(homedir(), '.local', 'bin') + delimiter + process.env.PATH,
   NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: '4778', NEXUS_PACE_MS: '0' };
 delete serverEnv.CLAUDECODE;
-const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true,
+const server = spawn(serverBinary(), [], { windowsHide: true,
   env: serverEnv,
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -88,7 +89,7 @@ try {
   const sandbox = await probe.json();
   assert.equal(sandbox.runtime, runtime);
   assert(sandbox.ready, sandbox.detail);
-  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+  browser = await chromium.launch(chromeOptions());
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   page.setDefaultTimeout(30_000);
   const errors = [];

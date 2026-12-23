@@ -6,6 +6,7 @@ import { cp, mkdir, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
+import { chromeOptions, serverBinary } from './lib/env.mjs';
 
 const base = 'http://127.0.0.1:4791';
 const engine = process.env.NEXUS_ENGINE ?? 'claude';
@@ -17,7 +18,7 @@ for (const name of ['sops', 'skills', 'templates', 'engines.toml', 'harness.toml
 const env = { ...process.env, NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: '4791', NEXUS_PACE_MS: '0' };
 // Claude Code 안에서 돌려도 claude 엔진이 중첩 실행으로 거절되지 않게 한다.
 delete env.CLAUDECODE;
-const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true, env, stdio: ['ignore', 'ignore', 'inherit'] });
+const server = spawn(serverBinary(), [], { windowsHide: true, env, stdio: ['ignore', 'ignore', 'inherit'] });
 let browser;
 try {
   for (let i = 0; i < 100; i++) {
@@ -28,7 +29,7 @@ try {
   const info = boot.engines.find((e) => e.id === engine);
   assert(info?.available, `'${engine}' CLI 가 필요합니다`);
 
-  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+  browser = await chromium.launch(chromeOptions());
   const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));

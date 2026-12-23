@@ -7,6 +7,7 @@ import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { resolve, join } from 'node:path';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
+import { chromeOptions, serverBinary } from './lib/env.mjs';
 
 const fixture = resolve('.nexus/brief-fixture');
 const runtime = process.argv.includes('--host') ? 'host' : 'docker';
@@ -36,7 +37,7 @@ gitIn('commit', '-q', '-m', 'first');
 
 /** 서버를 띄우고 응답할 때까지 기다린다. 다시 시작해도 같은 데이터 폴더를 쓴다. */
 async function startServer() {
-  const child = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true,
+  const child = spawn(serverBinary(), [], { windowsHide: true,
     env: { ...process.env, NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: '4780', NEXUS_PACE_MS: '0' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -66,7 +67,7 @@ try {
     body: JSON.stringify({ sopId: 'fullstack-feature', goal: '가'.repeat(20_001) }) });
   assert.equal(long.status, 400);
 
-  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+  browser = await chromium.launch(chromeOptions());
   // 탭을 하나 더 열어야 하므로 컨텍스트를 직접 만든다(같은 컨텍스트의 탭끼리는 브라우저 저장소를 함께 쓴다).
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
   const page = await context.newPage();

@@ -8,6 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
+import { chromeOptions, serverBinary } from './lib/env.mjs';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
 
 const fixture = resolve('.nexus/repo-fixture');
@@ -87,7 +88,7 @@ const head = git('rev-parse', 'HEAD');
 const serverEnv = { ...process.env, PATH: join(homedir(), '.local', 'bin') + delimiter + process.env.PATH,
   NEXUS_ROOT: fixture, NEXUS_DATA: join(fixture, 'data'), NEXUS_STUDIO: resolve('studio/out'), PORT: '4779', NEXUS_PACE_MS: '0' };
 delete serverEnv.CLAUDECODE;
-const server = spawn(resolve('target/debug/nexusforge.exe'), [], { windowsHide: true, env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+const server = spawn(serverBinary(), [], { windowsHide: true, env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
 server.stdout.on('data', (data) => process.stdout.write(data));
 server.stderr.on('data', (data) => process.stderr.write(data));
 
@@ -122,7 +123,7 @@ try {
   });
   assert.equal(refused.status, 400);
 
-  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+  browser = await chromium.launch(chromeOptions());
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
