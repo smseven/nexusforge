@@ -34,7 +34,7 @@ function PasswordDialog({ shown, loginUrl, onClose }: { shown: { id: string; pas
         </header>
         <div className="history">
           <div className="remote-password">
-            <code aria-label="임시 비밀번호">{shown.password}</code>
+            <output aria-label="임시 비밀번호">{shown.password}</output>
             <button type="button"
               className="btn"
               onClick={() => void copyText(shown.password).then((ok) => setCopy(ok ? 'done' : 'failed'))}

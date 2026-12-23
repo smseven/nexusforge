@@ -259,7 +259,7 @@ export function ProjectBrief({
         <div className="modal-body">
           <section className="gen-form">
             {restored && <p className="panel-note brief-restored">지난번에 적용한 내용을 불러왔습니다.</p>}
-            <div className="field" role="group" aria-label="브리프 파일">
+            <fieldset className="field" aria-label="브리프 파일">
               <span>브리프 파일 (.nexus-brief.md)</span>
               <small className="field-hint">프로젝트 폴더에 저장해 두면 브라우저나 PC 가 바뀌어도 같은 브리프로 시작합니다.</small>
               <input value={filePath} onChange={(e) => setFilePath(e.target.value)} placeholder="프로젝트(저장소) 폴더 경로" aria-label="브리프 파일 폴더" spellCheck={false} />
@@ -276,11 +276,11 @@ export function ProjectBrief({
                   </button>
                 )}
               </div>
-            </div>
+            </fieldset>
             {KINDS.map((k) => {
               const list = templates.filter((t) => t.kind === k.id);
               return (
-                <div key={k.id} className="field" role="group" aria-label={k.label}>
+                <fieldset key={k.id} className="field" aria-label={k.label}>
                   <span>{k.label}</span>
                   <small className="field-hint">{k.hint}</small>
                   <div className="preset-list">
@@ -300,7 +300,7 @@ export function ProjectBrief({
                       </button>
                     ))}
                   </div>
-                </div>
+                </fieldset>
               );
             })}
           </section>

@@ -1482,7 +1482,7 @@ export function Studio() {
 
       <main className={`main${isChat ? ' main-chat' : ''}`}>
         <section className="canvas">
-          <nav className="canvas-tabs" role="tablist" aria-label="왼쪽 영역">
+          <div className="canvas-tabs" role="tablist" aria-label="왼쪽 영역">
             <button type="button" role="tab" aria-selected={canvasTab === 'graph'} className={canvasTab === 'graph' ? 'is-on' : ''} onClick={() => setCanvasTab('graph')}>
               역할 그래프
             </button>
@@ -1492,7 +1492,7 @@ export function Studio() {
             {designStep && <button type="button" role="tab" aria-selected={canvasTab === 'design'} className={canvasTab === 'design' ? 'is-on' : ''} onClick={() => setCanvasTab('design')}>
               설계 시안
             </button>}
-          </nav>
+          </div>
           {canvasTab === 'preview' && <Preview runId={activeRunId} version={fileVersion} />}
           {canvasTab === 'design' && activeRunId && run.approval && designStep && (
             <DesignReview key={`${activeRunId}:${designStep}`} runId={activeRunId} previews={run.approval.designPreviews} version={fileVersion} />
@@ -1577,7 +1577,7 @@ export function Studio() {
         </section>
 
         <aside className="side">
-          <nav className="tabs" role="tablist" aria-label="실행 정보">
+          <div className="tabs" role="tablist" aria-label="실행 정보">
             {tabs.map((t) => (
               <button type="button" key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? 'is-on' : ''} onClick={() => setTab(t.id)}>
                 {t.id === 'changes' && !isChat && <FlowBadge n={8} inline />}
@@ -1585,7 +1585,7 @@ export function Studio() {
                 {t.count !== undefined && <small>{t.count}</small>}
               </button>
             ))}
-          </nav>
+          </div>
 
           {tab === 'chat' && isChat && (
             <Chat

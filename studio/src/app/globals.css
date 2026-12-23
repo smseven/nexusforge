@@ -2817,7 +2817,11 @@ select:focus-visible,
 }
 
 /* ---------- 승인 카드: 검토할 산출물, 반려 뒤 바뀐 내용 ---------- */
+/* 묶음 요소(section)다. `.approval div` 의 배치를 그대로 받는다. */
 .approval-files {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
   flex-wrap: wrap;
 }
 .approval .file-chip {
@@ -2897,6 +2901,14 @@ select:focus-visible,
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 8px;
+}
+/* 묶음 요소(fieldset)의 기본 테두리와 여백을 지운다. */
+fieldset.filter-chips,
+fieldset.field {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 .filter-chips {
   display: flex;
@@ -3400,7 +3412,8 @@ select:focus-visible,
   align-items: center;
   gap: 10px;
 }
-.remote-password code {
+.remote-password output {
+  font-family: var(--mono);
   flex: 1;
   padding: 10px 14px;
   border-radius: 10px;

@@ -182,7 +182,7 @@ export function Preview({ runId, version }: { runId: string | null; version: num
           </div>
         )}
         {showLog && status && (
-          <pre ref={logRef} className="preview-log" aria-label="미리보기 서버 출력">
+          <pre ref={logRef} className="preview-log" role="log" aria-label="미리보기 서버 출력">
             {status.log || '(아직 출력이 없습니다)'}
           </pre>
         )}

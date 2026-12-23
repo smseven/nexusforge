@@ -303,12 +303,12 @@ try {
   assert.equal(await page.locator('.approval').count(), 0, '멈춘 실행에는 승인 버튼이 없다');
   assert.equal(await page.getByRole('timer').textContent(), await (async () => { await page.waitForTimeout(1200); return page.getByRole('timer').textContent(); })(), '멈춘 실행의 경과 시간은 흐르지 않는다');
   // 하네스 탭은 그 실행을 시작할 때 고정한 하네스와 설정 버전을 보여 준다.
-  await page.locator('nav.tabs button', { hasText: '하네스' }).click();
+  await page.locator('.tabs[role="tablist"] button', { hasText: '하네스' }).click();
   await page.getByText(`설정 버전 ${before.hash}`).waitFor();
   const after = await (await api(`/api/runs/${oldRunId}/config`)).json();
   assert.deepEqual(after, before, '다시 시작한 뒤에도 같은 설정이다');
   await page.screenshot({ path: '.nexus/restart-stopped.png', fullPage: true });
-  await page.locator('nav.tabs button', { hasText: '타임라인' }).click();
+  await page.locator('.tabs[role="tablist"] button', { hasText: '타임라인' }).click();
   // 재개하면 끝내지 못한 단계부터 이어 가고, 승인을 다시 요청한다(건너뛰지 않는다).
   await page.getByRole('button', { name: '재개', exact: true }).click();
   await page.locator('.approval').waitFor({ timeout: 60_000 });

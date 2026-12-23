@@ -191,21 +191,21 @@ export function History({
           {runs !== null && runs.length === 0 && <p className="panel-note">아직 실행한 기록이 없습니다.</p>}
           {runs !== null && runs.length > 0 && (
             <div className="history-tools">
-              <div className="filter-chips" role="group" aria-label="실행 거르기">
+              <fieldset className="filter-chips" aria-label="실행 거르기">
                 {FILTERS.map((f) => (
                   <button type="button" key={f.id} className={`chip${filter === f.id ? ' chip-ok' : ''}`} aria-pressed={filter === f.id} onClick={() => setFilter(f.id)} disabled={f.id === 'uncommitted' && uncommitted === null}>
                     {f.label}
                     {f.id === 'uncommitted' && uncommitted !== null && ` ${Object.keys(uncommitted).length}`}
                   </button>
                 ))}
-              </div>
-              <div className="filter-chips" role="group" aria-label="한꺼번에 정리">
+              </fieldset>
+              <fieldset className="filter-chips" aria-label="한꺼번에 정리">
                 {CLEANUPS.map((c) => (
                   <button type="button" key={c.id} className="btn btn-ghost" disabled={deleting || cleanable(c).length === 0} onClick={() => setCleanup(c)}>
                     {c.label} 정리 {cleanable(c).length}
                   </button>
                 ))}
-              </div>
+              </fieldset>
             </div>
           )}
           {cleanup && (

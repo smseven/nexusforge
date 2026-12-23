@@ -127,7 +127,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
   watchPage(page, errors);
-  const tab = (name) => page.locator('nav.tabs').getByRole('tab', { name });
+  const tab = (name) => page.locator('.tabs[role="tablist"]').getByRole('tab', { name });
   await page.goto('http://127.0.0.1:4779');
 
   // 1) 대화형 개발: 기존 저장소에 함수와 테스트를 추가한다.

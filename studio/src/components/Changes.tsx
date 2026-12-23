@@ -29,7 +29,7 @@ function diffLineClass(line: string): string {
 export function DiffView({ diff, truncated, note = '' }: { diff: string; truncated: boolean; note?: string }) {
   return (
     <>
-      <pre className="file-content diff" aria-label="변경 내용">
+      <pre className="file-content diff" role="document" aria-label="변경 내용">
         {diff.split('\n').map((line, i) => (
           <span key={i} className={diffLineClass(line)}>
             {line}

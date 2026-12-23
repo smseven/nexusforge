@@ -54,13 +54,13 @@ export function ApprovalCard({
       <span>{approval.summary}</span>
       {onReview && <button type="button" className="btn" onClick={onReview}>시안 보기</button>}
       {review && review.files.length > 0 && (
-        <div className="approval-files" aria-label="검토할 산출물">
+        <section className="approval-files" aria-label="검토할 산출물">
           {[...named, ...written].map((f) => (
             <button type="button" key={f.path} className={`file-chip${f.named ? ' is-named' : ''}`} onClick={() => onOpen(f.path)} title={f.named ? '승인 단계가 검토하라고 한 파일입니다. 눌러서 엽니다.' : '앞선 승인 뒤에 에이전트가 쓴 파일입니다. 눌러서 엽니다.'}>
               <span>{f.path}</span>
             </button>
           ))}
-        </div>
+        </section>
       )}
       {rework && (
         <div className="approval-rework">
