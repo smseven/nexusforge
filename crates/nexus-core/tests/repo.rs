@@ -315,12 +315,12 @@ fn foreign_head_refusal_names_a_command_that_unblocks_without_the_workspace_git(
     let err = link.commit(&workspace, "mul 추가", &changes.tree, false).unwrap_err().to_string();
     assert!(!err.contains("git reset"), "작업 폴더에서 git 을 실행하게 하면 안 된다: {err}");
 
-    // 안내의 명령: git --git-dir="<관리 폴더>" update-ref HEAD <되돌릴 커밋> <지금 커밋>
+    // 안내의 명령: git --git-dir="<관리 폴더>" update-ref --no-deref HEAD <되돌릴 커밋> <지금 커밋>
     let command = err.split('`').find(|part| part.starts_with("git --git-dir=")).unwrap_or_else(|| panic!("{err}"));
     let (dir, rest) = command.trim_start_matches("git --git-dir=\"").split_once('"').unwrap();
     assert_eq!(std::fs::canonicalize(dir).unwrap(), std::fs::canonicalize(admin).unwrap());
     let args: Vec<&str> = rest.split_whitespace().collect();
-    assert_eq!(args, ["update-ref", "HEAD", own.as_str(), foreign.as_str()]);
+    assert_eq!(args, ["update-ref", "--no-deref", "HEAD", own.as_str(), foreign.as_str()]);
     let out = Command::new("git").arg(format!("--git-dir={dir}")).args(&args).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
@@ -328,6 +328,57 @@ fn foreign_head_refusal_names_a_command_that_unblocks_without_the_workspace_git(
     let changes = link.changes(&workspace).unwrap();
     let next = link.commit(&workspace, "mul 추가", &changes.tree, false).unwrap().commit;
     assert_eq!(git(&source, &["rev-parse", &format!("{next}^")]), own);
+}
+
+/// 누군가 실행의 작업 폴더에서 브랜치를 바꿔 HEAD 가 브랜치를 가리키면 하네스는 커밋하지 않는다. 안내한 명령은 그
+/// 브랜치를 옮기지 않고 HEAD 만 분리한다(소유자가 만든 브랜치와 그 커밋이 남는다). 결과 브랜치를 가리킬 때도 풀린다.
+#[test]
+fn a_worktree_head_attached_to_a_branch_is_refused_and_the_guidance_keeps_that_branch() {
+    for case in ["owner-branch", "result-branch"] {
+        let (source, _origin, link, workspace) = linked(&format!("attached-{case}"));
+        let own = commit_file(&link, &workspace, "src/sub.mjs", "sub 추가");
+        // 안내의 명령(git --git-dir="<관리 폴더>" update-ref ...)을 그대로 실행한다.
+        let follow = |err: &str| {
+            let command = err.split('`').find(|part| part.starts_with("git --git-dir=")).unwrap_or_else(|| panic!("안내에 명령이 없다: {err}"));
+            let (dir, rest) = command.trim_start_matches("git --git-dir=\"").split_once('"').unwrap();
+            let args: Vec<&str> = rest.split_whitespace().collect();
+            assert!(args.contains(&"--no-deref"), "브랜치를 따라가 옮기면 안 된다: {command}");
+            let out = Command::new("git").arg(format!("--git-dir={dir}")).args(&args).output().unwrap();
+            assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let by_hand = if case == "owner-branch" {
+            git(&workspace, &["switch", "-q", "-c", "owner-wip"]);
+            write(&workspace, "src/owner.mjs", "export const owner = 1;\n");
+            git(&workspace, &["add", "-A"]);
+            git(&workspace, &["commit", "-q", "--no-verify", "-m", "owner secret plan"]);
+            Some(git(&workspace, &["rev-parse", "HEAD"]))
+        } else {
+            git(&workspace, &["switch", "-q", &link.branch]);
+            None
+        };
+        write(&workspace, "src/mul.mjs", "export const mul = 1;\n");
+        let commit = || {
+            let changes = link.changes(&workspace).unwrap();
+            link.commit_as(&workspace, "mul 추가", &changes.tree, false, None, std::slice::from_ref(&own))
+        };
+        let err = commit().unwrap_err().to_string();
+        assert!(err.contains("브랜치를 가리키고") && !err.contains("owner secret plan"), "{case}: {err}");
+        assert_eq!(git(&source, &["rev-parse", &link.branch]), own, "{case}: 결과 브랜치를 옮겼다");
+        follow(&err);
+        if let Some(by_hand) = &by_hand {
+            // HEAD 만 분리됐고 소유자의 브랜치는 그 커밋에 그대로 있다. 이제 그 커밋이 하네스의 것이 아니라서 거절한다.
+            assert_eq!(&git(&source, &["rev-parse", "owner-wip"]), by_hand, "소유자의 브랜치를 옮겼다");
+            let err = commit().unwrap_err().to_string();
+            assert!(err.contains("1개"), "{err}");
+            follow(&err);
+            assert_eq!(&git(&source, &["rev-parse", "owner-wip"]), by_hand, "소유자의 브랜치를 옮겼다");
+        }
+        assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), own, "{case}");
+        let next = commit().unwrap_or_else(|e| panic!("{case}: {e:#}")).commit;
+        assert_eq!(git(&source, &["rev-parse", &link.branch]), next, "{case}");
+        assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), next, "{case}");
+        assert_eq!(git(&source, &["rev-parse", &format!("{next}^")]), own, "{case}");
+    }
 }
 
 #[test]

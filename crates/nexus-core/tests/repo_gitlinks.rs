@@ -788,3 +788,104 @@ fn restore_over_a_link_where_a_folder_of_several_files_was_never_looks_through_i
     assert_eq!(std::fs::read_to_string(outside.join("a.js")).unwrap(), "outside a\n");
     assert_eq!(std::fs::read_to_string(outside.join("b.js")).unwrap(), "outside b\n");
 }
+
+/// `at` 에 `target` 폴더를 가리키는 링크를 만든다. Windows 에서는 디렉터리 연결(junction)을 먼저 쓴다: 권한 없이 만들 수
+/// 있고, Windows 의 git 이 폴더로 보고 그 너머까지 스테이징하는 쪽이라 더 까다로운 경우다.
+fn link_dir(target: &Path, at: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(target).output()?;
+        if out.status.success() {
+            return Ok(());
+        }
+        std::os::windows::fs::symlink_dir(target, at)
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, at)
+}
+
+/// 체크포인트 뒤에 생긴 링크가 작업 폴더 밖을 가리키면, 그 링크가 없던 체크포인트로 되돌려도 링크 너머의 파일은
+/// 지워지지 않는다(Windows 의 git 은 디렉터리 연결을 폴더로 보고 그 너머의 파일까지 스테이징한다).
+#[test]
+fn restore_never_deletes_through_a_link_added_after_the_checkpoint() {
+    let source = source_repo("link-added");
+    let data = temp("link-added-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    let (clean, clean_tree) = save(&run);
+    let outside = temp("link-added-outside");
+    write(&outside, "keep.txt", "outside\n");
+    write(&outside, "deep/more.txt", "outside\n");
+    if let Err(error) = link_dir(&outside, &workspace.join("newdir")) {
+        println!("SKIPPED restore_never_deletes_through_a_link_added_after_the_checkpoint: 링크를 만들 수 없다({error})");
+        return;
+    }
+    write(&workspace, "src/add.mjs", "changed\n");
+    let result = run.restore_checkpoint(clean);
+    assert_eq!(std::fs::read_to_string(outside.join("keep.txt")).unwrap_or_default(), "outside\n", "링크 너머의 파일을 지웠다: {result:?}");
+    assert_eq!(std::fs::read_to_string(outside.join("deep/more.txt")).unwrap_or_default(), "outside\n", "링크 너머의 파일을 지웠다: {result:?}");
+    match result {
+        Ok(()) => assert_eq!(run.checkpoint_hash().unwrap().0, clean_tree),
+        Err(error) => {
+            assert!(error.to_string().contains("newdir"), "{error}");
+            assert_eq!(std::fs::read_to_string(workspace.join("src/add.mjs")).unwrap(), "changed\n", "거절하기 전에 작업 폴더를 바꿨다");
+        }
+    }
+}
+
+/// 원본 저장소의 서브모듈 자리(gitlink)에 폴더 대신 파일이 놓였으면, 어느 체크포인트로 되돌리든 작업 폴더를 바꾸기
+/// 전에 거절한다. 그 파일은 스테이징되지 않아 "되돌리기 전" 체크포인트에 없는데, git 은 지우고 빈 폴더를 만든다.
+#[test]
+fn restore_refuses_when_a_file_sits_where_the_owner_has_a_submodule() {
+    let source = source_repo("gitlink-file");
+    let head = git(&source, &["rev-parse", "HEAD"]);
+    git(&source, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},vendor/lib")]);
+    git(&source, &["commit", "-q", "-m", "submodule"]);
+    let data = temp("gitlink-file-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    let (clean, clean_tree) = save(&run);
+    let _ = std::fs::remove_dir(workspace.join("vendor/lib"));
+    write(&workspace, "vendor/lib", "important work\n");
+    write(&workspace, "src/add.mjs", "changed\n");
+    let error = run.restore_checkpoint(clean).unwrap_err().to_string();
+    assert!(error.contains("vendor/lib"), "{error}");
+    assert_eq!(std::fs::read_to_string(workspace.join("vendor/lib")).unwrap(), "important work\n", "서브모듈 자리의 파일을 지웠다");
+    assert_eq!(std::fs::read_to_string(workspace.join("src/add.mjs")).unwrap(), "changed\n", "거절하기 전에 작업 폴더를 바꿨다");
+
+    // 그 파일을 옮기면 되돌릴 수 있다.
+    std::fs::rename(workspace.join("vendor/lib"), temp("gitlink-file-moved").join("lib")).unwrap();
+    run.restore_checkpoint(clean).unwrap();
+    assert_eq!(std::fs::read_to_string(workspace.join("src/add.mjs")).unwrap(), "export const add = (a, b) => a + b;\n");
+    assert_eq!(run.checkpoint_hash().unwrap().0, clean_tree);
+}
+
+/// 서브모듈의 위 폴더가 작업 폴더 밖을 가리키는 링크가 됐으면, 그 서브모듈이 그대로인 체크포인트로 되돌려도 링크
+/// 너머에 아무것도 만들지 않는다(git 은 비어 있는 서브모듈 자리에 빈 폴더를 만든다).
+#[test]
+fn restore_never_creates_a_submodule_folder_through_a_link() {
+    let source = source_repo("gitlink-link");
+    let head = git(&source, &["rev-parse", "HEAD"]);
+    git(&source, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},p/sub")]);
+    git(&source, &["commit", "-q", "-m", "submodule"]);
+    let data = temp("gitlink-link-data");
+    let run = Run::with_repo("interactive", &data, &source).unwrap();
+    let workspace = run.workspace();
+    let (clean, clean_tree) = save(&run);
+    let outside = temp("gitlink-link-outside");
+    let _ = std::fs::remove_dir_all(workspace.join("p"));
+    if let Err(error) = link_dir(&outside, &workspace.join("p")) {
+        println!("SKIPPED restore_never_creates_a_submodule_folder_through_a_link: 링크를 만들 수 없다({error})");
+        return;
+    }
+    write(&workspace, "src/add.mjs", "changed\n");
+    let result = run.restore_checkpoint(clean);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "링크 너머에 무엇인가 만들었다: {result:?}");
+    match result {
+        Ok(()) => assert_eq!(run.checkpoint_hash().unwrap().0, clean_tree),
+        Err(error) => {
+            assert!(error.to_string().contains("'p'"), "{error}");
+            assert_eq!(std::fs::read_to_string(workspace.join("src/add.mjs")).unwrap(), "changed\n", "거절하기 전에 작업 폴더를 바꿨다");
+        }
+    }
+}

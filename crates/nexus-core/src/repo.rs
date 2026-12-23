@@ -1039,9 +1039,9 @@ impl RepoLink {
         // 작업 폴더를 바꾸기 전에 거절한다.
         if let Some((place, path)) = self.restore_hazard(workspace, &safety, &full, &excluded)? {
             bail!(
-                "되돌릴 체크포인트의 '{path}' 을(를) 쓰려면 지금 작업 폴더의 '{place}' 을(를) 지우거나 덮어써야 합니다. 그것은 '되돌리기 전' 체크포인트에 \
-담기지 않아(작업 폴더 안의 다른 git 저장소, 빌드 캐시, .gitignore 로 무시되는 파일 등) 되살릴 수 없으므로 되돌리지 않았습니다. \
-작업 폴더는 그대로입니다. 그것을 작업 폴더 밖으로 옮기거나 지운 뒤 다시 되돌리세요"
+                "이 체크포인트로 되돌리면 '{path}' 때문에 지금 작업 폴더의 '{place}' 을(를) 지우거나 덮어쓰거나, 그것이 링크면 링크 너머를 바꾸게 됩니다. \
+그것은 '되돌리기 전' 체크포인트로 되살릴 수 없어(작업 폴더 안의 다른 git 저장소, 빌드 캐시, .gitignore 로 무시되는 파일, 서브모듈 자리의 파일, 링크 등) \
+되돌리지 않았습니다. 작업 폴더는 그대로입니다. 그것을 작업 폴더 밖으로 옮기거나 지운 뒤 다시 되돌리세요"
             );
         }
         let mut cmd = self.git(workspace)?;
@@ -1059,85 +1059,115 @@ impl RepoLink {
     /// - 그 자리에 폴더가 있으면(git 이 폴더를 통째로 지운다) 그 아래의 파일·링크가 모두 `safety` 에 있어야 하고,
     ///   `.git` 이 있으면 안 된다(빈 폴더는 세지 않는다). 그 자리에 파일이나 링크가 있으면 그것이 `safety` 에 있어야 한다.
     ///
-    /// `target` 에서 빠지는 경로는 보지 않는다: git 은 `safety` 의 파일을 지우고 빈 폴더만 치운다(무시되는 파일이나
-    /// 저장소가 남은 폴더는 남는다). 링크는 따라가지 않는다. Windows 에서는 대소문자를 가리지 않는다.
+    /// `target` 에서 빠지는 경로는 git 이 `safety` 의 파일을 지우고 빈 폴더만 치운다(무시되는 파일이나 저장소가 남은
+    /// 폴더는 남는다). 그래서 위 폴더 자리가 링크인지만 본다(링크 너머의 파일을 지우지 않게 한다).
+    /// `safety` 의 gitlink 자리(와 그 위 폴더 자리)에 폴더가 아닌 것이 있어도 거절한다(차이에 나오지 않아도 git 이
+    /// 그 자리를 지우고 빈 폴더를 만든다). 링크는 따라가지 않는다. Windows 에서는 대소문자를 가리지 않는다.
     fn restore_hazard(&self, workspace: &Path, safety: &str, target: &str, excluded: &[String]) -> Result<Option<(String, String)>> {
         let fold = |text: &str| if cfg!(windows) { text.to_lowercase() } else { text.to_string() };
         let mut cmd = self.git(workspace)?;
         cmd.args(["diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", "--submodule=short", safety, target]);
         let mut written = Vec::new();
+        let mut removed = Vec::new();
         let mut parts = paths(cmd)?.into_iter();
         while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
             // :<old mode> <new mode> <old oid> <new oid> <status>
             let new_mode = meta.trim_start_matches(':').split(' ').nth(1).unwrap_or_default().to_string();
-            if new_mode != "000000" {
+            if new_mode == "000000" {
+                removed.push(path);
+            } else {
                 written.push((path, new_mode == GITLINK_MODE));
             }
         }
-        if written.is_empty() {
-            return Ok(None);
-        }
+        // `safety` 에 담긴 파일·링크(접은 경로)와 gitlink 자리. gitlink 는 커밋 번호만 담으므로 그 자리의 내용은 담긴 것이 아니다.
         let mut cmd = self.git(workspace)?;
-        cmd.args(["ls-tree", "-r", "-z", "--full-tree", "--name-only", safety]);
-        let held: std::collections::HashSet<String> = paths(cmd)?.iter().map(|path| fold(path)).collect();
+        cmd.args(["ls-tree", "-r", "-z", "--full-tree", safety]);
+        let mut held = std::collections::HashSet::new();
+        let mut gitlinks = Vec::new();
+        for entry in paths(cmd)? {
+            // <mode> <type> <oid>\t<path>
+            let Some((meta, path)) = entry.split_once('\t') else { continue };
+            if meta.starts_with(GITLINK_MODE) {
+                gitlinks.push(path.to_string());
+            } else {
+                held.insert(fold(path));
+            }
+        }
+        // 위 폴더 자리(접은 경로)에 디스크에서 무엇이 있는지. 한 번 본 자리는 다시 보지 않는다.
+        let mut seen: std::collections::HashMap<String, Place> = std::collections::HashMap::new();
+        let mut place_of = |rel: &str| -> Result<Place> {
+            let key = fold(rel);
+            if let Some(known) = seen.get(&key) {
+                return Ok(*known);
+            }
+            let place = match on_disk(workspace, rel)? {
+                Some(meta) if meta.is_dir() => Place::Folder,
+                Some(_) => Place::Other,
+                None => Place::Missing,
+            };
+            seen.insert(key, place);
+            Ok(place)
+        };
+        // gitlink 자리에 폴더가 아닌 것(파일, 링크)이 있으면 git 이 지우고 빈 폴더를 만든다. 자리가 비어 있으면 빈 폴더를
+        // 만든다. `safety` 와 `target` 이 같아 차이에 나오지 않아도 그렇다. 그 파일은 `safety` 에 없고(gitlink 자리는
+        // 스테이징하지 않는다), 위 폴더 자리가 링크면 링크 너머에 폴더가 생긴다. 둘 다 거절한다.
+        'gitlinks: for path in gitlinks {
+            let segments: Vec<&str> = path.split('/').collect();
+            for depth in 1..segments.len() {
+                let ancestor = segments[..depth].join("/");
+                match place_of(&ancestor)? {
+                    Place::Folder => {}
+                    Place::Other => return Ok(Some((ancestor, path))),
+                    Place::Missing => continue 'gitlinks,
+                }
+            }
+            if on_disk(workspace, &path)?.is_some_and(|meta| !meta.is_dir()) {
+                return Ok(Some((path.clone(), path)));
+            }
+        }
+        // 지워질 경로: git 은 `safety` 의 파일만 지운다. 다만 위 폴더 자리가 링크면(Windows 의 git 은 디렉터리 연결을
+        // 폴더로 보고 그 너머를 스테이징한다) 링크 너머의 파일을 지우게 되므로 거절한다.
+        for path in removed {
+            let segments: Vec<&str> = path.split('/').collect();
+            for depth in 1..segments.len() {
+                let ancestor = segments[..depth].join("/");
+                match place_of(&ancestor)? {
+                    Place::Folder => {}
+                    Place::Other => return Ok(Some((ancestor, path))),
+                    Place::Missing => break,
+                }
+            }
+        }
         let places: Vec<(String, String)> = excluded.iter().map(|place| (fold(place), place.clone())).collect();
         let under = |inner: &str, outer: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'));
-        // 이미 본 위 폴더 자리마다 그 아래를 디스크에서 볼 수 있는지(폴더면 true). 파일·링크·없는 자리는 false 로 남겨,
-        // 같은 자리 아래의 다음 경로도 그 자리를 거쳐 읽지 않게 한다.
-        let mut ancestors: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-        for (path, gitlink) in written {
+        'written: for (path, gitlink) in written {
             let folded = fold(&path);
             if let Some((_, place)) = places.iter().find(|(place, _)| folded == *place || under(&folded, place)) {
                 return Ok(Some((place.clone(), path)));
             }
             let segments: Vec<&str> = path.split('/').collect();
-            let mut reachable = true;
             for depth in 1..segments.len() {
                 let ancestor = segments[..depth].join("/");
-                let key = fold(&ancestor);
-                if let Some(&open) = ancestors.get(&key) {
-                    if !open {
-                        reachable = false;
-                        break;
-                    }
-                    continue;
-                }
-                match std::fs::symlink_metadata(workspace.join(&ancestor)) {
-                    Ok(meta) if meta.is_dir() => {
-                        ancestors.insert(key, true);
-                    }
-                    // 파일이나 링크: git 이 지우고 폴더를 만든다. 그 아래는 디스크에서 보지 않는다(링크를 따라가지 않는다).
-                    Ok(_) if held.contains(&key) => {
-                        ancestors.insert(key, false);
-                        reachable = false;
-                        break;
-                    }
-                    Ok(_) => return Ok(Some((ancestor, path))),
-                    // 없으면 git 이 새로 만든다. 그 밖의 오류는 그 자리에 무엇이 있는지 모르는 것이라 거절한다.
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        ancestors.insert(key, false);
-                        reachable = false;
-                        break;
-                    }
-                    Err(e) => return Err(e).with_context(|| format!("'{ancestor}' 을(를) 읽지 못해 되돌리지 않았습니다. 작업 폴더는 그대로입니다")),
+                match place_of(&ancestor)? {
+                    Place::Folder => {}
+                    // 파일이나 링크: git 이 지우고 폴더를 만든다. 그것이 `safety` 에 있어야 한다.
+                    // 그 아래는 디스크에서 보지 않는다(링크를 따라가지 않는다).
+                    Place::Other if held.contains(&fold(&ancestor)) => continue 'written,
+                    Place::Other => return Ok(Some((ancestor, path))),
+                    Place::Missing => continue 'written,
                 }
             }
-            if !reachable {
-                continue;
-            }
-            match std::fs::symlink_metadata(workspace.join(&path)) {
+            match on_disk(workspace, &path)? {
                 // gitlink 자리의 폴더는 git 이 그대로 둔다.
-                Ok(meta) if meta.is_dir() => {
+                Some(meta) if meta.is_dir() => {
                     if !gitlink {
                         if let Some(found) = unheld_below(workspace, &path, &held, &fold)? {
                             return Ok(Some((found, path)));
                         }
                     }
                 }
-                Ok(_) if !held.contains(&folded) => return Ok(Some((path.clone(), path))),
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("'{path}' 을(를) 읽지 못해 되돌리지 않았습니다. 작업 폴더는 그대로입니다")),
+                Some(_) if !held.contains(&folded) => return Ok(Some((path.clone(), path))),
+                _ => {}
             }
         }
         Ok(None)
@@ -1222,6 +1252,7 @@ impl RepoLink {
         }
         // HEAD 를 한 번만 고정해 읽고, 사슬 검사·시크릿 검사·트리 비교·커밋 생성에 같은 커밋(`before`)을 쓴다.
         let before = self.head(workspace)?;
+        self.refuse_attached_head(workspace, &before)?;
         let own = self.own_commits(recorded);
         self.refuse_foreign_head(workspace, &before, &own)?;
         self.refuse_new_gitlinks(workspace, &before, &tree)?;
@@ -1358,6 +1389,23 @@ impl RepoLink {
         Ok(self.base.clone())
     }
 
+    /// 작업 폴더의 HEAD 가 브랜치를 가리키면(누군가 작업 폴더에서 브랜치를 바꿨다) 거절한다. 하네스는 분리된 HEAD 에서만
+    /// 커밋한다: HEAD 를 옮기면 그 브랜치가 함께 옮겨지고, 결과 브랜치를 가리키면 브랜치를 먼저 옮긴 뒤의 HEAD 갱신이
+    /// 언제나 실패한다. 안내한 명령은 브랜치는 그대로 두고 HEAD 만 지금 커밋에 분리해 둔다.
+    fn refuse_attached_head(&self, workspace: &Path, before: &str) -> Result<()> {
+        let mut cmd = self.git(workspace)?;
+        cmd.args(["symbolic-ref", "-q", "HEAD"]);
+        if succeeds(cmd) {
+            let admin = self.admin(workspace)?.to_string_lossy().replace('\\', "/");
+            bail!(
+                "작업 폴더의 HEAD 가 브랜치를 가리키고 있어 커밋하지 않았습니다(하네스는 브랜치를 옮기지 않고, 분리된 HEAD 에서만 커밋합니다). \
+이 PC 의 운영자가 `git --git-dir=\"{admin}\" update-ref --no-deref HEAD {before}` 를 실행하면 그 브랜치와 작업 폴더의 내용은 그대로 두고 HEAD 만 분리됩니다. \
+작업 폴더의 .git 은 에이전트가 바꿀 수 있으므로 작업 폴더 안에서 git 을 실행하지 마세요. 그 뒤에 변경 내용을 다시 확인하고 커밋하세요"
+            );
+        }
+        Ok(())
+    }
+
     /// 작업 폴더의 HEAD 까지의 사슬(`base..before`)에 하네스가 만들지 않은 커밋이 있으면 거절한다.
     fn refuse_foreign_head(&self, workspace: &Path, before: &str, own: &[String]) -> Result<()> {
         let mut cmd = self.git(workspace)?;
@@ -1367,11 +1415,12 @@ impl RepoLink {
             let target = self.last_own(|| self.git(workspace), before, own)?;
             // 작업 폴더의 `.git` 은 에이전트가 바꿀 수 있으므로 그것을 따라가는 명령(작업 폴더에서의 `git reset`)을 알려 주지 않는다.
             // 고정한 관리 폴더를 `--git-dir` 로 주고 HEAD 만 옮긴다(지금 HEAD 가 `before` 일 때만). 작업 폴더의 파일은 읽지 않는다.
+            // `--no-deref`: HEAD 가 브랜치를 가리키더라도 그 브랜치를 따라가 옮기지 않는다.
             let admin = self.admin(workspace)?.to_string_lossy().replace('\\', "/");
             bail!(
                 "작업 폴더의 커밋(HEAD)에 하네스가 이 실행에서 만들지 않은 커밋이 {foreign}개 있어 커밋하지 않았습니다(그 위에 쌓거나 결과 브랜치로 옮기지 않습니다). \
-이 PC 의 운영자가 `git --git-dir=\"{admin}\" update-ref HEAD {target} {before}` 를 실행하면 그 커밋의 내용은 커밋하지 않은 변경으로 남습니다. \
-작업 폴더의 .git 은 에이전트가 바꿀 수 있으므로 작업 폴더 안에서 git 을 실행하지 마세요. 변경 내용을 다시 확인한 뒤 커밋하세요"
+이 PC 의 운영자가 `git --git-dir=\"{admin}\" update-ref --no-deref HEAD {target} {before}` 를 실행하면 그 커밋의 내용은 커밋하지 않은 변경으로 남습니다. \
+그 커밋 자체는 어느 브랜치에도 남지 않으니, 남겨야 하면 먼저 원본 저장소에서 브랜치로 만들어 두세요. 작업 폴더의 .git 은 에이전트가 바꿀 수 있으므로 작업 폴더 안에서 git 을 실행하지 마세요. 변경 내용을 다시 확인한 뒤 커밋하세요"
             );
         }
         Ok(())
@@ -1579,6 +1628,25 @@ fn find_cache_dirs(workspace: &Path, rel: &str, found: &mut Vec<String>) -> Resu
         }
     }
     Ok(())
+}
+
+/// 작업 폴더의 한 자리에 디스크에서 있는 것(링크는 따라가지 않는다)
+#[derive(Clone, Copy)]
+enum Place {
+    /// 진짜 폴더
+    Folder,
+    /// 파일이나 링크(디렉터리 연결 포함)
+    Other,
+    Missing,
+}
+
+/// 작업 폴더의 `rel` 자리에 있는 것(링크는 따라가지 않는다). 없으면 `None`. 있는지 확인하지 못하면 거절한다.
+fn on_disk(workspace: &Path, rel: &str) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(workspace.join(rel)) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(anyhow!("작업 폴더의 '{rel}' 을(를) 확인하지 못해 되돌리지 않았습니다. 작업 폴더는 그대로입니다: {e}")),
+    }
 }
 
 /// 폴더 `rel`(작업 폴더 기준) 아래에서 `held`(접은 경로들)에 없는 첫 파일·링크, 또는 `.git` 의 경로. 없으면 `None`.

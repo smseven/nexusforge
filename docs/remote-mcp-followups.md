@@ -10,6 +10,10 @@
   2026-12-18 검증: `cargo test --workspace` 433개 통과, clippy, Studio 빌드, `verify-repo`·`verify-remote`·`verify-roadmap`·`verify-studio`
   통과(Windows, Docker).
 
+- 2026-12-23 에 그 수정을 따로 리뷰해 실제 git 으로 재현한 것을 더 막았다: 되돌리기가 서브모듈 자리에 놓인 파일을 지우는 것,
+  Windows 에서 디렉터리 연결(junction) 너머의 파일을 지우거나 그 너머에 폴더를 만드는 것, 작업 폴더의 HEAD 가 브랜치를
+  가리킬 때 커밋이 풀리지 않는 거절로 도는 것, 안내한 `update-ref` 가 소유자의 브랜치를 따라가 옮길 수 있는 것(`--no-deref`).
+
 ## 켜기 전에 사람이 확인할 것
 
 - [ ] 실제 공개 HTTPS 주소에서 Claude, Codex 등 쓸 클라이언트의 커스텀 커넥터로 연결한다. 로컬 주소에서만 시험했다.
@@ -30,6 +34,9 @@
 - [ ] Studio 에서 "VS Code 로 열기"를 눌러 안내와 경고, 확인 뒤 실제로 열리는지 사람이 본다. 여는 부분은 자동 테스트가 없다.
 - **저장소를 연결하지 않은 실행의 되돌리기가 중간에 실패할 수 있다.** 파일 자리를 폴더가 차지하고 있으면 지운 뒤 복사하다가 멈춘다
   (`checkpoint.rs` 의 `restore`). 오류로 알린다. 코드를 읽고 찾았다.
+- **링크를 다루는 되돌리기 시험 일부는 권한이 없으면 건너뛴다.** 심볼릭 링크만 쓰는 시험
+  (`restore_over_a_link_where_a_folder_of_several_files_was_never_looks_through_it`)은 이 PC 에서 `SKIPPED` 였다.
+  디렉터리 연결을 쓰는 시험(`restore_never_deletes_through_a_link_added_after_the_checkpoint` 등)은 권한 없이 돈다.
 - **커밋 직후 기록 전에 서버가 죽으면** 그 실행의 올리기는 소유자가 결과 브랜치를 정리할 때까지 거절된다. 잘못 올라가지는 않는다.
 
 ## 2순위: 불편한 것
