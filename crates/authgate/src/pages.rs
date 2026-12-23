@@ -30,6 +30,7 @@ use crate::accounts::{AccountView, ChangeError, HashSlot, LoginError, TotpSetup,
 use crate::http::{blocking, Gate};
 use crate::oauth::{AuthRequest, Checked, OAuth};
 use crate::secret::{random_token, same};
+use crate::texts::{fill, fill_html, Texts};
 use crate::session::{
     current, established, load_account, login_cookie, usable, with_cookie, with_login_cookie,
     Entry, Established, Stage,
@@ -143,9 +144,10 @@ impl Gate {
     fn shell(&self, title: &str, head_html: &str, body_html: &str) -> Response {
         let app = escape(&self.config().app_name);
         let title = escape(title);
+        let lang = escape(&self.config().texts.lang);
         let html = format!(
             r#"<!DOCTYPE html>
-<html lang="ko">
+<html lang="{lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -284,29 +286,29 @@ fn message(gate: &Gate, status: StatusCode, title: &str, text: &str) -> Response
 }
 
 fn forbidden(gate: &Gate) -> Response {
-    let text = "보안 확인에 실패했습니다. 페이지를 새로 열고 다시 시도하세요.";
-    message(gate, StatusCode::FORBIDDEN, "요청을 받을 수 없습니다", text)
+    let texts = &gate.config().texts;
+    message(gate, StatusCode::FORBIDDEN, &texts.forbidden_title, &texts.forbidden_text)
 }
 
 fn bad_request(gate: &Gate) -> Response {
-    let text = "요청을 읽지 못했습니다. 페이지를 새로 열고 다시 시도하세요.";
-    message(gate, StatusCode::BAD_REQUEST, "잘못된 요청", text)
+    let texts = &gate.config().texts;
+    message(gate, StatusCode::BAD_REQUEST, &texts.bad_request_title, &texts.bad_request_text)
 }
 
 fn busy(gate: &Gate) -> Response {
-    let text = "요청을 처리하지 못했습니다. 잠시 뒤 다시 시도하세요.";
-    message(gate, StatusCode::INTERNAL_SERVER_ERROR, "오류", text)
+    let texts = &gate.config().texts;
+    message(gate, StatusCode::INTERNAL_SERVER_ERROR, &texts.error_title, &texts.error_text)
 }
 
 /// 비밀번호를 확인할 자리가 나지 않았다(동시에 확인하는 수의 한도). 기다리지 않고 503 으로 끝낸다.
 fn hashing_busy(gate: &Gate) -> Response {
-    let text = "지금은 로그인 요청이 많아 처리하지 못했습니다. 잠시 뒤 다시 시도하세요.";
-    message(gate, StatusCode::SERVICE_UNAVAILABLE, "잠시 기다리세요", text)
+    let texts = &gate.config().texts;
+    message(gate, StatusCode::SERVICE_UNAVAILABLE, &texts.wait_title, &texts.hashing_busy_text)
 }
 
 fn too_many(gate: &Gate) -> Response {
-    let text = "로그인 시도가 너무 많습니다. 1분 뒤 다시 시도하세요.";
-    message(gate, StatusCode::TOO_MANY_REQUESTS, "잠시 기다리세요", text)
+    let texts = &gate.config().texts;
+    message(gate, StatusCode::TOO_MANY_REQUESTS, &texts.wait_title, &texts.too_many_text)
 }
 
 fn hidden(name: &str, value: &str) -> String {
@@ -317,27 +319,26 @@ fn error_html(text: Option<&str>) -> String {
     text.map(|t| format!(r#"<p class="error">{}</p>"#, escape(t)) + "\n").unwrap_or_default()
 }
 
-fn logout_form(csrf: &str) -> String {
+fn logout_form(texts: &Texts, csrf: &str) -> String {
     format!(
-        r#"<form method="post" action="/logout">{}<button type="submit" class="secondary">로그아웃</button></form>"#,
-        hidden("csrf", csrf)
+        r#"<form method="post" action="/logout">{}<button type="submit" class="secondary">{}</button></form>"#,
+        hidden("csrf", csrf),
+        escape(&texts.logout)
     )
 }
 
-fn locked_message(until: u64, now: u64) -> String {
+fn locked_message(texts: &Texts, until: u64, now: u64) -> String {
     let minutes = until.saturating_sub(now).div_ceil(60).max(1);
     let (hour, minute) = (until % 86_400 / 3600, until % 3600 / 60);
-    format!(
-        "로그인 시도가 많아 계정이 잠겼습니다. 약 {minutes}분 뒤(UTC {hour:02}:{minute:02})에 다시 시도하세요."
-    )
+    fill(&texts.locked, &[("minutes", &minutes.to_string()), ("time", &format!("{hour:02}:{minute:02}"))])
 }
 
 /// 로그인 실패 글. 아이디가 있는지, 비활성인지는 드러내지 않는다.
-fn login_failure(error: LoginError, now: u64) -> String {
+fn login_failure(texts: &Texts, error: LoginError, now: u64) -> String {
     match error {
-        LoginError::Locked { until, .. } => locked_message(until, now),
-        LoginError::Invalid | LoginError::Disabled => "아이디나 비밀번호가 맞지 않습니다.".into(),
-        LoginError::Busy => "지금은 로그인 요청이 많아 처리하지 못했습니다. 잠시 뒤 다시 시도하세요.".into(),
+        LoginError::Locked { until, .. } => locked_message(texts, until, now),
+        LoginError::Invalid | LoginError::Disabled => texts.login_invalid.clone(),
+        LoginError::Busy => texts.hashing_busy_text.clone(),
     }
 }
 
@@ -370,19 +371,23 @@ async fn audit_signed_in(gate: &Gate, account_id: &str, addr: &str) {
 // ---------------------------------------------------------------- 로그인
 
 fn login_form(gate: &Gate, csrf: &str, next: &str, id: &str, error: Option<&str>) -> Response {
+    let texts = &gate.config().texts;
     let body = format!(
         r#"{error}<form method="post" action="/login">
 {csrf}{next}
-<label>아이디<input name="id" value="{id}" autocomplete="username" required autofocus></label>
-<label>비밀번호<input type="password" name="password" autocomplete="current-password" required></label>
-<button type="submit">다음</button>
+<label>{label_id}<input name="id" value="{id}" autocomplete="username" required autofocus></label>
+<label>{label_password}<input type="password" name="password" autocomplete="current-password" required></label>
+<button type="submit">{submit}</button>
 </form>"#,
         error = error_html(error),
         csrf = hidden("csrf", csrf),
         next = hidden("next", next),
         id = escape(id),
+        label_id = escape(&texts.label_id),
+        label_password = escape(&texts.label_password),
+        submit = escape(&texts.next),
     );
-    gate.page("로그인", &body)
+    gate.page(&texts.login_title, &body)
 }
 
 /// 새 로그인 쿠키를 심고 그 쿠키에 묶인 CSRF 토큰으로 그린 로그인 폼. 서버에는 아무것도 두지 않는다.
@@ -418,8 +423,7 @@ async fn login_post(State(gate): State<Gate>, request: Request) -> Response {
     // 키가 바뀌었으면 새 쿠키로 폼을 다시 그린다(비밀번호 확인도, 실패 횟수도 없다).
     let csrf = login_cookie(&gate, &headers).map(|c| gate.sessions().login_csrf(&c));
     let Some(csrf) = csrf.filter(|c| same(c, field(&form, "csrf"))) else {
-        let text = "로그인 화면이 오래되었습니다. 다시 로그인하세요.";
-        return fresh_login_form(&gate, &next, Some(text));
+        return fresh_login_form(&gate, &next, Some(&gate.config().texts.login_stale));
     };
     let id = field(&form, "id").trim().to_string();
     let password = field(&form, "password").to_string();
@@ -464,7 +468,7 @@ async fn login_post(State(gate): State<Gate>, request: Request) -> Response {
     let (stage, fresh) = match result {
         Ok(started) => started,
         Err(error) => {
-            let text = login_failure(error, gate.clock().now());
+            let text = login_failure(&gate.config().texts, error, gate.clock().now());
             return login_form(&gate, &csrf, &next, &id, Some(&text));
         }
     };
@@ -474,20 +478,24 @@ async fn login_post(State(gate): State<Gate>, request: Request) -> Response {
 }
 
 fn totp_form(gate: &Gate, csrf: &str, next: &str, error: Option<&str>) -> Response {
+    let texts = &gate.config().texts;
     let body = format!(
-        r#"{error}<p>OTP 앱에 나온 6자리 코드를 적으세요.</p>
+        r#"{error}<p>{prompt}</p>
 <form method="post" action="/login/totp">
 {csrf}{next}
-<label>코드<input name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>
-<button type="submit">로그인</button>
+<label>{label_code}<input name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus></label>
+<button type="submit">{submit}</button>
 </form>
 {logout}"#,
         error = error_html(error),
         csrf = hidden("csrf", csrf),
         next = hidden("next", next),
-        logout = logout_form(csrf),
+        logout = logout_form(texts, csrf),
+        prompt = escape(&texts.totp_prompt),
+        label_code = escape(&texts.label_code),
+        submit = escape(&texts.sign_in),
     );
-    gate.page("OTP 코드", &body)
+    gate.page(&texts.totp_title, &body)
 }
 
 async fn totp_get(State(gate): State<Gate>, uri: Uri, headers: HeaderMap) -> Response {
@@ -533,9 +541,9 @@ async fn totp_post(State(gate): State<Gate>, request: Request) -> Response {
     };
     if let Err(error) = result {
         let text = match error {
-            LoginError::Locked { until, .. } => locked_message(until, gate.clock().now()),
-            LoginError::Invalid | LoginError::Disabled => "코드가 맞지 않습니다.".to_string(),
-            LoginError::Busy => "잠시 뒤 다시 시도하세요.".to_string(),
+            LoginError::Locked { until, .. } => locked_message(&gate.config().texts, until, gate.clock().now()),
+            LoginError::Invalid | LoginError::Disabled => gate.config().texts.totp_invalid.clone(),
+            LoginError::Busy => gate.config().texts.try_later.clone(),
         };
         return totp_form(&gate, &entry.csrf, &next, Some(&text));
     }
@@ -554,43 +562,55 @@ async fn totp_post(State(gate): State<Gate>, request: Request) -> Response {
 
 // ---------------------------------------------------------------- 계정
 
-fn password_form(csrf: &str, next: &str, with_current: bool) -> String {
+fn password_form(texts: &Texts, csrf: &str, next: &str, with_current: bool) -> String {
     let current = if with_current {
-        r#"<label>지금 비밀번호<input type="password" name="current_password" autocomplete="current-password" required></label>
-"#
+        format!(
+            "<label>{}<input type=\"password\" name=\"current_password\" autocomplete=\"current-password\" required></label>\n",
+            escape(&texts.label_current_password)
+        )
     } else {
-        ""
+        String::new()
     };
     format!(
-        r#"<h2>비밀번호 바꾸기</h2>
+        r#"<h2>{heading}</h2>
 <form method="post" action="/account">
 {csrf}{next}
-{current}<label>새 비밀번호({MIN_PASSWORD_CHARS}자 이상)<input type="password" name="new_password" autocomplete="new-password" minlength="{MIN_PASSWORD_CHARS}" required></label>
-<label>새 비밀번호 확인<input type="password" name="confirm_password" autocomplete="new-password" minlength="{MIN_PASSWORD_CHARS}" required></label>
-<button type="submit">비밀번호 바꾸기</button>
+{current}<label>{label_new}<input type="password" name="new_password" autocomplete="new-password" minlength="{MIN_PASSWORD_CHARS}" required></label>
+<label>{label_confirm}<input type="password" name="confirm_password" autocomplete="new-password" minlength="{MIN_PASSWORD_CHARS}" required></label>
+<button type="submit">{submit}</button>
 </form>
 "#,
         csrf = hidden("csrf", csrf),
         next = hidden("next", next),
+        heading = escape(&texts.password_heading),
+        label_new = escape(&fill(&texts.label_new_password, &[("min", &MIN_PASSWORD_CHARS.to_string())])),
+        label_confirm = escape(&texts.label_confirm_password),
+        submit = escape(&texts.change_password),
     )
 }
 
-fn enroll_form(csrf: &str, next: &str, totp: &TotpSetup) -> String {
+fn enroll_form(texts: &Texts, csrf: &str, next: &str, totp: &TotpSetup) -> String {
     format!(
-        r#"<h2>OTP 등록</h2>
-<p>OTP 앱에 아래 비밀키를 직접 넣거나 주소를 여세요. 그다음 앱에 나온 6자리 코드를 적습니다.</p>
-<p>비밀키: <code>{secret}</code></p>
-<p>주소: <code>{uri}</code></p>
+        r#"<h2>{heading}</h2>
+<p>{prompt}</p>
+<p>{label_secret}: <code>{secret}</code></p>
+<p>{label_uri}: <code>{uri}</code></p>
 <form method="post" action="/account">
 {csrf}{next}
-<label>코드<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
-<button type="submit">등록</button>
+<label>{label_code}<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+<button type="submit">{submit}</button>
 </form>
 "#,
         secret = escape(&totp.secret),
         uri = escape(&totp.uri),
         csrf = hidden("csrf", csrf),
         next = hidden("next", next),
+        heading = escape(&texts.enroll_heading),
+        prompt = escape(&texts.enroll_prompt),
+        label_secret = escape(&texts.label_secret),
+        label_uri = escape(&texts.label_uri),
+        label_code = escape(&texts.label_code),
+        submit = escape(&texts.enroll),
     )
 }
 
@@ -604,25 +624,27 @@ async fn account_page(
     error: Option<&str>,
 ) -> Response {
     let csrf = &entry.csrf;
+    let texts = &gate.config().texts;
     let setup = entry.stage == Stage::Setup;
     let mut body = error_html(error);
     if setup {
-        body.push_str(&format!(
-            "<p>{}({}) 님, 처음 쓰기 전에 설정을 마치세요.</p>\n",
-            escape(&account.name),
-            escape(&account.id)
-        ));
+        let greeting = fill(&texts.setup_greeting, &[("name", &account.name), ("id", &account.id)]);
+        body.push_str(&format!("<p>{}</p>\n", escape(&greeting)));
     } else {
         body.push_str(&format!(
-            "<dl><dt>이름</dt><dd>{}</dd><dt>아이디</dt><dd>{}</dd><dt>이메일</dt><dd>{}</dd><dt>역할</dt><dd>{}</dd></dl>\n",
+            "<dl><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>\n",
+            escape(&texts.label_name),
             escape(&account.name),
+            escape(&texts.label_id),
             escape(&account.id),
+            escape(&texts.label_email),
             escape(&account.email),
+            escape(&texts.label_role),
             escape(&account.role)
         ));
     }
     if setup && account.must_change_password {
-        body.push_str(&password_form(csrf, next, false));
+        body.push_str(&password_form(texts, csrf, next, false));
     } else if !account.has_totp {
         let totp = match &entry.totp {
             Some(totp) => totp.clone(),
@@ -636,15 +658,13 @@ async fn account_page(
                 totp
             }
         };
-        body.push_str(&enroll_form(csrf, next, &totp));
+        body.push_str(&enroll_form(texts, csrf, next, &totp));
     } else {
-        body.push_str(&password_form(csrf, next, true));
-        body.push_str(
-            "<h2>OTP</h2>\n<p>OTP 가 등록되어 있습니다. 다른 기기로 옮기려면 관리자에게 OTP 초기화를 요청하세요.</p>\n",
-        );
+        body.push_str(&password_form(texts, csrf, next, true));
+        body.push_str(&format!("<h2>{}</h2>\n<p>{}</p>\n", escape(&texts.totp_heading), escape(&texts.totp_enrolled)));
     }
-    body.push_str(&logout_form(csrf));
-    gate.page(if setup { "처음 설정" } else { "내 계정" }, &body)
+    body.push_str(&logout_form(texts, csrf));
+    gate.page(if setup { &texts.setup_title } else { &texts.account_title }, &body)
 }
 
 async fn account_get(State(gate): State<Gate>, uri: Uri, headers: HeaderMap) -> Response {
@@ -714,13 +734,13 @@ async fn change_password(
 ) -> Result<(), Refused> {
     let new = field(form, "new_password").to_string();
     if new != field(form, "confirm_password") {
-        return Err(Refused::Retry("새 비밀번호 두 칸이 같지 않습니다.".into()));
+        return Err(Refused::Retry(gate.config().texts.password_mismatch.clone()));
     }
     let need_current = !(entry.stage == Stage::Setup && account.must_change_password);
     let current = need_current.then(|| field(form, "current_password").to_string());
     // 지금 비밀번호 확인과 새 비밀번호 해시를 한 자리에서 차례로 한다.
     let Some(slot) = HashSlot::acquire().await else {
-        return Err(Refused::Retry("지금은 요청이 많아 처리하지 못했습니다. 잠시 뒤 다시 시도하세요.".into()));
+        return Err(Refused::Retry(gate.config().texts.request_busy.clone()));
     };
     let accounts = gate.accounts().clone();
     let id = account.id.clone();
@@ -728,6 +748,8 @@ async fn change_password(
     let oauth = gate.oauth().clone();
     let from = addr.to_string();
     let held = gate.clone();
+    // 글은 블로킹 스레드로 넘길 수 있게 복사해 둔다.
+    let texts = gate.config().texts.clone();
     let session = value.to_string();
     let result = blocking(move || {
         let change = accounts.prepare_password_change(&slot, &id, current.as_deref(), &new);
@@ -740,23 +762,23 @@ async fn change_password(
                     oauth.audit("login_locked", Some(&id), None, Some(&from), Some("password"));
                 }
                 return Err(Refused::Retry(match error {
-                    LoginError::Locked { until, .. } => locked_message(until, now),
-                    _ => "지금 비밀번호가 맞지 않습니다.".to_string(),
+                    LoginError::Locked { until, .. } => locked_message(&texts, until, now),
+                    _ => texts.current_password_wrong.clone(),
                 }));
             }
             Err(ChangeError::Stale) => return Err(Refused::Relogin),
             Err(ChangeError::TooShort | ChangeError::Failed) => {
-                return Err(Refused::Retry(format!("비밀번호를 바꾸지 못했습니다. {MIN_PASSWORD_CHARS}자 이상으로 정하세요.")))
+                return Err(Refused::Retry(fill(&texts.password_too_short, &[("min", &MIN_PASSWORD_CHARS.to_string())])))
             }
         };
         // 이 세션이 남았으면 같은 계정 잠금 안에서 다른 세션을 지우고 저장한다(옛 비밀번호로 들어온 세션이 뒤이어 덮어쓰지 못한다).
         accounts.commit_password_change(change, || claim_session(&held, &session, &id)).map_err(|error| match error {
             ChangeError::Stale => Refused::Relogin,
-            _ => Refused::Retry("비밀번호를 바꾸지 못했습니다. 잠시 뒤 다시 시도하세요.".to_string()),
+            _ => Refused::Retry(texts.password_failed.clone()),
         })
     })
     .await;
-    result.unwrap_or_else(|| Err(Refused::Retry("잠시 뒤 다시 시도하세요.".into())))?;
+    result.unwrap_or_else(|| Err(Refused::Retry(gate.config().texts.try_later.clone())))?;
     Ok(())
 }
 
@@ -775,7 +797,7 @@ async fn enroll(
     code: &str,
 ) -> Result<(), Refused> {
     let Some(totp) = entry.totp.clone() else {
-        return Err(Refused::Retry("등록할 비밀키가 없습니다. 아래 새 비밀키로 다시 등록하세요.".into()));
+        return Err(Refused::Retry(gate.config().texts.enroll_no_secret.clone()));
     };
     let accounts = gate.accounts().clone();
     let id = account.id.clone();
@@ -791,7 +813,7 @@ async fn enroll(
         if !gate.sessions().holds(value, &account.id, gate.clock().now()) {
             return Err(Refused::Relogin);
         }
-        return Err(Refused::Retry("코드가 맞지 않습니다. 앱에 지금 나온 코드를 적으세요.".into()));
+        return Err(Refused::Retry(gate.config().texts.enroll_code_wrong.clone()));
     }
     gate.sessions().set_totp(value, None);
     Ok(())
@@ -843,7 +865,7 @@ async fn examine(
 ) -> Result<(AuthRequest, Checked), Response> {
     let value = |name: &str| params.get(name).filter(|v| !v.is_empty()).cloned();
     let (Some(client_id), Some(redirect_uri)) = (value("client_id"), value("redirect_uri")) else {
-        return Err(refuse(gate, "client_id 와 redirect_uri 가 필요합니다."));
+        return Err(refuse(gate, &gate.config().texts.authorize_missing));
     };
     let ledger = gate.accounts().ledger();
     let (id, uri) = (client_id.clone(), redirect_uri.clone());
@@ -856,10 +878,7 @@ async fn examine(
     match known {
         Some(true) => {}
         Some(false) => {
-            return Err(refuse(
-                gate,
-                "등록되지 않은 클라이언트이거나 redirect 주소가 등록된 것과 다릅니다.",
-            ))
+            return Err(refuse(gate, &gate.config().texts.authorize_unknown_client))
         }
         None => return Err(busy(gate)),
     }
@@ -898,7 +917,7 @@ async fn examine(
 
 /// 클라이언트에 돌려보낼 수 없는 인가 오류.
 fn refuse(gate: &Gate, text: &str) -> Response {
-    message(gate, StatusCode::BAD_REQUEST, "잘못된 인가 요청", text)
+    message(gate, StatusCode::BAD_REQUEST, &gate.config().texts.authorize_bad_title, text)
 }
 
 /// 클라이언트의 redirect 주소로 돌려보낸다. `state` 는 받은 그대로 붙인다.
@@ -922,10 +941,12 @@ fn back(gate: &Gate, req: &AuthRequest, pairs: &[(&str, &str)], via_form: bool) 
 
 /// 스크립트 없이 `<meta http-equiv="refresh">` 와 링크로 넘어가는 페이지.
 fn leave(gate: &Gate, url: &str) -> Response {
+    let texts = &gate.config().texts;
     let url = escape(url);
     let head = format!("<meta http-equiv=\"refresh\" content=\"0;url={url}\">\n");
-    let body = format!("<p>앱으로 돌아갑니다. 넘어가지 않으면 <a href=\"{url}\">여기</a>를 누르세요.</p>");
-    gate.shell("앱으로 돌아가기", &head, &body)
+    let link = format!("<a href=\"{url}\">{}</a>", escape(&texts.leave_link));
+    let body = format!("<p>{}</p>", fill_html(&texts.leave_text, &[("link", &link)]));
+    gate.shell(&texts.leave_title, &head, &body)
 }
 
 /// redirect 주소의 `스킴://호스트[:포트]`.
@@ -937,8 +958,9 @@ fn destination(uri: &str) -> &str {
 
 fn consent_page(gate: &Gate, found: &Established, req: &AuthRequest, checked: &Checked) -> Response {
     let config = gate.config();
+    let texts = &config.texts;
     let name = checked.client.client_name.trim();
-    let name = if name.is_empty() { "(이름 없음)" } else { name };
+    let name = if name.is_empty() { texts.unnamed_client.as_str() } else { name };
     let scopes: String = checked
         .scopes
         .iter()
@@ -962,31 +984,42 @@ fn consent_page(gate: &Gate, found: &Established, req: &AuthRequest, checked: &C
             fields.push_str(&hidden(name, value));
         }
     }
+    // 클라이언트 이름과 돌아갈 주소는 코드가 강조해 넣는다. 글(texts)에는 자리만 있다.
+    let client = format!(r#"<strong>{}</strong> <span class="unverified">{}</span>"#, escape(name), escape(&texts.unverified));
+    let request = fill_html(
+        &texts.consent_request,
+        &[
+            ("client", &client),
+            ("account", &escape(&found.account.name)),
+            ("id", &escape(&found.account.id)),
+            ("app", &escape(&config.app_name)),
+        ],
+    );
+    let target = format!("<strong>{}</strong>", escape(destination(&req.redirect_uri)));
+    let notice = fill_html(&texts.consent_notice, &[("destination", &target)]);
     let body = format!(
-        r#"<p><strong>{name}</strong> <span class="unverified">(확인되지 않은 이름)</span> 이(가) {account}({id}) 계정으로 {app} 에 접근하려고 합니다.</p>
-<p>이름은 클라이언트가 스스로 적은 것입니다. 허용하면 <strong>{destination}</strong> 로 돌아갑니다. 이 주소를 알아보지 못하면 거부하세요.</p>
-<h2>허용할 권한</h2>
+        r#"<p>{request}</p>
+<p>{notice}</p>
+<h2>{heading}</h2>
 <ul>
 {scopes}</ul>
 <form method="post" action="/oauth/authorize">
 {fields}
-<button type="submit" name="decision" value="allow">허용</button>
-<button type="submit" name="decision" value="deny" class="secondary">거부</button>
+<button type="submit" name="decision" value="allow">{allow}</button>
+<button type="submit" name="decision" value="deny" class="secondary">{deny}</button>
 </form>"#,
-        name = escape(name),
-        account = escape(&found.account.name),
-        id = escape(&found.account.id),
-        app = escape(&config.app_name),
-        destination = escape(destination(&req.redirect_uri)),
+        heading = escape(&texts.consent_heading),
+        allow = escape(&texts.allow),
+        deny = escape(&texts.deny),
     );
-    gate.page("접근 허용", &body)
+    gate.page(&texts.consent_title, &body)
 }
 
 async fn authorize_get(State(gate): State<Gate>, uri: Uri, headers: HeaderMap) -> Response {
     let here = uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
     let Some(found) = established(&gate, &headers).await else { return to_login(&here) };
     let Some(params) = query_params(&uri) else {
-        return refuse(&gate, "인가 요청의 매개변수가 잘못되었거나 겹칩니다.");
+        return refuse(&gate, &gate.config().texts.authorize_bad_params);
     };
     match examine(&gate, &params, &found.account, false).await {
         Ok((req, checked)) => consent_page(&gate, &found, &req, &checked),
@@ -1111,6 +1144,62 @@ mod tests {
             builder = builder.header(header::COOKIE, cookie);
         }
         builder.body(Body::empty()).unwrap()
+    }
+
+    /// 앱이 `Config::texts` 에서 바꾼 글이 페이지에 나오고, 바꾸지 않은 글은 기본 그대로다. 글에 마크업을 적어도
+    /// 글로만 보인다(설정으로 페이지에 HTML 을 끼워 넣을 수 없다). 값이 들어갈 자리는 채워진다.
+    #[tokio::test]
+    async fn an_app_can_change_the_page_texts_but_not_inject_markup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileStore::new(dir.path()).unwrap());
+        let clock = Arc::new(TestClock::new(1_000_000_020));
+        let config = Config {
+            app_name: "Demo".into(),
+            public_url: "https://h.example".into(),
+            resource_path: "/mcp".into(),
+            roles: vec![("member".into(), Vec::new())],
+            texts: Texts {
+                lang: "en".into(),
+                login_title: "Sign in".into(),
+                label_id: "User <b>ID</b>".into(),
+                next: "Continue".into(),
+                login_invalid: "Wrong <i>credentials</i>.".into(),
+                setup_greeting: "Welcome {name} ({id}), finish <setup> first.".into(),
+                label_new_password: "New password (at least {min} characters)".into(),
+                ..Texts::default()
+            },
+            ..Default::default()
+        };
+        let gate = Gate::open_with(config, store, clock.clone()).unwrap();
+        let password = gate.admin().add_account("kim", "Kim <K>", "kim@h.example", "member").unwrap();
+        let router = gate.router();
+
+        let page = send(&router, get_req("/login", None)).await;
+        assert!(page.body.contains(r#"<html lang="en">"#), "{}", page.body);
+        assert!(page.body.contains("<h1>Sign in</h1>") && page.body.contains("<title>Sign in · Demo</title>"), "{}", page.body);
+        assert!(page.body.contains("<label>User &lt;b&gt;ID&lt;/b&gt;<input"), "{}", page.body);
+        assert!(page.body.contains(r#"<button type="submit">Continue</button>"#), "{}", page.body);
+        // 바꾸지 않은 글은 기본 그대로다.
+        assert!(page.body.contains("<label>비밀번호<input"), "{}", page.body);
+
+        let login = format!("__Host-authgate_login={}", page.cookie("__Host-authgate_login"));
+        let wrong = [("csrf", page.csrf()), ("id", "kim".into()), ("password", "not the password".into())];
+        let wrong: Vec<(&str, &str)> = wrong.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let refused = send(&router, post("/login", &login, &wrong)).await;
+        assert!(refused.body.contains(r#"<p class="error">Wrong &lt;i&gt;credentials&lt;/i&gt;.</p>"#), "{}", refused.body);
+        assert!(!refused.body.contains("<i>"), "{}", refused.body);
+
+        // 임시 비밀번호로 들어가면 처음 설정 화면이다: 자리에 값이 들어가고, 값과 글 모두 이스케이프된다.
+        // 실패한 뒤에도 같은 로그인 쿠키와 그 쿠키에 묶인 토큰을 쓴다.
+        let right = [("csrf", refused.csrf()), ("id", "kim".into()), ("password", password)];
+        let right: Vec<(&str, &str)> = right.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let entered = send(&router, post("/login", &login, &right)).await;
+        assert_eq!(entered.status, StatusCode::SEE_OTHER, "{}", entered.body);
+        let session = format!("__Host-authgate_session={}", entered.cookie("__Host-authgate_session"));
+        let account = send(&router, get_req("/account", Some(&session))).await;
+        assert!(account.body.contains("<p>Welcome Kim &lt;K&gt; (kim), finish &lt;setup&gt; first.</p>"), "{}", account.body);
+        assert!(account.body.contains(&format!("New password (at least {MIN_PASSWORD_CHARS} characters)<input")), "{}", account.body);
+        assert!(account.body.contains("<h1>처음 설정</h1>"), "{}", account.body);
     }
 
     #[tokio::test]

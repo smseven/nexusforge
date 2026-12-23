@@ -8,6 +8,7 @@ pub mod pages;
 pub mod secret;
 mod session;
 pub mod store;
+pub mod texts;
 
 use std::path::PathBuf;
 
@@ -15,6 +16,7 @@ use anyhow::{bail, Result};
 
 pub use http::{client_addr, Gate, Identity};
 pub use pages::{escape, Session};
+pub use texts::Texts;
 
 /// 앱이 인증 서버를 붙일 때 주는 설정.
 #[derive(Debug, Clone)]
@@ -41,6 +43,8 @@ pub struct Config {
     pub session_ttl: u64,
     /// 페이지에 쓸 스타일시트. 없으면 기본.
     pub stylesheet: Option<String>,
+    /// 페이지에 보이는 글. 기본은 한국어이고 필요한 것만 바꾼다. 언제나 일반 글로 이스케이프해 넣는다.
+    pub texts: Texts,
 }
 
 impl Default for Config {
@@ -58,6 +62,7 @@ impl Default for Config {
             refresh_ttl: 2_592_000,
             session_ttl: 28_800,
             stylesheet: None,
+            texts: Texts::default(),
         }
     }
 }
