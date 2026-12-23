@@ -48,6 +48,8 @@ cargo run -p nexusforge-desktop
 
 Studio 를 고치면서 볼 때는 서버를 띄운 채 `cd studio && npm run dev` (http://localhost:3000).
 
+데스크톱 앱은 시작하지 못하면(데이터 폴더, 로컬 포트, 창) 이유를 대화 상자로 보여 준 뒤 끝난다. 앱 안의 서버가 멈춰도 알리고 끝난다. 예상하지 못한 오류(panic)는 앱 데이터 폴더의 `desktop-errors.log` 에 남는다.
+
 환경 변수:
 
 | 이름 | 기본값 | 내용 |

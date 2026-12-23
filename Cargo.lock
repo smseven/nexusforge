@@ -2332,6 +2332,7 @@ version = "0.1.0"
 dependencies = [
  "nexus-core",
  "nexus-server",
+ "rfd",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

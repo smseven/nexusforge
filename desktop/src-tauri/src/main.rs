@@ -54,6 +54,49 @@ fn notify(app: &AppHandle, notice: &Notice) {
     }
 }
 
+/// 오류에 무엇을 하다 실패했는지를 붙인다. 사용자가 보는 글이다.
+fn while_doing<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> Result<T, String> {
+    result.map_err(|e| format!("{what}\n\n{e}"))
+}
+
+/// 창을 띄우지 못했을 때 오류를 네이티브 대화 상자로 보여 준다. 배포용 Windows 빌드에는 콘솔이 없어,
+/// 표준 오류로만 내보내면 앱이 말없이 꺼진 것처럼 보인다. 확인을 누를 때까지 기다린다.
+fn show_fatal(text: &str) {
+    eprintln!("{text}");
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("NexusForge 를 시작하지 못했습니다")
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
+/// 앱 안의 서버가 멈췄을 때 알리고 앱을 끝낸다. 서버 없이는 창이 빈 화면이거나 아무 일도 하지 못한다.
+fn server_failed(app: &AppHandle, reason: String) {
+    eprintln!("서버 오류: {reason}");
+    let after = app.clone();
+    app.dialog()
+        .message(format!("앱 안의 서버가 멈춰 NexusForge 를 끝냅니다. 진행 중이던 작업은 다음에 켰을 때 이어서 할 수 있습니다.\n\n{reason}"))
+        .title("NexusForge 서버가 멈췄습니다")
+        .kind(MessageDialogKind::Error)
+        .show(move |_| after.exit(1));
+}
+
+/// 예상하지 못한 오류(panic)를 데이터 폴더의 `desktop-errors.log` 에 남긴다. 콘솔이 없는 빌드에서도 흔적이 남는다.
+/// 백그라운드 작업의 panic 은 앱을 끝내지 않으므로 창을 띄우지는 않는다. 원래의 출력도 그대로 한다.
+fn log_panics(data: &std::path::Path) {
+    let log = data.join("desktop-errors.log");
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let _ = writeln!(file, "[{at}] {info}");
+        }
+        before(info);
+    }));
+}
+
 /// 진행 중인 일을 멈추고 컨테이너를 정리한 뒤 앱을 끝낸다.
 fn quit(app: AppHandle, control: Control) {
     tauri::async_runtime::spawn(async move {
@@ -62,82 +105,114 @@ fn quit(app: AppHandle, control: Control) {
     });
 }
 
+/// 앱을 시작한다: 콘텐츠와 데이터 폴더를 정하고, 서버를 로컬 포트에 띄우고, 창을 연다.
+/// 실패하면 사용자가 읽을 이유를 돌려준다.
+fn start(app: &mut tauri::App) -> Result<(), String> {
+    let (bundled, studio, installed) = locate(app.path().resource_dir().ok());
+    let data = while_doing(app.path().app_data_dir(), "데이터 폴더의 자리를 알 수 없습니다.")?;
+    while_doing(std::fs::create_dir_all(&data), &format!("데이터 폴더를 만들 수 없습니다: {}", data.display()))?;
+    log_panics(&data);
+    // 설치 폴더는 읽기 전용이거나 업데이트 때 바뀐다. 승인한 개선 제안(스킬, harness.toml)이 사라지지 않게
+    // 콘텐츠는 사용자 데이터 폴더에 옮겨 두고 그것을 읽고 쓴다.
+    let root = if installed {
+        let content = data.join("content");
+        while_doing(
+            nexus_core::content::sync_bundled(&bundled, &content),
+            &format!("앱에 든 콘텐츠(SOP, 스킬, 설정)를 데이터 폴더로 옮기지 못했습니다: {}", content.display()),
+        )?;
+        content
+    } else {
+        bundled
+    };
+
+    // 늘 같은 포트를 쓴다. 창이 기억하는 설정(테마, 참조 문서 폴더, 브리프 초안)은 주소별로 저장되므로,
+    // 포트가 바뀌면 앱을 켤 때마다 잊는다. 그 포트를 다른 프로그램이 쓰고 있을 때만 빈 포트로 넘어간다.
+    let listener = while_doing(
+        std::net::TcpListener::bind(("127.0.0.1", DESKTOP_PORT)).or_else(|_| std::net::TcpListener::bind("127.0.0.1:0")),
+        "이 PC 에서 로컬 포트(127.0.0.1)를 열 수 없습니다. 보안 프로그램이 막고 있는지 확인하세요.",
+    )?;
+    let port = while_doing(
+        listener.set_nonblocking(true).and_then(|()| listener.local_addr()),
+        "로컬 포트를 준비하지 못했습니다.",
+    )?
+    .port();
+    let cfg = AppConfig { root, data, studio, pace_ms: 650 };
+    let handle = app.handle().clone();
+    let (router, control) = nexus_server::build(cfg, Some(Arc::new(move |notice| notify(&handle, &notice))));
+    let serving = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(e) => return server_failed(&serving, format!("로컬 포트를 열 수 없습니다: {e}")),
+        };
+        if let Err(e) = nexus_server::run(listener, router).await {
+            server_failed(&serving, format!("{e:#}"));
+        }
+    });
+
+    let url = while_doing(format!("http://127.0.0.1:{port}").parse(), "앱의 주소를 만들지 못했습니다.")?;
+    let window = while_doing(
+        WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(url))
+            .title("NexusForge Studio")
+            .inner_size(1480.0, 920.0)
+            .min_inner_size(1000.0, 640.0)
+            .build(),
+        "창을 만들지 못했습니다. Windows 에서는 WebView2 런타임이 설치돼 있어야 합니다.",
+    )?;
+
+    // 창을 닫으면 진행 중인 일이 있는지 먼저 묻고, 멈춤으로 정리한 뒤에 끝낸다.
+    let app = app.handle().clone();
+    let closing = Arc::new(AtomicBool::new(false));
+    window.on_window_event(move |event| {
+        let WindowEvent::CloseRequested { api, .. } = event else { return };
+        api.prevent_close();
+        // 묻는 중이거나 정리하는 중이면 다시 묻지 않는다.
+        if closing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let active = control.active();
+        if active == 0 {
+            return quit(app.clone(), control.clone());
+        }
+        let (app_after, control_after, closing_after) = (app.clone(), control.clone(), closing.clone());
+        app.dialog()
+            .message(format!(
+                "진행 중인 작업이 {active}개 있습니다. 지금 끝내면 멈춤으로 저장하고, 다음에 켰을 때 이어서 할 수 있습니다."
+            ))
+            .title("NexusForge 를 끝낼까요?")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom("멈추고 끝내기".into(), "계속 작업".into()))
+            .show(move |confirmed| {
+                if confirmed {
+                    quit(app_after, control_after);
+                } else {
+                    closing_after.store(false, Ordering::SeqCst);
+                }
+            });
+    });
+    Ok(())
+}
+
 fn main() {
-    tauri::Builder::default()
+    let started = tauri::Builder::default()
         // 가장 먼저 등록해야 한다. 앱을 또 켜면 새로 뜨지 않고 이미 떠 있는 창을 앞으로 가져온다
         // (두 프로세스가 같은 데이터 폴더에 함께 쓰지 않게 한다).
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| focus(app)))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let (bundled, studio, installed) = locate(app.path().resource_dir().ok());
-            let data = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&data)?;
-            // 설치 폴더는 읽기 전용이거나 업데이트 때 바뀐다. 승인한 개선 제안(스킬, harness.toml)이 사라지지 않게
-            // 콘텐츠는 사용자 데이터 폴더에 옮겨 두고 그것을 읽고 쓴다.
-            let root = if installed {
-                let content = data.join("content");
-                nexus_core::content::sync_bundled(&bundled, &content)?;
-                content
-            } else {
-                bundled
-            };
-
-            // 늘 같은 포트를 쓴다. 창이 기억하는 설정(테마, 참조 문서 폴더, 브리프 초안)은 주소별로 저장되므로,
-            // 포트가 바뀌면 앱을 켤 때마다 잊는다. 그 포트를 다른 프로그램이 쓰고 있을 때만 빈 포트로 넘어간다.
-            let listener = std::net::TcpListener::bind(("127.0.0.1", DESKTOP_PORT))
-                .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))?;
-            listener.set_nonblocking(true)?;
-            let port = listener.local_addr()?.port();
-            let cfg = AppConfig { root, data, studio, pace_ms: 650 };
-            let handle = app.handle().clone();
-            let (router, control) = nexus_server::build(cfg, Some(Arc::new(move |notice| notify(&handle, &notice))));
-            tauri::async_runtime::spawn(async move {
-                let listener = tokio::net::TcpListener::from_std(listener).expect("로컬 포트를 열 수 없습니다");
-                if let Err(e) = nexus_server::run(listener, router).await {
-                    eprintln!("서버 오류: {e:#}");
-                }
-            });
-
-            let url = format!("http://127.0.0.1:{port}").parse().expect("올바른 주소");
-            let window = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(url))
-                .title("NexusForge Studio")
-                .inner_size(1480.0, 920.0)
-                .min_inner_size(1000.0, 640.0)
-                .build()?;
-
-            // 창을 닫으면 진행 중인 일이 있는지 먼저 묻고, 멈춤으로 정리한 뒤에 끝낸다.
-            let app = app.handle().clone();
-            let closing = Arc::new(AtomicBool::new(false));
-            window.on_window_event(move |event| {
-                let WindowEvent::CloseRequested { api, .. } = event else { return };
-                api.prevent_close();
-                // 묻는 중이거나 정리하는 중이면 다시 묻지 않는다.
-                if closing.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                let active = control.active();
-                if active == 0 {
-                    return quit(app.clone(), control.clone());
-                }
-                let (app_after, control_after, closing_after) = (app.clone(), control.clone(), closing.clone());
-                app.dialog()
-                    .message(format!(
-                        "진행 중인 작업이 {active}개 있습니다. 지금 끝내면 멈춤으로 저장하고, 다음에 켰을 때 이어서 할 수 있습니다."
-                    ))
-                    .title("NexusForge 를 끝낼까요?")
-                    .kind(MessageDialogKind::Warning)
-                    .buttons(MessageDialogButtons::OkCancelCustom("멈추고 끝내기".into(), "계속 작업".into()))
-                    .show(move |confirmed| {
-                        if confirmed {
-                            quit(app_after, control_after);
-                        } else {
-                            closing_after.store(false, Ordering::SeqCst);
-                        }
-                    });
-            });
+            // tauri 는 여기서 돌려준 오류를 창 없이 panic 으로 끝낸다. 콘솔이 없는 빌드에서는 말없이 꺼진 것처럼 보이므로,
+            // 이유를 대화 상자로 보여 준 뒤 끝낸다.
+            if let Err(reason) = start(app) {
+                show_fatal(&reason);
+                std::process::exit(1);
+            }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("NexusForge 를 시작하지 못했습니다");
+        .run(tauri::generate_context!());
+    // 앱을 띄우는 것 자체가 실패해도(시작 단계 밖의 오류) 말없이 꺼지지 않게 한다.
+    if let Err(e) = started {
+        show_fatal(&e.to_string());
+        std::process::exit(1);
+    }
 }

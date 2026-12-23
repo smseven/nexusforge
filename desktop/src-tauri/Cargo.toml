@@ -15,6 +15,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+# 창을 띄우기 전의 오류를 보여 주는 네이티브 대화 상자. tauri-plugin-dialog 가 이미 쓰는 것과 같은 버전이다.
+rfd = { version = "0.18", default-features = false }
 tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 tokio = { version = "1", features = ["net"] }
