@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 
 import { api } from '@/lib/api';
 import type { RemoteAccount, RemoteGrant, RemoteOverview, RemoteRole } from '@/lib/types';
-import { useDialog } from '@/lib/ui';
+import { copyText, useDialog } from '@/lib/ui';
 
 const time = new Intl.DateTimeFormat('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 
@@ -18,9 +18,11 @@ type Pending = { key: string; text: string; label: string; run: () => Promise<vo
 
 /** 서버가 만든 임시 비밀번호. 이 대화상자에서 한 번만 보여 주고, 닫으면 화면에서도 지운다. */
 function PasswordDialog({ shown, loginUrl, onClose }: { shown: { id: string; password: string; reason: string }; loginUrl: string | null; onClose: () => void }) {
-  const dialog = useDialog<HTMLDivElement>(onClose);
+  // Esc 로도 닫지 않는다. 한 번만 보이는 비밀번호라, 실수로 닫으면 다시 재설정해야 한다. 닫는 길은 아래 버튼 하나다.
+  const [escaped, setEscaped] = useState(false);
+  const dialog = useDialog<HTMLDivElement>(() => setEscaped(true));
   const [copy, setCopy] = useState<'idle' | 'done' | 'failed'>('idle');
-  // 바깥을 눌러도 닫지 않는다. 한 번만 보이는 비밀번호라, 실수로 닫으면 다시 재설정해야 한다.
+  // 바깥을 눌러도 닫지 않는다.
   return (
     <div className="modal-backdrop">
       <div ref={dialog} className="modal modal-narrow" role="dialog" aria-modal="true" aria-label="임시 비밀번호">
@@ -35,12 +37,7 @@ function PasswordDialog({ shown, loginUrl, onClose }: { shown: { id: string; pas
             <code aria-label="임시 비밀번호">{shown.password}</code>
             <button
               className="btn"
-              onClick={() =>
-                void navigator.clipboard.writeText(shown.password).then(
-                  () => setCopy('done'),
-                  () => setCopy('failed'),
-                )
-              }
+              onClick={() => void copyText(shown.password).then((ok) => setCopy(ok ? 'done' : 'failed'))}
             >
               {copy === 'done' ? '복사했습니다' : '복사'}
             </button>
@@ -60,7 +57,9 @@ function PasswordDialog({ shown, loginUrl, onClose }: { shown: { id: string; pas
           </p>
         </div>
         <footer className="modal-foot">
-          <span className="foot-msg" />
+          <span className="foot-msg" role="status">
+            {escaped ? 'Esc 로는 닫히지 않습니다. 비밀번호를 전한 뒤 버튼으로 닫으세요.' : ''}
+          </span>
           <button className="btn btn-primary" onClick={onClose}>
             전달했습니다 · 닫기
           </button>
@@ -83,7 +82,7 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
   const [password, setPassword] = useState<{ id: string; password: string; reason: string } | null>(null);
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState<{ id: string; name: string; email: string; role: RemoteRole }>({ id: '', name: '', email: '', role: 'member' });
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<'idle' | 'done' | 'failed'>('idle');
 
   const reload = () =>
     api
@@ -173,8 +172,8 @@ export function RemoteAccess({ onClose }: { onClose: () => void }) {
                 <span>
                   상태: <b className="msg-ok">켜짐</b> · <code>{view.mcpUrl}</code>
                 </span>
-                <button className="btn" onClick={() => void navigator.clipboard.writeText(view.mcpUrl ?? '').then(() => setCopied(true))}>
-                  {copied ? '복사했습니다' : '주소 복사'}
+                <button className="btn" onClick={() => void copyText(view.mcpUrl ?? '').then((ok) => setCopied(ok ? 'done' : 'failed'))}>
+                  {copied === 'done' ? '복사했습니다' : copied === 'failed' ? '복사하지 못했습니다 · 직접 선택해 복사하세요' : '주소 복사'}
                 </button>
               </>
             ) : (

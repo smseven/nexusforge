@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 
 import { api } from '@/lib/api';
 import type { Generated, HarnessConfig, HarnessPreset } from '@/lib/types';
-import { useDialog } from '@/lib/ui';
+import { copyText, useDialog } from '@/lib/ui';
 
 import { FolderPicker } from './FolderPicker';
 
@@ -119,8 +119,8 @@ export function HarnessGenerator({
 
   const copy = async () => {
     if (!result) return;
-    await navigator.clipboard.writeText(result.toml);
-    setNotice('클립보드에 복사했습니다.');
+    const ok = await copyText(result.toml);
+    setNotice(ok ? '클립보드에 복사했습니다.' : '복사하지 못했습니다(브라우저가 클립보드 쓰기를 막았습니다). 위의 내용을 직접 선택해 복사하세요.');
   };
 
   const levelName = LEVELS.find((l) => l.id === level)?.name ?? '';

@@ -1,5 +1,18 @@
 import { useEffect, useRef } from 'react';
 
+/**
+ * 글을 클립보드에 복사한다. 됐으면 참. 브라우저가 막았거나(권한, 포커스) 클립보드를 쓸 수 없는 화면이면 거짓이다.
+ * 실패를 삼키지 않고 돌려줘, 화면이 "복사했습니다"라고 잘못 말하지 않게 한다.
+ */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 열려 있는 대화상자의 닫기 동작. 나중에 열린 것이 뒤에 온다. */
 const escapeStack: { current: () => void }[] = [];
 

@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 
 import { api } from '@/lib/api';
+import { copyText } from '@/lib/ui';
 import type { ReviewView } from '@/lib/runState';
 import type { RepoChanges } from '@/lib/types';
 
@@ -66,7 +67,7 @@ export function Changes({
   const [message, setMessage] = useState('');
   const [committing, setCommitting] = useState(false);
   const [reload, setReload] = useState(0);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<'idle' | 'done' | 'failed'>('idle');
   // 시크릿 경고를 확인했다는 표시. 확인한 내용(tree)이 바뀌면 다시 확인해야 한다.
   const [reviewedTree, setReviewedTree] = useState<string | null>(null);
   // 해결되지 않은 P1 지적을 확인했다는 표시. 확인한 내용(tree)이 바뀌면 다시 확인해야 한다.
@@ -155,11 +156,11 @@ export function Changes({
               type="button"
               className="link"
               onClick={() => {
-                void navigator.clipboard.writeText(`git -C "${repo.source}" merge ${repo.branch}`).then(() => setCopied(true));
+                void copyText(`git -C "${repo.source}" merge ${repo.branch}`).then((ok) => setCopied(ok ? 'done' : 'failed'));
               }}
               title="원본 저장소 경로를 포함한 병합 명령을 복사합니다."
             >
-              {copied ? '복사했습니다' : '명령 복사'}
+              {copied === 'done' ? '복사했습니다' : copied === 'failed' ? '복사하지 못했습니다 · 직접 선택해 복사하세요' : '명령 복사'}
             </button>
           </span>
         </div>

@@ -210,6 +210,9 @@ export function Studio() {
   // 프로젝트 설정에서 작성한 브리프. 적용하면 SOP 의 목표와 대화의 프로젝트 브리프가 된다.
   const [brief, setBrief] = useState<ProjectBriefValue | null>(null);
   const [briefOpen, setBriefOpen] = useState(false);
+  // 저장해 둔 초안은 설정 화면을 열 때 한 번만 읽는다. 그리는 동안마다 저장소를 읽고 풀지 않는다.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const savedDraft = useMemo(() => (briefOpen ? loadDraft() : null), [briefOpen]);
   // 목표 칸 옆의 AI 버튼으로 열었을 때: 그 줄을 한 줄 요약으로 넣고 곧바로 AI 초안을 받는다.
   const [briefAuto, setBriefAuto] = useState<string | null>(null);
   useEffect(() => {
@@ -1732,9 +1735,9 @@ export function Studio() {
           engines={boot.engines}
           defaultEngine={isChat ? engineId : sopEngine || engineId}
           folder={repoPath}
-          initial={briefAuto !== null && !brief ? { ...emptyBrief(), summary: briefAuto, edited: ['summary'] } : (brief ?? loadDraft())}
+          initial={briefAuto !== null && !brief ? { ...emptyBrief(), summary: briefAuto, edited: ['summary'] } : (brief ?? savedDraft)}
           autoDraft={briefAuto !== null}
-          restored={brief === null && loadDraft() !== null}
+          restored={brief === null && savedDraft !== null}
           onApply={applyBrief}
           onClear={brief ? clearBrief : undefined}
           onClose={() => {
