@@ -145,7 +145,7 @@ pub struct OAuth {
     /// 계정·클라이언트 잠금보다 뒤에, 토큰 묶음 잠금보다 먼저 쥔다.
     codes: Mutex<Codes>,
     /// 접속 주소 → 지난 한 시간의 등록 시각. 클라이언트 잠금 안에서 쥔다.
-    registrations: Mutex<HashMap<String, Vec<u64>>>,
+    registrations: Mutex<crate::limit::Hits>,
 }
 
 impl OAuth {
@@ -157,7 +157,7 @@ impl OAuth {
             clock,
             config,
             codes: Mutex::new(Codes::default()),
-            registrations: Mutex::new(HashMap::new()),
+            registrations: Mutex::new(crate::limit::Hits::default()),
         }
     }
 
@@ -191,15 +191,18 @@ impl OAuth {
         });
         {
             let mut recent = lock(&self.registrations);
-            recent.retain(|_, times| {
-                times.retain(|t| now.saturating_sub(*t) < 3600);
-                !times.is_empty()
-            });
             let key = crate::http::limit_key(addr);
-            if recent.get(&key).map_or(0, Vec::len) >= REGISTRATIONS_PER_HOUR {
+            if recent.count(&key, now, 3600) >= REGISTRATIONS_PER_HOUR {
                 return Err(OAuthError::new(
                     "temporarily_unavailable",
                     "too many registrations from this address",
+                ));
+            }
+            // 기억하는 주소가 상한에 닿았으면 새 주소의 등록은 받지 않는다(횟수를 적지 못한 채 등록해 주지 않는다).
+            if !recent.has_room(&key, now, 3600) {
+                return Err(OAuthError::new(
+                    "temporarily_unavailable",
+                    "too many registrations right now",
                 ));
             }
             while all.len() >= MAX_CLIENTS {
@@ -218,7 +221,7 @@ impl OAuth {
                 };
                 all.remove(i);
             }
-            recent.entry(key).or_default().push(now);
+            recent.record(&key, now, 3600);
         }
         let client = Client {
             client_id: random_token(),

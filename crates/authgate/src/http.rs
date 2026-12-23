@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::accounts::{Accounts, Admin};
+use crate::limit::Hits;
 use crate::oauth::{OAuth, OAuthError};
 use crate::pages;
 use crate::session::Sessions;
@@ -47,9 +48,9 @@ struct Inner {
     accounts: Arc<Accounts>,
     oauth: Arc<OAuth>,
     /// 접속 주소 → 지난 1분 동안 토큰·폐기 엔드포인트를 부른 시각.
-    token_hits: Mutex<HashMap<String, Vec<u64>>>,
+    token_hits: Mutex<Hits>,
     /// 접속 주소 → 지난 1분 동안 로그인을 시도한 시각.
-    login_hits: Mutex<HashMap<String, Vec<u64>>>,
+    login_hits: Mutex<Hits>,
     /// 브라우저 세션. 메모리에만 둔다. 관리 함수([`Admin`])도 같은 표를 쥔다.
     sessions: Arc<Sessions>,
 }
@@ -94,8 +95,8 @@ impl Gate {
             clock,
             accounts,
             oauth,
-            token_hits: Mutex::new(HashMap::new()),
-            login_hits: Mutex::new(HashMap::new()),
+            token_hits: Mutex::new(Hits::default()),
+            login_hits: Mutex::new(Hits::default()),
             sessions: Arc::new(Sessions::default()),
         })))
     }
@@ -179,20 +180,11 @@ impl Gate {
         self.within_limit(&self.0.login_hits, &limit_key(addr), LOGIN_ATTEMPTS_PER_MINUTE)
     }
 
-    /// 지난 1분 동안 `addr` 가 `limit` 번 미만 썼으면 한 번을 쓰고 참.
-    fn within_limit(&self, hits: &Mutex<HashMap<String, Vec<u64>>>, addr: &str, limit: usize) -> bool {
+    /// 지난 1분 동안 `addr` 가 `limit` 번 미만 썼으면 한 번을 쓰고 참. 기억하는 주소가 상한(`limit::MAX_TRACKED`)에
+    /// 닿았으면 새 주소는 거짓이다(주소를 바꿔 가며 보내는 요청으로 표가 끝없이 늘지 않는다).
+    fn within_limit(&self, hits: &Mutex<Hits>, addr: &str, limit: usize) -> bool {
         let now = self.clock().now();
-        let mut hits = hits.lock().unwrap_or_else(|e| e.into_inner());
-        hits.retain(|_, times| {
-            times.retain(|t| now.saturating_sub(*t) < 60);
-            !times.is_empty()
-        });
-        let times = hits.entry(addr.to_string()).or_default();
-        if times.len() >= limit {
-            return false;
-        }
-        times.push(now);
-        true
+        hits.lock().unwrap_or_else(|e| e.into_inner()).allow(addr, now, 60, limit)
     }
 
     /// 액세스 토큰의 주인. 토큰이 틀렸거나 계정이 없거나 비활성이면 `None`.
