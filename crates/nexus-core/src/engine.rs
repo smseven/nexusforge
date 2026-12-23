@@ -41,6 +41,8 @@ pub struct Run {
     reference: Mutex<Option<PathBuf>>,
     /// 실행을 시작할 때 읽어 둔 저장소 지침. 처음 쓸 때 읽어 실행 기록 폴더에 남긴다(`instructions`).
     instructions: Mutex<Option<Vec<Instruction>>>,
+    /// 감사 로그에 쓰지 못하고 있는지. 쓰지 못하기 시작할 때 한 번만 서버 출력으로 알린다.
+    audit_failing: std::sync::atomic::AtomicBool,
 }
 
 /// 저장소 지침으로 읽는 파일(작업 폴더 최상위)
@@ -113,8 +115,12 @@ impl Run {
         }
         let dir = data_root.join("runs").join(id);
         let text = std::fs::read_to_string(dir.join("audit.jsonl")).map_err(|_| anyhow::anyhow!("실행 기록을 찾을 수 없습니다"))?;
-        // 예전 형식이거나 쓰다 끊긴 줄은 건너뛴다.
-        let events: Vec<RunEvent> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        // 예전 형식이거나 쓰다 끊긴 줄은 건너뛴다. 건너뛴 줄이 있으면 그 수를 서버 출력으로 알린다(내용은 싣지 않는다).
+        let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+        let events: Vec<RunEvent> = lines.iter().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        if events.len() < lines.len() {
+            eprintln!("실행 {id} 의 감사 로그에서 읽지 못한 줄 {}개를 건너뛰었습니다(전체 {}줄)", lines.len() - events.len(), lines.len());
+        }
         let mut status = RunStatus::Stopped;
         let mut sop_id = String::from("interactive");
         let mut repo = None;
@@ -171,6 +177,7 @@ impl Run {
             repo,
             reference: Mutex::new(None),
             instructions: Mutex::new(None),
+            audit_failing: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -357,6 +364,11 @@ impl Run {
         self.progress.subscribe()
     }
 
+    /// 감사 로그에 쓰지 못하고 있는지(마지막 이벤트 기준). 쓰지 못한 기록은 서버를 다시 시작하면 사라진다.
+    pub fn audit_failing(&self) -> bool {
+        self.audit_failing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// 이 실행의 기록을 통째로 지운다: 감사 로그, 작업 폴더, 체크포인트, 붙인 자료, 실행 설정 스냅샷.
     /// 저장소를 연결한 실행이면 작업 폴더를 원본 저장소의 worktree 에서 먼저 떼어 낸다. 결과 브랜치는 남긴다.
     /// 되돌릴 수 없다. 사람이 요청했을 때만, 진행 중이 아닌 실행에 부른다.
@@ -454,9 +466,24 @@ impl Run {
             run_id: self.id.clone(),
             body,
         };
-        if let Ok(line) = serde_json::to_string(&event) {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.audit_path()) {
-                let _ = writeln!(f, "{line}");
+        let written = serde_json::to_string(&event).map_err(std::io::Error::other).and_then(|line| {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.audit_path())?;
+            writeln!(f, "{line}")
+        });
+        // 쓰지 못해도 실행은 이어 간다(화면에는 이벤트가 간다). 다만 조용히 넘기지 않는다: 이 뒤의 기록은 디스크에 없어
+        // 서버를 다시 시작하면 사라진다. 쓰지 못하기 시작할 때 한 번 알리고, 다시 쓰게 되면 그것도 알린다.
+        // 이벤트의 내용은 싣지 않는다.
+        use std::sync::atomic::Ordering;
+        match written {
+            Err(e) => {
+                if !self.audit_failing.swap(true, Ordering::SeqCst) {
+                    eprintln!("실행 {} 의 감사 로그(audit.jsonl)에 쓰지 못했습니다. 이 뒤의 기록은 디스크에 남지 않습니다: {e}", self.id);
+                }
+            }
+            Ok(()) => {
+                if self.audit_failing.swap(false, Ordering::SeqCst) {
+                    eprintln!("실행 {} 의 감사 로그에 다시 쓰기 시작했습니다. 그사이의 기록은 디스크에 없습니다", self.id);
+                }
             }
         }
         inner.events.push(event.clone());

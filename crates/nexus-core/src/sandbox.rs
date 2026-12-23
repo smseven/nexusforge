@@ -280,14 +280,42 @@ impl ContainerGuard {
 impl Drop for ContainerGuard {
     fn drop(&mut self) {
         if let Some(name) = self.0.take() {
-            #[cfg_attr(not(windows), allow(unused_mut))]
-            let mut c = std::process::Command::new("docker");
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt as _;
-                c.creation_flags(0x0800_0000);
+            docker_blocking(&["kill", &name]);
+        }
+    }
+}
+
+/// 정리(`Drop`)에서 docker 클라이언트를 끝날 때까지 기다리는 최대 시간
+const CLEANUP_LIMIT: Duration = Duration::from_secs(15);
+
+/// 정리(`Drop`)에서 docker 클라이언트를 실행하고 끝나기를 기다린다. 컨테이너가 끝난 것을 확인한 뒤에 다음으로 넘어가게
+/// 기다리되(끝내지 않은 컨테이너가 작업 폴더를 바꾸는 사이에 다음 일을 하지 않는다), Docker 가 답하지 않으면
+/// [`CLEANUP_LIMIT`] 뒤에 클라이언트를 끝내고 돌아온다(스레드를 끝없이 붙잡지 않는다). 시간 안에 끝났으면 참.
+fn docker_blocking(args: &[&str]) -> bool {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut c = std::process::Command::new("docker");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        c.creation_flags(0x0800_0000);
+    }
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    wait_limited(c, CLEANUP_LIMIT)
+}
+
+/// `command` 를 실행하고 `limit` 안에 끝나기를 기다린다. 넘기면 그 프로세스를 끝내고 거짓을 돌려준다. 띄우지 못해도 거짓.
+fn wait_limited(mut command: std::process::Command, limit: Duration) -> bool {
+    let Ok(mut child) = command.spawn() else { return false };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
             }
-            let _ = c.args(["kill", &name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
     }
 }
@@ -479,13 +507,7 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {
         if let Some(name) = self.container.take() {
-            let mut c = std::process::Command::new("docker");
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt as _;
-                c.creation_flags(0x0800_0000);
-            }
-            let _ = c.args(["rm", "-f", &name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            docker_blocking(&["rm", "-f", &name]);
         }
         if let Some(pid) = self.pid.take() {
             crate::hooks::kill_tree_blocking(pid);
@@ -712,6 +734,26 @@ pub async fn pull_image(cfg: &HarnessConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 정리에서 기다리는 명령이 끝나지 않으면 제한 시간 뒤에 그 프로세스를 끝내고 돌아온다. 금방 끝나는 명령은 참이다.
+    #[test]
+    fn cleanup_waits_only_up_to_the_limit() {
+        let quiet = |program: &str, args: &[&str]| {
+            let mut c = std::process::Command::new(program);
+            c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            c
+        };
+        let (slow, quick) = if cfg!(windows) {
+            (quiet("ping", &["-n", "30", "127.0.0.1"]), quiet("cmd", &["/C", "exit", "0"]))
+        } else {
+            (quiet("sleep", &["30"]), quiet("true", &[]))
+        };
+        let started = Instant::now();
+        assert!(!wait_limited(slow, Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(wait_limited(quick, Duration::from_secs(10)));
+        assert!(!wait_limited(quiet("no-such-program-for-this-test", &[]), Duration::from_secs(1)));
+    }
 
     #[test]
     fn docker_args_mount_only_the_workspace_and_drop_privileges() {

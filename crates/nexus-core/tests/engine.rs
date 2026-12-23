@@ -1152,3 +1152,39 @@ export function f(x: number {
     assert!(nexus_core::guardrails::check_command(&cfg, "node --test").is_none());
     assert!(nexus_core::guardrails::check_path(&cfg, "google-services.json").is_some());
 }
+
+/// 감사 로그에 쓰지 못해도 실행은 이어 가고 그 사실이 드러난다(`audit_failing`). 다시 쓰게 되면 풀린다.
+/// 쓰지 못한 동안의 이벤트는 기억에는 있고 디스크에는 없다. 다시 열면 읽지 못하는 줄은 건너뛴다.
+#[test]
+fn a_failing_audit_log_is_noticed_and_the_run_goes_on() {
+    let data = data_dir("audit-failing");
+    let run = Run::new("interactive", &data).unwrap();
+    let say = |text: &str| run.emit(EventBody::AgentMessage { step_id: "s".into(), role: "r".into(), text: text.into() });
+    say("first");
+    assert!(!run.audit_failing());
+
+    // 감사 로그 자리에 폴더를 두어 쓰지 못하게 한다.
+    let path = run.audit_path();
+    let kept = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    say("lost");
+    assert!(run.audit_failing(), "쓰지 못한 것을 알아야 한다");
+    assert_eq!(run.events().len(), 2, "실행은 이어 간다");
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, format!("{kept}not json\n")).unwrap();
+    say("third");
+    assert!(!run.audit_failing());
+
+    let reopened = Run::open(&data, &run.id).unwrap();
+    let texts: Vec<String> = reopened
+        .events()
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::AgentMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["first", "third"]);
+}

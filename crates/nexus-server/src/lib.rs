@@ -666,8 +666,11 @@ fn find_run(state: &Shared, id: &str) -> Result<Arc<Run>, ApiError> {
         remember_run(state, &mut runs, &run);
         run
     };
-    // 되살리지 못하면 읽기 전용이다. 사유는 재개하거나 지시할 때 알려 준다.
-    let _ = ensure_live(state, &run);
+    // 되살리지 못하면 읽기 전용이다. 사유는 재개하거나 지시할 때 알려 주고, 처음 열 때 서버 출력에도 남긴다
+    // (스냅샷이 없는 예전 실행은 원래 읽기 전용이라 그때도 한 줄 남는다).
+    if let Err(e) = ensure_live(state, &run) {
+        eprintln!("실행 {} 을(를) 읽기 전용으로 엽니다: {e:#}", run.id);
+    }
     Ok(run)
 }
 
