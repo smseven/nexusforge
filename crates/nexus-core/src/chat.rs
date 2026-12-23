@@ -21,8 +21,9 @@ use crate::model::*;
 use crate::reference::{self, DocKind, Prepared, MEDIA_BYTES_PER_CALL, MEDIA_PER_CALL};
 use crate::skills::SkillRegistry;
 
-/// 한 번의 지시에서 엔진과 주고받는 최대 횟수. SOP 는 단계의 `max_iterations` 로 바꿀 수 있다.
-pub const MAX_ITERATIONS: u32 = 12;
+/// 한 번의 지시에서 엔진과 주고받는 최대 횟수의 기본값. 대화는 하네스의 `[chat] max_iterations` 로, SOP 는 단계의
+/// `max_iterations` 로 바꿀 수 있다.
+pub const MAX_ITERATIONS: u32 = crate::config::DEFAULT_MAX_ITERATIONS;
 /// 엔진이 답하는 동안 받은 양을 화면에 알리는 간격
 const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 /// SOP 모드에서 형식이 틀린 답을 연달아 몇 번까지 다시 받을지.
@@ -501,7 +502,7 @@ impl ChatSession {
         };
         Ok(Arc::new(Self {
             repo_memory: run.repo().map(|link| MemoryStore::for_repo(data_root, &link.source)),
-            max_iterations: MAX_ITERATIONS,
+            max_iterations: config.chat.max_iterations,
             run,
             model,
             config,

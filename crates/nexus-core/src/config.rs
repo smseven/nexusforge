@@ -17,6 +17,35 @@ pub struct HarnessConfig {
     /// 없는 값은 설정을 내보낼 때 적지 않는다(이 항목이 생기기 전에 남긴 실행 설정 스냅샷의 해시가 달라지지 않게).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
+    /// 대화형 개발의 설정. 기본값이면 설정을 내보낼 때 적지 않는다(이 항목이 생기기 전에 남긴 실행 설정 스냅샷의
+    /// 해시가 달라지지 않게).
+    #[serde(skip_serializing_if = "Chat::is_default")]
+    pub chat: Chat,
+}
+
+/// 지시 하나(또는 SOP 단계 하나)에서 엔진과 주고받는 횟수의 기본값
+pub const DEFAULT_MAX_ITERATIONS: u32 = 12;
+/// 그 횟수로 적을 수 있는 상한. 오타 하나로 구독 사용량을 다 쓰지 않게 한다.
+pub const MAX_ITERATIONS_LIMIT: u32 = 60;
+
+/// 대화형 개발의 설정(`[chat]`)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chat {
+    /// 지시 하나에서 엔진과 주고받는 최대 횟수. 넘기면 그 지시를 오류로 멈춘다. SOP 단계는 단계의 `max_iterations` 로 정한다.
+    pub max_iterations: u32,
+}
+
+impl Default for Chat {
+    fn default() -> Self {
+        Self { max_iterations: DEFAULT_MAX_ITERATIONS }
+    }
+}
+
+impl Chat {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// 미리보기 서버 설정. 사람이 Studio 에서 "미리보기 시작"을 눌렀을 때만 `sandbox::serve` 로 띄운다.
@@ -150,7 +179,11 @@ impl Default for ExitCriteria {
 
 impl HarnessConfig {
     pub fn parse(text: &str) -> Result<Self> {
-        Ok(toml::from_str(text)?)
+        let config: Self = toml::from_str(text)?;
+        if !(1..=MAX_ITERATIONS_LIMIT).contains(&config.chat.max_iterations) {
+            anyhow::bail!("[chat] max_iterations 는 1 에서 {MAX_ITERATIONS_LIMIT} 사이여야 합니다");
+        }
+        Ok(config)
     }
 
     /// `<root>/harness.toml` 을 읽는다. 파일이 없으면 기본값이되, 명령은 컨테이너에서 실행한다.
@@ -164,5 +197,31 @@ impl HarnessConfig {
         }
         let text = std::fs::read_to_string(&path)?;
         Self::parse(&text).with_context(|| format!("harness.toml 오류: {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 대화의 반복 한도는 적지 않으면 12 이고, `[chat] max_iterations` 로 바꾼다. 범위를 벗어나면 설정을 받지 않는다.
+    #[test]
+    fn chat_iterations_default_to_twelve_and_are_bounded() {
+        assert_eq!(HarnessConfig::parse("").unwrap().chat.max_iterations, 12);
+        assert_eq!(HarnessConfig::parse("[chat]\nmax_iterations = 30\n").unwrap().chat.max_iterations, 30);
+        for bad in [0, 61, 1000] {
+            let error = HarnessConfig::parse(&format!("[chat]\nmax_iterations = {bad}\n")).unwrap_err().to_string();
+            assert!(error.contains("max_iterations"), "{bad}: {error}");
+        }
+    }
+
+    /// 기본값이면 내보낼 때 `[chat]` 을 적지 않는다. 이 항목이 생기기 전에 남긴 스냅샷의 해시가 그대로 맞는다.
+    #[test]
+    fn the_default_chat_section_is_not_written_out() {
+        let plain = toml::to_string(&HarnessConfig::parse("").unwrap()).unwrap();
+        assert!(!plain.contains("chat") && !plain.contains("max_iterations"), "{plain}");
+        let custom = toml::to_string(&HarnessConfig::parse("[chat]\nmax_iterations = 20\n").unwrap()).unwrap();
+        assert!(custom.contains("[chat]") && custom.contains("max_iterations = 20"), "{custom}");
+        assert_eq!(HarnessConfig::parse(&custom).unwrap().chat.max_iterations, 20);
     }
 }

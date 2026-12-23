@@ -116,6 +116,8 @@ function HarnessSummary({ config, source }: { config: HarnessConfig; source: str
       </dl>
       <h4>가드레일</h4>
       <dl className="rules">
+        <dt>대화 한도</dt>
+        <dd>지시 하나에 엔진과 최대 {config.chat?.max_iterations ?? 12}번</dd>
         <dt>차단 명령</dt>
         <dd>{config.guardrails.blocked_commands.map((c) => <code key={c} className="rule bad">{c}</code>)}</dd>
         <dt>허용 명령</dt>

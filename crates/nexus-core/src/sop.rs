@@ -5,10 +5,8 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
+use crate::config::MAX_ITERATIONS_LIMIT;
 use crate::model::{Gate, RoleKind, Sop};
-
-/// 단계에 적을 수 있는 `max_iterations` 의 상한. 오타 하나로 구독 사용량을 다 쓰지 않게 한다.
-const MAX_ITERATIONS_LIMIT: u32 = 60;
 
 pub fn parse_sop(text: &str) -> Result<Sop> {
     let sop: Sop = serde_yaml_ng::from_str(text.trim_start_matches('\u{feff}'))?;

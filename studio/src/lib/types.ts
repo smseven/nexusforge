@@ -107,6 +107,8 @@ export interface HarnessConfig {
     /** 목표의 요구사항(ID)마다 그 ID 를 단 테스트가 통과해야 완료로 본다. 꺼져 있으면 서버가 이 값을 보내지 않는다. */
     require_requirements?: boolean;
   };
+  /** 대화형 개발의 설정. 기본값(지시 하나에 12번)이면 서버가 싣지 않는다. */
+  chat?: { max_iterations: number };
   /** 미리보기 서버. 없으면 미리보기를 쓸 수 없다. */
   preview?: { command: string; path: string; network: string; ready_timeout_ms: number } | null;
 }

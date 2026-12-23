@@ -36,6 +36,11 @@ min_test_coverage = 80.0
 coverage_regex = 'all files\s*\|\s*([\d.]+)'
 max_self_heal_retries = 3
 
+# 대화형 개발에서 지시 하나에 엔진과 주고받는 최대 횟수(기본 12, 1~60). 넘기면 그 지시를 오류로 멈춘다.
+# 큰 지시가 자주 한도에 걸리면 늘린다. SOP 는 단계마다 `max_iterations` 로 따로 정한다.
+# [chat]
+# max_iterations = 12
+
 # Studio 의 미리보기 탭에서 사람이 "미리보기 시작"을 누르면 띄우는 서버. {port}·{host} 는 하네스가 채운다.
 # 기본은 작업 폴더를 정적 파일로 보여 준다. 서버가 있는 앱이면 그 앱을 띄우는 명령으로 바꾼다(PORT·HOST 환경 변수 제공).
 # runtime = "docker" 이면 미리보기 컨테이너만 network(기본 bridge)를 쓴다. 포트는 이 PC 의 127.0.0.1 에만 열린다.
