@@ -9,7 +9,7 @@ import { deflateSync } from 'node:zlib';
 import { resolve, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
-import { chromeOptions, serverBinary } from './lib/env.mjs';
+import { chromeOptions, serverBinary, watchPage } from './lib/env.mjs';
 
 const fixture = resolve('.nexus/attach-fixture');
 const inputs = join(fixture, 'inputs');
@@ -114,7 +114,7 @@ try {
   browser = await chromium.launch(chromeOptions());
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
-  page.on('pageerror', (error) => errors.push(error.message));
+  watchPage(page, errors);
   await page.goto(base);
   await page.getByRole('tab', { name: '대화형 개발', exact: true }).click();
   const picker = page.getByLabel('자료 파일');

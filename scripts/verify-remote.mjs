@@ -15,7 +15,7 @@ import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.
 import { Client } from '../.nexus/browser-check/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { StreamableHTTPClientTransport } from '../.nexus/browser-check/node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js';
 import { UnauthorizedError } from '../.nexus/browser-check/node_modules/@modelcontextprotocol/sdk/dist/esm/client/auth.js';
-import { chromeOptions, serverBinary } from './lib/env.mjs';
+import { chromeOptions, serverBinary, watchPage } from './lib/env.mjs';
 
 const LOCAL = 'http://127.0.0.1:4792';
 const PUBLIC = 'http://127.0.0.1:4793';
@@ -117,7 +117,7 @@ const errors = [];
 /** 페이지 오류와 콘솔 오류를 모은다. 일부러 거절당하는 페이지(refused)는 그 응답의 "Failed to load resource" 만 뺀다. */
 function watch(page, refused = false) {
   page.setDefaultTimeout(30_000);
-  page.on('pageerror', (error) => errors.push(error.message));
+  watchPage(page, errors);
   page.on('console', (message) => {
     if (message.type() !== 'error') return;
     if (refused && /^Failed to load resource: the server responded with a status of 403\b/.test(message.text())) return;

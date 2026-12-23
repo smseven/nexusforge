@@ -6,7 +6,7 @@ import { cp, mkdir, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
-import { chromeOptions, serverBinary } from './lib/env.mjs';
+import { chromeOptions, serverBinary, watchPage } from './lib/env.mjs';
 
 const base = 'http://127.0.0.1:4791';
 const engine = process.env.NEXUS_ENGINE ?? 'claude';
@@ -32,7 +32,7 @@ try {
   browser = await chromium.launch(chromeOptions());
   const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
   const errors = [];
-  page.on('pageerror', (e) => errors.push(e.message));
+  watchPage(page, errors);
   await page.goto(base);
   await page.getByRole('tab', { name: 'SOP 실행', exact: true }).click();
   await page.getByRole('button', { name: /^프로젝트 설정/ }).click();

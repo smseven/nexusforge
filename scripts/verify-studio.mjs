@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { resolve, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
-import { chromeOptions, serverBinary } from './lib/env.mjs';
+import { chromeOptions, serverBinary, watchPage } from './lib/env.mjs';
 
 const fixture = resolve('.nexus/studio-fixture');
 const runtime = process.argv.includes('--host') ? 'host' : 'docker';
@@ -93,7 +93,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   page.setDefaultTimeout(30_000);
   const errors = [];
-  page.on('pageerror', (error) => errors.push(error.message));
+  watchPage(page, errors);
   await page.goto('http://127.0.0.1:4778');
   await page.getByRole('tab', { name: 'SOP 실행', exact: true }).click();
   await page.getByLabel('SOP 선택').selectOption('app-delivery');

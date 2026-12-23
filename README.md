@@ -85,6 +85,7 @@ Claude Code 안에서 서버를 띄워 `claude` 엔진을 쓸 때는 `CLAUDECODE
   - `node scripts/verify-brief.mjs`: 포트 4780 에 서버를 따로 띄워 프로젝트 설정 화면을 확인한다. 템플릿을 고르면 초안이 채워지는지, 직접 고친 칸이 템플릿을 바꿔도 남는지, 적용하면 브리프가 SOP 의 목표가 되고 맞는 하네스 프리셋이 함께 적용되는지, 다시 열면 지난번 내용을 불러오는지 본다. 화면 사용성도 함께 본다: 1366 폭에 들어가는지, 폴더 고르는 창으로 저장소와 프로젝트 폴더를 고를 수 있는지, 새로 고치면 하던 실행으로 돌아오는지, 지난 실행 목록에서 다시 열 수 있는지, 서버를 다시 시작한 뒤에 하던 실행이 멈춤으로 열려 재개되고 하네스 탭에 그 실행의 하네스와 설정 버전이 나오는지, 스냅샷이 없는 실행은 읽기 전용으로 열리는지. AI 엔진은 호출하지 않는다.
   - `node scripts/verify-remote.mjs`: 포트 4792(로컬)와 4793(공개, 시험용 `http://127.0.0.1:4793`)에 서버를 따로 띄워 원격 접속을 확인한다. 공식 MCP TypeScript SDK 클라이언트가 동적 등록과 PKCE 로 OAuth 를 거쳐 붙고, 첫 로그인(비밀번호 변경, TOTP 등록)·동의·승인·올리기 페이지는 브라우저로 누른다(TOTP 코드는 스크립트가 계산). 도구가 12개인지, 실제 엔진으로 보낸 대화 지시 하나가 파일을 만들고 `read_file` 로 읽히는지, 시뮬레이션 SOP 가 승인 페이지로 끝까지 가는지, 임시 bare 저장소를 remote 로 둔 프로젝트에서 올리면 그 저장소에 `nexus/<실행 id>` 브랜치만 생기고 작성자가 팀원인지, `viewer` 토큰의 `start_sop` 이 HTTP 403 으로 거절되는지, 브라우저 오류가 없는지 본다. `--host` 로 호스트 실행을 고른다. 비밀번호·토큰·코드·TOTP 비밀키는 출력하지 않는다. 결과는 `.nexus/remote-verification.json`. MCP SDK 는 따로 설치한다: `npm install --prefix .nexus/browser-check --no-save playwright @modelcontextprotocol/sdk`
   - 브라우저 검증은 Chrome 과 Playwright 가 필요하다: `npm install --prefix .nexus/browser-check --no-save playwright`
+  - 브라우저 검증은 스크립트 오류와 함께, Studio 가 자기 정책(Content-Security-Policy)에 막힌 것도 오류로 본다(`scripts/lib/env.mjs` 의 `watchPage`). 에이전트가 만든 설계 문서의 격리 프레임에서 막힌 것은 의도한 동작이라 세지 않는다.
   - 검증 스크립트는 서버 실행 파일(`target/debug/nexusforge`, Windows 는 `.exe`)과 이 PC 의 Chrome 을 운영체제에 맞는 자리에서 찾는다(`scripts/lib/env.mjs`). 다른 곳에 있으면 `NEXUS_SERVER_BIN`, `NEXUS_CHROME` 으로 경로를 준다. 저장소 맨 위에서 실행한다.
 
 ## API
@@ -128,6 +129,8 @@ Claude Code 안에서 서버를 띄워 `claude` 엔진을 쓸 때는 `CLAUDECODE
 | `POST /api/remote/accounts`, `/accounts/{id}/password`, `/accounts/{id}/totp`, `/accounts/{id}/disabled`, `/accounts/{id}/role`, `/grants/{id}/revoke` | 팀원 추가(`{ id, name, email, role }` → 임시 비밀번호를 응답에 한 번만), 비밀번호 재설정(임시 비밀번호, 그 팀원의 연결은 끊긴다), OTP 초기화, 비활성화(`{ disabled }`), 역할(`{ role }`: `member`·`viewer`), 연결 끊기. 원격 접속이 꺼져 있으면 409. 로컬 라우터에만 있고 공개 포트에는 없다 |
 
 모든 경로는 `Host` 가 `127.0.0.1`·`localhost`·`[::1]` 인 요청만 받는다. 브라우저가 `Origin` 을 붙여 보낸 요청은 이 서버 자신이나 개발용 Studio(`localhost:3000`)에서 온 것만 받는다. 다른 웹사이트가 자기 도메인을 127.0.0.1 로 가리키게 하거나(DNS rebinding) 본문 없는 POST 를 보내는(CSRF) 방법으로 이 API 를 부르지 못하게 하기 위해서다. 둘 다 403 이다.
+
+Studio 의 페이지는 Content-Security-Policy 와 함께 나간다. 페이지가 실행하는 스크립트는 서버의 파일과 그 페이지에 원래 든 인라인 스크립트뿐이고, 연결은 이 서버로만, 프레임은 이 서버와 이 PC 의 미리보기 서버(127.0.0.1)로만 열린다. 데스크톱 앱의 창도 같은 정책을 받는다.
 
 ## Studio 화면을 쓸 때 알아 둘 것
 

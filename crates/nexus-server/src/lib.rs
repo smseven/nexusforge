@@ -2,6 +2,7 @@
 //! 웹 서버 바이너리와 데스크톱 앱이 같은 `serve` 를 쓴다.
 
 mod control;
+mod csp;
 mod remote;
 mod remote_admin;
 mod tools;
@@ -1665,7 +1666,12 @@ fn local_router(state: Shared) -> Router {
         .route("/api/remote/accounts/{id}/role", post(remote_admin::set_role))
         .route("/api/remote/grants/{id}/revoke", post(remote_admin::revoke_grant))
         .with_state(state)
-        .fallback_service(ServeDir::new(&studio).fallback(ServeFile::new(studio.join("index.html"))))
+        // Studio 의 정적 파일. 페이지(HTML)에는 실행할 수 있는 스크립트를 묶는 정책을 붙인다(`csp::add_policy`).
+        .fallback_service(
+            Router::new()
+                .fallback_service(ServeDir::new(&studio).fallback(ServeFile::new(studio.join("index.html"))))
+                .layer(axum::middleware::map_response(csp::add_policy)),
+        )
         // 다른 사이트 주소로 부른 요청과 다른 웹사이트가 보낸 요청은 어떤 경로든 받지 않는다.
         .layer(axum::middleware::from_fn(guard_local))
         // 다른 웹사이트가 이 로컬 API 를 부르지 못하게, 개발용 Studio(next dev) 출처만 허용한다.

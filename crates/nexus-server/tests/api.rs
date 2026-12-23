@@ -76,6 +76,37 @@ async fn only_this_pc_and_this_page_may_call_the_api() {
 
 /// 작업 폴더에 에이전트가 만들었을 수 있는 git 저장소(맨 위나 깊은 곳의 `.git`)가 있으면 VS Code 로 열지 않고 409 와
 /// 그 자리를 돌려준다. 사람의 확인(`confirmRepositories`)이 있어야 연다(여기서는 실제로 열지 않으므로 보내지 않는다).
+/// Studio 의 페이지(HTML)는 실행할 수 있는 스크립트를 묶는 정책과 함께 나간다: 서버의 파일과 그 페이지에 든 인라인
+/// 스크립트(해시)만 허용한다. 없는 경로에 돌려주는 페이지도 같고, 스크립트 파일과 API 응답에는 붙지 않는다.
+#[tokio::test]
+async fn studio_pages_carry_a_policy_that_pins_their_scripts() {
+    let (app, data) = app("csp");
+    let studio = data.join("studio");
+    std::fs::create_dir_all(studio.join("_next")).unwrap();
+    let page = "<!doctype html><html><head><script>self.theme=1</script><script src=\"/_next/a.js\"></script></head><body></body></html>";
+    std::fs::write(studio.join("index.html"), page).unwrap();
+    std::fs::write(studio.join("_next/a.js"), "self.loaded=1").unwrap();
+    let get = |uri: &str| request("GET", uri, &[("host", "127.0.0.1:4777")], None);
+
+    for uri in ["/", "/index.html", "/no/such/page"] {
+        let response = app.clone().oneshot(get(uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let policy = response.headers().get("content-security-policy").unwrap_or_else(|| panic!("{uri}: 정책이 없다")).to_str().unwrap().to_string();
+        let script = policy.split(';').find(|d| d.trim_start().starts_with("script-src")).unwrap().to_string();
+        // sha256("self.theme=1") 을 base64 로 적은 것
+        assert!(script.contains("'self' 'sha256-"), "{uri}: {script}");
+        assert!(!script.contains("unsafe-inline") && !script.contains("unsafe-eval"), "{uri}: {script}");
+        assert!(policy.contains("connect-src 'self'") && policy.contains("frame-ancestors 'none'") && policy.contains("object-src 'none'"), "{uri}: {policy}");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(body, page, "{uri}: 페이지 내용은 그대로다");
+    }
+    for uri in ["/_next/a.js", "/api/bootstrap"] {
+        let response = app.clone().oneshot(get(uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert!(response.headers().get("content-security-policy").is_none(), "{uri}");
+    }
+}
+
 #[tokio::test]
 async fn opening_in_the_editor_stops_at_repositories_an_agent_could_have_made() {
     let (app, _) = app("open-editor");

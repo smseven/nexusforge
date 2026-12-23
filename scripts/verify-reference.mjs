@@ -9,7 +9,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { resolve, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
-import { chromeOptions, serverBinary } from './lib/env.mjs';
+import { chromeOptions, serverBinary, watchPage } from './lib/env.mjs';
 
 const fixture = resolve('.nexus/reference-fixture');
 // 한글과 공백이 든 경로
@@ -99,7 +99,7 @@ try {
   browser = await chromium.launch(chromeOptions());
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
-  page.on('pageerror', (error) => errors.push(error.message));
+  watchPage(page, errors);
   await page.goto(base);
   await page.getByRole('tab', { name: '대화형 개발', exact: true }).click();
   await page.getByLabel('AI 엔진 선택', { exact: true }).selectOption('claude');

@@ -7,7 +7,7 @@ import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { resolve, join } from 'node:path';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
-import { chromeOptions, serverBinary } from './lib/env.mjs';
+import { chromeOptions, serverBinary, watchPage } from './lib/env.mjs';
 
 const fixture = resolve('.nexus/brief-fixture');
 const runtime = process.argv.includes('--host') ? 'host' : 'docker';
@@ -72,7 +72,7 @@ try {
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
   const page = await context.newPage();
   const errors = [];
-  page.on('pageerror', (error) => errors.push(error.message));
+  watchPage(page, errors);
   // 흔한 노트북 폭에서도 화면이 옆으로 넘치지 않고, 실행 버튼이 화면 안에 있다.
   const narrow = await browser.newPage({ viewport: { width: 1366, height: 768 } });
   await narrow.goto('http://127.0.0.1:4780');
@@ -361,7 +361,7 @@ try {
 
   // 새 탭에서 열면 새로 시작하되, 프로젝트 설정은 지난번에 적용한 내용을 불러온다.
   const fresh = await context.newPage();
-  fresh.on('pageerror', (error) => errors.push(error.message));
+  watchPage(fresh, errors);
   await fresh.goto('http://127.0.0.1:4780');
   await fresh.getByRole('button', { name: /^프로젝트 설정/ }).click();
   const again = fresh.getByRole('dialog', { name: '프로젝트 설정' });

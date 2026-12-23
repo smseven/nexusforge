@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
-import { chromeOptions } from './lib/env.mjs';
+import { chromeOptions, watchPage } from './lib/env.mjs';
 
 const report = JSON.parse(await readFile('.nexus/live-verification.json', 'utf8'));
 assert(report.passed, 'Run the live CLI fixture successfully first.');
@@ -11,7 +11,7 @@ const browser = await chromium.launch(chromeOptions());
 try {
   const page = await browser.newPage();
   const errors = [];
-  page.on('pageerror', (error) => errors.push(error.message));
+  watchPage(page, errors);
   await page.route('http://counter.test/**', async (route) => {
     const name = new URL(route.request().url()).pathname.slice(1) || 'index.html';
     if (!['index.html', 'styles.css', 'app.mjs', 'counter.mjs'].includes(name)) {

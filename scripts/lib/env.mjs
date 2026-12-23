@@ -44,3 +44,18 @@ export function chromePath() {
 export function chromeOptions() {
   return { headless: true, executablePath: chromePath() };
 }
+
+/**
+ * 페이지에서 난 오류를 `errors` 에 모은다: 스크립트 오류와, Studio 자신이 Content-Security-Policy 에 막힌 것.
+ * 정책에 막힌 것은 스크립트 오류로 잡히지 않고 콘솔에만 남는다. 화면이 정책 때문에 조용히 덜 동작하는 것을 놓치지 않게 한다.
+ * 격리 프레임(`about:srcdoc`, 에이전트가 만든 설계 문서)에서 막힌 것은 세지 않는다: 그 문서가 바깥을 부르지 못하게
+ * 막는 것은 의도한 동작이다.
+ */
+export function watchPage(page, errors) {
+  page.on('pageerror', (error) => errors.push(error.message));
+  page.on('console', (message) => {
+    if (message.type() !== 'error' || !/Content Security Policy/i.test(message.text())) return;
+    if ((message.location()?.url ?? '').startsWith('about:')) return;
+    errors.push(message.text());
+  });
+}

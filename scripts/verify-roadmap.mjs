@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process';
 import { delimiter, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
-import { chromeOptions, serverBinary } from './lib/env.mjs';
+import { chromeOptions, serverBinary, watchPage } from './lib/env.mjs';
 
 const PORT = 4790;
 const URL = `http://127.0.0.1:${PORT}`;
@@ -47,7 +47,7 @@ try {
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, acceptDownloads: true });
   const page = await context.newPage();
   const errors = [];
-  page.on('pageerror', (e) => errors.push(e.message));
+  watchPage(page, errors);
   await page.goto(URL);
 
   // ---------- SOP(시뮬레이션): 승인 카드, 반려와 다시 요청, 되돌리기 ----------

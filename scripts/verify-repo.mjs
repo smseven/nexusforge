@@ -8,7 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
-import { chromeOptions, serverBinary } from './lib/env.mjs';
+import { chromeOptions, serverBinary, watchPage } from './lib/env.mjs';
 import { chromium } from '../.nexus/browser-check/node_modules/playwright/index.mjs';
 
 const fixture = resolve('.nexus/repo-fixture');
@@ -126,7 +126,7 @@ try {
   browser = await chromium.launch(chromeOptions());
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
-  page.on('pageerror', (error) => errors.push(error.message));
+  watchPage(page, errors);
   const tab = (name) => page.locator('nav.tabs').getByRole('tab', { name });
   await page.goto('http://127.0.0.1:4779');
 
