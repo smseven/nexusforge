@@ -97,11 +97,54 @@ fn log_panics(data: &std::path::Path) {
     }));
 }
 
-/// 진행 중인 일을 멈추고 컨테이너를 정리한 뒤 앱을 끝낸다.
+/// 끝낼 때 정리(진행 중인 일 멈추기, 미리보기와 컨테이너 정리)를 기다리는 최대 시간. 서버는 멈추기를 15초까지 기다리고
+/// 그 뒤에 컨테이너를 치운다. Docker 가 답하지 않아 그보다 오래 걸리면 기다리지 않고 끝낸다.
+const QUIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// 끝내는 동안 창에 덮어 보여 줄 안내. 고정한 글이고, 페이지에서 받은 값은 넣지 않는다.
+const QUITTING_OVERLAY: &str = r#"(() => {
+  if (document.getElementById('nexus-quitting')) return;
+  const cover = document.createElement('div');
+  cover.id = 'nexus-quitting';
+  cover.setAttribute('role', 'alert');
+  cover.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;background:rgba(15,17,21,.86);color:#fff;font:600 18px system-ui,sans-serif;text-align:center;padding:24px';
+  const title = document.createElement('div');
+  title.textContent = 'NexusForge 를 끝내는 중입니다';
+  const note = document.createElement('div');
+  note.style.cssText = 'font-weight:400;font-size:14px;opacity:.85';
+  note.textContent = '진행 중인 작업을 멈춤으로 저장하고 컨테이너를 정리하고 있습니다. 끝나면 창이 닫힙니다.';
+  cover.append(title, note);
+  document.body.append(cover);
+})();"#;
+
+/// 끝내는 중임을 창에 보여 준다: 제목을 바꾸고 화면을 안내로 덮는다. 정리가 몇 초에서 수십 초 걸릴 수 있어,
+/// 아무 표시가 없으면 닫기가 먹지 않은 것처럼 보인다. 보여 주지 못해도 끝내기는 이어 간다.
+fn show_quitting(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.set_title("NexusForge Studio · 끝내는 중…");
+        let _ = window.eval(QUITTING_OVERLAY);
+    }
+}
+
+/// 진행 중인 일을 멈추고 컨테이너를 정리한 뒤 앱을 끝낸다. 그동안 창에 끝내는 중임을 보여 주고,
+/// 정리가 [`QUIT_LIMIT`] 안에 끝나지 않으면 그 사실을 알린 뒤 끝낸다(창을 끝없이 붙잡지 않는다).
 fn quit(app: AppHandle, control: Control) {
+    show_quitting(&app);
     tauri::async_runtime::spawn(async move {
-        control.shutdown().await;
-        app.exit(0);
+        if tokio::time::timeout(QUIT_LIMIT, control.shutdown()).await.is_ok() {
+            return app.exit(0);
+        }
+        eprintln!("정리를 {}초 안에 끝내지 못해 그대로 끝냅니다", QUIT_LIMIT.as_secs());
+        let after = app.clone();
+        app.dialog()
+            .message(format!(
+                "정리를 {}초 안에 끝내지 못했습니다(Docker 가 답하지 않을 수 있습니다). 작업은 멈춤으로 저장되어 다음에 이어서 할 수 있습니다. \
+남은 샌드박스 컨테이너는 마지막 명령 뒤 10분쯤 지나면 스스로 끝납니다.",
+                QUIT_LIMIT.as_secs()
+            ))
+            .title("NexusForge 를 끝냅니다")
+            .kind(MessageDialogKind::Warning)
+            .show(move |_| after.exit(0));
     });
 }
 
