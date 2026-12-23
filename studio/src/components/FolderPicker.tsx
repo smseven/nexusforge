@@ -33,16 +33,19 @@ export function FolderPicker({
   const dialog = useDialog<HTMLDivElement>(onClose);
   // 마지막으로 보낸 요청의 번호. 늦게 도착한 앞선 요청의 답이 나중에 고른 폴더의 목록을 덮어쓰지 않게 한다.
   const latest = useRef(0);
+  // 사람이 경로 칸을 고친 횟수. 목록을 읽는 사이에 사람이 경로를 적었으면, 늦게 온 답이 그 글을 덮어쓰지 않게 한다
+  const edits = useRef(0);
 
   const go = (path?: string) => {
     const ticket = ++latest.current;
+    const editsBefore = edits.current;
     setLoading(true);
     return api
       .folders(path)
       .then((r) => {
         if (ticket !== latest.current) return;
         setListing(r);
-        setTyped(r.path);
+        if (editsBefore === edits.current) setTyped(r.path);
         setQuery('');
         setError(null);
       })
@@ -55,6 +58,7 @@ export function FolderPicker({
   useEffect(() => {
     const start = initial?.trim();
     const ticket = ++latest.current;
+    const editsBefore = edits.current;
     setLoading(true);
     api
       .folders(start || undefined)
@@ -62,7 +66,7 @@ export function FolderPicker({
       .then((r) => {
         if (ticket !== latest.current) return;
         setListing(r);
-        setTyped(r.path);
+        if (editsBefore === edits.current) setTyped(r.path);
       })
       .catch((e: Error) => ticket === latest.current && setError(e.message))
       .finally(() => ticket === latest.current && setLoading(false));
@@ -100,7 +104,10 @@ export function FolderPicker({
             <input
               className="goal"
               value={typed}
-              onChange={(e) => setTyped(e.target.value)}
+              onChange={(e) => {
+                edits.current += 1;
+                setTyped(e.target.value);
+              }}
               placeholder="전체 경로를 적고 Enter"
               aria-label="폴더 경로"
               spellCheck={false}
