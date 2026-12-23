@@ -381,6 +381,42 @@ fn a_worktree_head_attached_to_a_branch_is_refused_and_the_guidance_keeps_that_b
     }
 }
 
+/// 같은 원본 저장소에 연결한 실행들은 서로 기다리지 않고 동시에 변경 조회·체크포인트·커밋을 한다(잠금은 실행마다 따로다).
+/// 객체 저장소와 참조를 함께 쓰지만 부딪히지 않고, 실행마다 자기 결과 브랜치에 자기 커밋만 쌓인다.
+#[test]
+fn runs_on_the_same_repository_work_at_the_same_time() {
+    let source = source_repo("parallel-runs");
+    let before = (git(&source, &["status", "--porcelain"]), git(&source, &["rev-parse", "HEAD"]));
+    let runs: Vec<(String, repo::RepoLink, PathBuf)> = (0..4)
+        .map(|n| {
+            let id = format!("{n:012x}");
+            let run_dir = temp(&format!("parallel-runs-{n}"));
+            let link = repo::attach(&source, &run_dir, &id).unwrap();
+            (id, link, run_dir.join("workspace"))
+        })
+        .collect();
+    const ROUNDS: usize = 5;
+    std::thread::scope(|scope| {
+        for (id, link, workspace) in &runs {
+            scope.spawn(move || {
+                for round in 0..ROUNDS {
+                    write(workspace, &format!("src/{id}-{round}.mjs"), &format!("export const v = {round};\n"));
+                    link.checkpoint(workspace).unwrap_or_else(|e| panic!("{id} checkpoint {round}: {e:#}"));
+                    let changes = link.changes(workspace).unwrap_or_else(|e| panic!("{id} changes {round}: {e:#}"));
+                    assert_eq!(changes.files.len(), 1, "{id} {round}");
+                    link.commit(workspace, &format!("{id} {round}"), &changes.tree, false).unwrap_or_else(|e| panic!("{id} commit {round}: {e:#}"));
+                }
+            });
+        }
+    });
+    for (id, link, _) in &runs {
+        let subjects = git(&source, &["log", "--format=%s", &link.branch, "--not", "main"]);
+        let expected: Vec<String> = (0..ROUNDS).rev().map(|round| format!("{id} {round}")).collect();
+        assert_eq!(subjects.lines().collect::<Vec<_>>(), expected, "{id}");
+    }
+    assert_eq!((git(&source, &["status", "--porcelain"]), git(&source, &["rev-parse", "HEAD"])), before, "원본의 작업 트리와 HEAD 는 그대로다");
+}
+
 #[test]
 fn author_with_angle_brackets_is_refused() {
     let (source, _origin, link, workspace) = linked("bad-author");

@@ -379,8 +379,26 @@ fn scan_added_lines(diff: &str) -> Vec<SecretFinding> {
     found
 }
 
-/// worktree 스테이징·커밋·변경 조회가 동시에 돌아 `.git/index.lock` 이 부딪히지 않게 직렬화한다.
-static GIT_WORKTREE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 실행마다 따로 두는 잠금. 열쇠는 실행 기록 폴더 아래의 경로다(작업 폴더의 표기가 달라도 같은 실행이면 같은 잠금이다).
+/// 전역 잠금 하나로 모든 실행을 줄 세우지 않는다: 큰 저장소의 변경 조회가 다른 실행의 조회와 커밋을 기다리게 하지 않는다.
+static RUN_LOCKS: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>> =
+    std::sync::Mutex::new(None);
+
+/// `key` 의 잠금. 처음 부르면 만든다.
+fn run_lock(key: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    let mut locks = RUN_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.get_or_insert_with(Default::default).entry(key.to_path_buf()).or_default().clone()
+}
+
+/// 실행을 지울 때 그 실행의 잠금을 버린다. 누가 쥐고 있어도 그쪽 일은 끝까지 간다.
+fn forget_run_locks(keys: &[PathBuf]) {
+    let mut locks = RUN_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(locks) = locks.as_mut() {
+        for key in keys {
+            locks.remove(key);
+        }
+    }
+}
 
 /// 원본 저장소(`dir`)에서 실행하는 git. 작업 폴더에는 쓰지 않는다(`RepoLink::git`).
 fn git(dir: &Path, hooks_off: Option<&Path>) -> Command {
@@ -721,6 +739,19 @@ impl RepoLink {
         Self { source, base, base_branch, branch, dirty, hooks_off, admin }
     }
 
+    /// 이 실행의 작업 폴더를 다루는 git(스테이징, 커밋, 변경 조회, 되돌리기)을 한 번에 하나씩만 돌게 하는 잠금.
+    /// 작업 폴더마다 인덱스가 따로 있어(`index.lock`) 다른 실행과는 부딪히지 않는다. 함께 쓰는 객체 저장소와 참조는
+    /// git 이 스스로 잠그고, 실행마다 옮기는 참조(결과 브랜치, 작업 폴더의 HEAD)가 다르다.
+    fn worktree_lock(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
+        run_lock(&self.hooks_off)
+    }
+
+    /// 이 실행의 결과 브랜치 올리기를 한 번에 하나씩만 돌게 하는 잠금. 겹친 요청이 원격 추적 브랜치를 엇갈려 적지 않게 한다.
+    /// 올리기는 오래 걸릴 수 있어(시간 제한까지) 작업 폴더 잠금과 따로 둔다: 올리는 동안에도 변경 조회는 된다.
+    fn push_lock(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
+        run_lock(&self.hooks_off.join("push"))
+    }
+
     /// 고정한 worktree 관리 폴더. 지금도 이 작업 폴더를 가리키는지 매번 확인한다.
     fn admin(&self, workspace: &Path) -> Result<&Path> {
         let admin = self.admin.as_ref().map_err(|e| anyhow!("{e}"))?;
@@ -854,7 +885,8 @@ impl RepoLink {
             Ok(listed) => listed,
             Err(_) => {
                 // 인덱스에 남은 UTF-8 이 아닌 이름 때문이면 인덱스를 HEAD 로 다시 만들고 한 번 더 본다.
-                let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let lock = self.worktree_lock();
+                let _lock = lock.lock().unwrap_or_else(|e| e.into_inner());
                 self.readable_index(workspace)?;
                 listed()?
             }
@@ -962,7 +994,8 @@ impl RepoLink {
 
     /// 체크포인트용: (작업 폴더 내용의 해시 앞 12자리, 가져온 뒤 바뀐 파일 수)
     pub fn checkpoint(&self, workspace: &Path) -> Result<(String, usize)> {
-        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.worktree_lock();
+        let _lock = lock.lock().unwrap_or_else(|e| e.into_inner());
         let tree = self.stage(workspace)?;
         let changed = self.changed_since(workspace, &self.base)?.len();
         Ok((tree.chars().take(12).collect(), changed))
@@ -970,7 +1003,8 @@ impl RepoLink {
 
     /// 가져온 뒤 바뀐 파일 중 지금 있는 것(삭제된 것 제외)
     pub fn changed_paths(&self, workspace: &Path) -> Result<Vec<String>> {
-        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.worktree_lock();
+        let _lock = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.stage(workspace)?;
         Ok(self
             .changed_since(workspace, &self.base)?
@@ -1019,6 +1053,7 @@ impl RepoLink {
         }
         std::fs::remove_dir_all(workspace).context("작업 폴더를 지우지 못했습니다")?;
         std::fs::remove_dir_all(admin).context("작업 폴더(worktree)를 원본 저장소에서 떼어 내지 못했습니다")?;
+        forget_run_locks(&[self.hooks_off.clone(), self.hooks_off.join("push")]);
         Ok(())
     }
 
@@ -1028,7 +1063,8 @@ impl RepoLink {
         if tree.len() < 12 || !tree.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("체크포인트 식별자가 아닙니다");
         }
-        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.worktree_lock();
+        let _lock = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut cmd = self.git(workspace)?;
         cmd.args(["rev-parse", "--verify", "-q", &format!("{tree}^{{tree}}")]);
         let full = line(cmd).map_err(|_| anyhow!("이 체크포인트의 내용이 저장소에 더는 없습니다(git 이 오래된 객체를 정리했습니다)"))?;
@@ -1178,7 +1214,8 @@ impl RepoLink {
         if tree.len() < 12 || !tree.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("체크포인트 식별자가 아닙니다");
         }
-        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.worktree_lock();
+        let _lock = lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.stage(workspace)?;
         let mut cmd = self.git(workspace)?;
         cmd.args(["diff", "--no-renames", "--ignore-submodules=none", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", tree, &now]);
@@ -1187,14 +1224,16 @@ impl RepoLink {
 
     /// 아직 커밋하지 않은 변경 파일 수. 목록에 표시할 때 쓴다(diff 는 만들지 않는다).
     pub fn uncommitted(&self, workspace: &Path) -> Result<usize> {
-        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.worktree_lock();
+        let _lock = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.stage(workspace)?;
         Ok(self.changed_since(workspace, "HEAD")?.len())
     }
 
     /// 아직 커밋하지 않은 변경과 그 diff
     pub fn changes(&self, workspace: &Path) -> Result<Changes> {
-        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.worktree_lock();
+        let _lock = lock.lock().unwrap_or_else(|e| e.into_inner());
         let tree = self.stage(workspace)?;
         let head = self.head(workspace)?;
         let files = self.changed_since(workspace, "HEAD")?;
@@ -1241,7 +1280,8 @@ impl RepoLink {
         if let Some(author) = author {
             author.validate()?;
         }
-        let _lock = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.worktree_lock();
+        let _lock = lock.lock().unwrap_or_else(|e| e.into_inner());
         let message = message.trim();
         if message.is_empty() {
             bail!("커밋 메시지를 입력하세요");
@@ -1547,6 +1587,9 @@ impl RepoLink {
     #[doc(hidden)]
     pub fn push_result_within(&self, remote: &str, harness_commits: &[String], limit: Duration) -> Result<Pushed> {
         check_remote(remote)?;
+        // 같은 실행의 올리기가 겹치면 뒤의 것은 앞의 것이 끝난 뒤에 결과 브랜치를 다시 읽고 올린다.
+        let lock = self.push_lock();
+        let _lock = lock.lock().unwrap_or_else(|e| e.into_inner());
         let branch_ref = self.result_ref()?;
         let url = self.push_url(remote)?;
         let commit = self.source_rev(&branch_ref).ok_or_else(|| anyhow!("아직 결과 브랜치 '{}' 에 커밋한 것이 없습니다", self.branch))?;
@@ -1779,6 +1822,25 @@ mod tests {
         let text = hide_url("fatal: unable to access 'https://h.example/x.git/': y", "https://user:tok@h.example/x.git", "far");
         assert_eq!(text, "fatal: unable to access '<far 의 주소>/': y");
         assert_eq!(hide_url("see https://a:b@other/x", "C:/r", "o"), "see https://other/x");
+    }
+
+    /// 잠금은 실행마다 따로다: 같은 실행은 같은 잠금을, 다른 실행은 다른 잠금을 받는다. 한 실행의 잠금을 쥐고 있어도
+    /// 다른 실행의 잠금은 바로 잡힌다. 올리기 잠금은 같은 실행의 작업 폴더 잠금과도 따로다.
+    #[test]
+    fn locks_are_per_run_not_global() {
+        let base = std::env::temp_dir().join(format!("nexus-run-locks-{}", std::process::id()));
+        let link = |run: &str| RepoLink::restore("/nowhere".into(), "0".repeat(40), None, format!("nexus/{run}"), 0, &base.join(run));
+        let (a, same, b) = (link("a"), link("a"), link("b"));
+        assert!(std::sync::Arc::ptr_eq(&a.worktree_lock(), &same.worktree_lock()), "같은 실행은 같은 잠금");
+        assert!(!std::sync::Arc::ptr_eq(&a.worktree_lock(), &b.worktree_lock()), "다른 실행은 다른 잠금");
+        assert!(!std::sync::Arc::ptr_eq(&a.worktree_lock(), &a.push_lock()), "올리기 잠금은 따로");
+        let held = a.worktree_lock();
+        let _guard = held.lock().unwrap();
+        assert!(same.worktree_lock().try_lock().is_err(), "같은 실행은 기다린다");
+        assert!(b.worktree_lock().try_lock().is_ok(), "다른 실행은 기다리지 않는다");
+        assert!(a.push_lock().try_lock().is_ok(), "작업 폴더를 다루는 동안에도 올리기 잠금은 잡힌다");
+        forget_run_locks(&[a.hooks_off.clone(), a.hooks_off.join("push"), b.hooks_off.clone()]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
