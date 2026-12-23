@@ -41,6 +41,10 @@
 - 저장소 지침(AGENTS.md, CLAUDE.md)은 실행을 시작할 때 하네스가 한 번 읽어 실행 기록 폴더(`instructions.json`)에 고정한다. 에이전트가 실행 도중 고친 지침을 규칙으로 쓰지 않으며, 내용을 이벤트나 감사 로그에 싣지 않는다.
 - 스킬은 실행 설정 스냅샷(`run.json`)에 본문과 참조 파일까지 고정한다. SOP·스냅샷에 새 필드를 더할 때는 기본값이면 싣지 않게 해(`skip_serializing_if`), 예전 스냅샷의 해시가 그대로 맞게 한다.
 
+## 문서
+
+`README.md` 는 무엇인지, 구성, 실행 방법, 문서 목록만 둔다. 동작과 사용법의 상세는 `docs/` 의 문서에 적는다(API 는 `docs/api.md`, 검증 스크립트는 `docs/verification.md`, 알려진 한계는 `docs/status.md` 등). 기능을 바꿨으면 해당 문서를 함께 고치고, 새 문서를 만들면 README 의 문서 목록에 더한다.
+
 ## 이벤트 계약을 바꿀 때
 
 `EventBody`(Rust)와 `RunEventBody`(`studio/src/lib/types.ts`)를 함께 고친다. `HookExecutionResult`, `DiagnosticItem` 의 필드명은 설계서와 맞춘 snake_case 를 유지한다.
