@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { clipLine, copyText } from './ui';
+import { clipLine, copyText, draftingLabel } from './ui';
 
 describe('clipLine', () => {
   it('첫 줄만 쓰고 짧으면 그대로 둔다', () => {
@@ -33,5 +33,17 @@ describe('copyText', () => {
     expect(await copyText('hello')).toBe(false);
     vi.stubGlobal('navigator', {});
     expect(await copyText('hello')).toBe(false);
+  });
+});
+
+describe('draftingLabel', () => {
+  it('종류를 화면의 이름으로 바꾸고 대상을 붙인다', () => {
+    expect(draftingLabel({ actions: 1, kind: 'write', target: 'src/app.mjs' })).toBe('쓰기 src/app.mjs');
+    expect(draftingLabel({ actions: 3, kind: 'run', target: 'node --test' })).toBe('실행 node --test (3번째 행동)');
+  });
+
+  it('대상이 없으면 종류만, 모르는 종류는 적힌 그대로 보인다', () => {
+    expect(draftingLabel({ actions: 1, kind: 'say', target: '' })).toBe('말하기');
+    expect(draftingLabel({ actions: 2, kind: 'finding', target: '' })).toBe('finding (2번째 행동)');
   });
 });

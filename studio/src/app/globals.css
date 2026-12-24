@@ -2789,6 +2789,15 @@ select:focus-visible,
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
+/* 엔진이 적고 있는 행동. 경로나 명령이 길어도 줄을 밀어내지 않게 자른다. */
+.call-drafting {
+  display: inline-block;
+  max-width: 38ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
 .call-status i {
   width: 7px;
   height: 7px;

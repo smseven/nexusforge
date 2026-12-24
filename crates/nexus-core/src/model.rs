@@ -511,6 +511,9 @@ pub struct Progress {
     pub step_id: String,
     pub iteration: u32,
     pub bytes: u64,
+    /// 엔진이 지금 적고 있는 행동(종류와 대상만, 내용은 없다). 조각으로 답하는 엔진에서만 있다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drafting: Option<crate::drafting::Drafting>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

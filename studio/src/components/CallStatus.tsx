@@ -4,12 +4,14 @@ import { useEffect, useState } from 'react';
 
 import type { RunView } from '@/lib/runState';
 import type { CallProgress } from '@/lib/types';
+import { draftingLabel } from '@/lib/ui';
 
 const bytesLabel = (n: number) => (n >= 1_048_576 ? `${(n / 1_048_576).toFixed(1)}MB` : n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`);
 
 /**
  * 답을 기다리는 엔진 호출: 몇 번째 왕복인지, 얼마나 기다렸는지, 지금까지 받은 양.
  * 받은 양은 엔진이 흘려보내는 진행 출력(stream-json)이 있을 때만 늘어난다.
+ * 그런 엔진이면 지금 답에 적고 있는 행동(종류와 대상)도 보여 준다. 적고 있는 것이지 실행한 것이 아니다.
  */
 export function CallStatus({ call, progress }: { call: RunView['call']; progress: CallProgress | null }) {
   const [now, setNow] = useState(() => Date.now());
@@ -21,7 +23,9 @@ export function CallStatus({ call, progress }: { call: RunView['call']; progress
   }, [call]);
   if (!call) return null;
   const seconds = Math.max(0, Math.floor((now - call.ts) / 1000));
-  const bytes = progress && progress.stepId === call.stepId && progress.iteration === call.iteration ? progress.bytes : 0;
+  const mine = progress && progress.stepId === call.stepId && progress.iteration === call.iteration ? progress : null;
+  const bytes = mine?.bytes ?? 0;
+  const drafting = mine?.drafting ? draftingLabel(mine.drafting) : null;
   return (
     <span
       className="call-status"
@@ -31,6 +35,7 @@ export function CallStatus({ call, progress }: { call: RunView['call']; progress
       <i aria-hidden />
       {call.iteration}/{call.maxIterations}회차 · {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
       {bytes > 0 ? ` · ${bytesLabel(bytes)} 수신` : ' · 응답 대기'}
+      {drafting && <span className="call-drafting" title="엔진이 지금 답에 적고 있는 행동입니다. 답이 다 온 뒤에 하네스가 검사하고 실행합니다."> · 적는 중: {drafting}</span>}
     </span>
   );
 }

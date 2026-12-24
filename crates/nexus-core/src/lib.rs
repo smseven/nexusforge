@@ -7,6 +7,7 @@ pub mod chat;
 pub mod checkpoint;
 pub mod config;
 pub mod content;
+pub mod drafting;
 pub mod engine;
 pub mod engines;
 pub mod export;

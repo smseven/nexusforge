@@ -16,6 +16,9 @@ use crate::hooks::{kill_tree, own_group, read_capped_with, shell, TreeGuard};
 /// 엔진 답에서 남겨 둘 최대 크기(바이트). 정상적인 답은 이보다 훨씬 작다.
 const ENGINE_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
+/// 엔진이 답하는 동안 받은 것을 알려 받는 함수: (새로 받은 바이트 수, 표준 출력의 조각 또는 빈 조각).
+pub type Observer<'a> = dyn Fn(u64, &[u8]) + Send + Sync + 'a;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputKind {
@@ -381,9 +384,10 @@ pub trait ChatModel: Send + Sync {
         bail!("이 엔진은 이미지나 문서를 받을 수 없습니다. 글 파일만 넘길 수 있습니다")
     }
 
-    /// `complete_with` 와 같고, 답을 받는 동안 새로 받은 바이트 수를 `on_bytes` 로 알려 준다.
-    async fn complete_observed(&self, prompt: &str, media: &[MediaInput], on_bytes: &(dyn Fn(u64) + Send + Sync)) -> Result<String> {
-        let _ = on_bytes;
+    /// `complete_with` 와 같고, 답을 받는 동안 `on_output` 으로 알려 준다: 새로 받은 바이트 수와, 그것이 표준 출력이면
+    /// 그 조각(표준 오류면 빈 조각). 조각은 진행 표시에만 쓴다([`crate::drafting`]).
+    async fn complete_observed(&self, prompt: &str, media: &[MediaInput], on_output: &Observer<'_>) -> Result<String> {
+        let _ = on_output;
         self.complete_with(prompt, media).await
     }
 }
@@ -418,7 +422,7 @@ fn error_detail(text: &str) -> String {
 
 impl CliModel {
     /// 명령을 실행해 `input` 을 표준 입력으로 주고 표준 출력을 돌려준다. 실패와 시간 초과는 오류로 돌려준다.
-    async fn run(&self, command: &str, input: Vec<u8>, on_bytes: &(dyn Fn(u64) + Send + Sync)) -> Result<String> {
+    async fn run(&self, command: &str, input: Vec<u8>, on_output: &Observer<'_>) -> Result<String> {
         let hint = self.spec.login_hint.clone().unwrap_or_default();
         let mut child = own_group(&mut shell(command))
             .current_dir(&self.cwd)
@@ -434,6 +438,8 @@ impl CliModel {
         let mut stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
+        let on_stdout = |chunk: &[u8]| on_output(chunk.len() as u64, chunk);
+        let on_stderr = |chunk: &[u8]| on_output(chunk.len() as u64, &[]);
         let work = async {
             let write = async {
                 let _ = stdin.write_all(&input).await;
@@ -443,8 +449,8 @@ impl CliModel {
             let (_, out, err, status) =
                 tokio::join!(
                     write,
-                    read_capped_with(stdout, ENGINE_OUTPUT_LIMIT, on_bytes),
-                    read_capped_with(stderr, ENGINE_OUTPUT_LIMIT, on_bytes),
+                    read_capped_with(stdout, ENGINE_OUTPUT_LIMIT, &on_stdout),
+                    read_capped_with(stderr, ENGINE_OUTPUT_LIMIT, &on_stderr),
                     child.wait()
                 );
             (status, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
@@ -505,7 +511,7 @@ impl ChatModel for CliModel {
     }
 
     async fn complete(&self, prompt: &str) -> Result<String> {
-        self.complete_observed(prompt, &[], &|_| {}).await
+        self.complete_observed(prompt, &[], &|_, _| {}).await
     }
 
     fn media_kinds(&self) -> Vec<Kind> {
@@ -513,10 +519,10 @@ impl ChatModel for CliModel {
     }
 
     async fn complete_with(&self, prompt: &str, media: &[MediaInput]) -> Result<String> {
-        self.complete_observed(prompt, media, &|_| {}).await
+        self.complete_observed(prompt, media, &|_, _| {}).await
     }
 
-    async fn complete_observed(&self, prompt: &str, media: &[MediaInput], on_bytes: &(dyn Fn(u64) + Send + Sync)) -> Result<String> {
+    async fn complete_observed(&self, prompt: &str, media: &[MediaInput], on_output: &Observer<'_>) -> Result<String> {
         let hint = self.spec.login_hint.clone().unwrap_or_default();
         if !media.is_empty() {
             let Some(spec) = &self.spec.attachments else {
@@ -526,10 +532,10 @@ impl ChatModel for CliModel {
                 bail!("{} 은(는) {} 을(를) 받을 수 없습니다", self.spec.name, bad.kind.label());
             }
             let MediaMode::Messages = spec.mode;
-            let out = self.run(&spec.command, messages_input(prompt, media), on_bytes).await?;
+            let out = self.run(&spec.command, messages_input(prompt, media), on_output).await?;
             return stream_answer(&out, &hint);
         }
-        let out = self.run(&self.spec.command, prompt.as_bytes().to_vec(), on_bytes).await?;
+        let out = self.run(&self.spec.command, prompt.as_bytes().to_vec(), on_output).await?;
         match self.spec.output {
             OutputKind::Text => Ok(out.trim().to_string()),
             OutputKind::Stream => stream_answer(&out, &hint),
@@ -750,14 +756,33 @@ name = "X"
     async fn stream_output_reports_bytes_and_returns_the_last_result() {
         let command = "node -e \"process.stdin.resume().on('end',()=>{console.log(JSON.stringify({type:'stream_event',x:'a'.repeat(50)}));console.log(JSON.stringify({type:'result',result:' 답 ',is_error:false}))})\"";
         let seen = std::sync::atomic::AtomicU64::new(0);
+        let stdout = std::sync::Mutex::new(Vec::new());
         let out = spec(command, OutputKind::Stream)
-            .complete_observed("x", &[], &|n| {
+            .complete_observed("x", &[], &|n, chunk| {
                 seen.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                stdout.lock().unwrap().extend_from_slice(chunk);
             })
             .await
             .unwrap();
         assert_eq!(out, "답");
         assert!(seen.load(std::sync::atomic::Ordering::SeqCst) > 80);
+        // 관찰 함수는 표준 출력의 조각을 그대로 받는다.
+        let stdout = String::from_utf8(stdout.into_inner().unwrap()).unwrap();
+        assert!(stdout.contains("\"type\":\"stream_event\"") && stdout.contains("\"type\":\"result\""), "{stdout}");
+    }
+
+    /// 조각으로 답하는 엔진에서, 받는 중인 답의 행동을 읽을 수 있다. 표준 오류는 조각으로 오지 않는다.
+    #[tokio::test]
+    async fn the_observer_can_follow_the_action_being_drafted() {
+        let script = "const d=t=>console.log(JSON.stringify({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:t}}}));\
+process.stdin.resume().on('end',()=>{console.error('{\\\"type\\\":\\\"stream_event\\\"} noise on stderr');\
+d('{\\\"actions\\\":[{\\\"type\\\":\\\"write\\\",');d('\\\"path\\\":\\\"src/app.mjs\\\",\\\"content\\\":\\\"secret body');\
+console.log(JSON.stringify({type:'result',result:'{}',is_error:false}))})";
+        let command = format!("node -e \"{script}\"");
+        let draft = std::sync::Mutex::new(crate::drafting::Draft::default());
+        spec(&command, OutputKind::Stream).complete_observed("x", &[], &|_, chunk| draft.lock().unwrap().push(chunk)).await.unwrap();
+        let seen = draft.into_inner().unwrap().current().unwrap();
+        assert_eq!((seen.actions, seen.kind.as_str(), seen.target.as_str()), (1, "write", "src/app.mjs"));
     }
 
     #[tokio::test]

@@ -103,6 +103,32 @@ export function useStickToBottom<T extends HTMLElement>(change: unknown) {
   return { ref, onScroll, stick };
 }
 
+/** 엔진이 적고 있는 행동의 종류를 화면에 보일 이름 */
+const DRAFTING_KIND: Record<string, string> = {
+  say: '말하기',
+  read: '읽기',
+  list: '폴더 보기',
+  search: '검색',
+  write: '쓰기',
+  edit: '고치기',
+  run: '실행',
+  skill: '스킬 읽기',
+  remember: '기억',
+  attachment: '붙인 자료 읽기',
+  reference: '참조 문서 읽기',
+};
+
+/**
+ * 답을 받는 중에 엔진이 적고 있는 행동을 한 줄로: "쓰기 src/app.mjs (3번째 행동)".
+ * 아직 실행한 것이 아니라 엔진이 답에 적고 있는 것이다. 모르는 종류는 적힌 그대로 보인다.
+ */
+export function draftingLabel(drafting: { actions: number; kind: string; target: string }): string {
+  const kind = DRAFTING_KIND[drafting.kind] ?? drafting.kind;
+  const target = drafting.target ? ` ${drafting.target}` : '';
+  const order = drafting.actions > 1 ? ` (${drafting.actions}번째 행동)` : '';
+  return `${kind}${target}${order}`;
+}
+
 /** 한 줄 글을 `max` 자 안에서 자른다. 단어 중간이 아니라 공백에서 끊고, 잘랐으면 말줄임표를 붙인다. */
 export function clipLine(text: string, max: number): string {
   const line = text.split(/\r?\n/)[0].trim();

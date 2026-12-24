@@ -569,6 +569,18 @@ export interface CallProgress {
   stepId: string;
   iteration: number;
   bytes: number;
+  /** 엔진이 지금 적고 있는 행동(종류와 대상만). 조각으로 답하는 엔진에서만 온다. 아직 실행된 것이 아니다. */
+  drafting?: Drafting;
+}
+
+/** 답을 받는 중에 읽어 낸, 엔진이 적고 있는 행동. 기록에는 남지 않는다. */
+export interface Drafting {
+  /** 지금까지 적기 시작한 행동의 수(지금 것 포함) */
+  actions: number;
+  /** 행동의 종류(`write`, `run` 등) */
+  kind: string;
+  /** 대상: 경로, 명령, 검색어, 이름. 없으면 빈 글 */
+  target: string;
 }
 
 /** 대기 중인 승인의 검토 자료 */

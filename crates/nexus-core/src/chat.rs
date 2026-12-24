@@ -1252,12 +1252,16 @@ Now reply with the next JSON object."#,
             });
             let bytes = AtomicU64::new(0);
             let last_sent = Mutex::new(Instant::now());
-            let on_bytes = |n: u64| {
+            // 받는 중인 답에서 지금 적고 있는 행동을 읽는다. 화면의 진행 표시에만 쓰고, 실행은 답이 다 온 뒤에 한다.
+            let draft = Mutex::new(crate::drafting::Draft::default());
+            let on_bytes = |n: u64, stdout: &[u8]| {
                 let total = bytes.fetch_add(n, Ordering::Relaxed) + n;
+                let mut draft = draft.lock().unwrap_or_else(|e| e.into_inner());
+                draft.push(stdout);
                 let mut last = last_sent.lock().unwrap();
                 if last.elapsed() >= PROGRESS_EVERY {
                     *last = Instant::now();
-                    run.send_progress(Progress { step_id: sid.to_string(), iteration, bytes: total });
+                    run.send_progress(Progress { step_id: sid.to_string(), iteration, bytes: total, drafting: draft.current() });
                 }
             };
             // SOP 중단 요청은 엔진 응답을 기다리지 않는다. future 를 버리면 CLI 프로세스도 종료된다(kill_on_drop).

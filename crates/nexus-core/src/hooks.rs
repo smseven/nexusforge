@@ -107,11 +107,11 @@ pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: R, limi
     read_capped_with(reader, limit, &|_| {}).await
 }
 
-/// `read_capped` 와 같고, 읽을 때마다 읽은 바이트 수를 `on_bytes` 로 알려 준다.
+/// `read_capped` 와 같고, 읽을 때마다 방금 읽은 조각을 `on_chunk` 로 알려 준다.
 pub(crate) async fn read_capped_with<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
-    on_bytes: &(dyn Fn(u64) + Send + Sync),
+    on_chunk: &(dyn Fn(&[u8]) + Send + Sync),
 ) -> Vec<u8> {
     let (head_max, tail_max) = (limit / 4, limit - limit / 4);
     let mut head: Vec<u8> = Vec::new();
@@ -123,7 +123,7 @@ pub(crate) async fn read_capped_with<R: tokio::io::AsyncRead + Unpin>(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        on_bytes(n as u64);
+        on_chunk(&buffer[..n]);
         let mut chunk = &buffer[..n];
         if head.len() < head_max {
             let take = chunk.len().min(head_max - head.len());
