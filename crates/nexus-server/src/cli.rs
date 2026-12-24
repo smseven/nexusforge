@@ -40,6 +40,7 @@ nexusforge remote role <id> <member|viewer> | revoke <연결 id>
 
 서버는 PORT(기본 4777)의 127.0.0.1 에서 찾는다. 떠 있지 않으면 sops, engines, run 은 서버를 띄워 쓰고 끝나면 끈다.
 승인 게이트는 사람이 답한다: 터미널에서 돌리면 묻고, 사람이 없으면(스크립트, CI) 멈춤으로 남기고 종료 코드 3 으로 끝난다.
+PowerShell 에서는 @ 로 시작하는 인자를 따옴표로 감싼다: --goal '@goal.md'
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -586,6 +587,8 @@ mod tests {
         for word in ["--yes", "--approve", "commit", "push"] {
             assert!(!HELP.contains(word), "도움말에 {word} 이(가) 있다");
         }
+        // 목표를 파일로 주는 법을 PowerShell 에서 그대로 따라 하면 명령이 실행되기 전에 오류가 난다. 도움말이 알려 준다.
+        assert!(HELP.contains("--goal '@goal.md'") && HELP.contains("PowerShell"));
     }
 
     #[test]
