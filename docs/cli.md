@@ -3,9 +3,34 @@
 화면 없이 터미널에서 쓰는 명령이다. 서버 실행 파일 `nexusforge` 의 하위 명령이고, 인자가 없으면 지금처럼 서버를 띄운다.
 설계와 그렇게 정한 이유는 [설계 문서](superpowers/specs/2026-12-24-headless-cli-design.md)에 있다.
 
-```sh
-cargo build -p nexus-server        # target/debug/nexusforge(.exe)
+## 실행하는 법
 
+`nexusforge` 는 설치되는 명령이 아니라 빌드 결과물이다. 저장소 폴더에서 빌드한 뒤 경로를 붙여 실행한다. 아래의 예시는
+짧게 `nexusforge` 로만 적었다.
+
+```sh
+cargo build -p nexus-server
+
+# Windows (PowerShell)
+.\target\debug\nexusforge.exe sops
+
+# macOS, Linux
+./target/debug/nexusforge sops
+
+# 빌드와 실행을 한 번에. `--` 뒤가 nexusforge 에 넘어가는 인자다.
+cargo run -p nexus-server -- sops
+```
+
+- 이름만으로 쓰려면 `target/debug` 를 PATH 에 넣거나 실행 파일을 PATH 에 있는 폴더로 복사한다. 어느 폴더에서 실행하든
+  콘텐츠(SOP, 스킬, `harness.toml`)는 `NEXUS_ROOT`(기본은 현재 폴더)에서 읽으므로, 저장소 밖에서 실행할 때는 `NEXUS_ROOT` 를
+  저장소 폴더로 준다.
+- PowerShell 에서는 `@` 로 시작하는 인자를 따옴표로 감싼다: `--goal '@goal.md'`. 감싸지 않으면 PowerShell 이 `@goal` 을
+  변수 펼치기로 읽어 명령을 실행하기도 전에 오류를 낸다.
+- 종료 코드는 실행 직후 PowerShell 에서는 `$LASTEXITCODE`, sh 에서는 `$?` 로 본다.
+
+## 예시
+
+```sh
 nexusforge sops                    # SOP 목록과 뺄 수 있는 단계
 nexusforge engines                 # 엔진 목록과 쓸 수 있는지
 nexusforge engines check claude    # 엔진을 실제로 한 번 불러 점검한다
