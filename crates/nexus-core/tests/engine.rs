@@ -1116,7 +1116,23 @@ fn every_sop_points_to_an_existing_harness_preset_and_mobile_sop_is_complete() {
     }
     let mobile = sops.iter().find(|s| s.id == "mobile-app").unwrap();
     let gates: Vec<&str> = mobile.steps.iter().filter(|s| s.gate.is_some()).map(|s| s.id.as_str()).collect();
-    assert_eq!(gates, ["approve-design", "approve-release", "exit"], "설계 승인 → 출시 승인 → 완료 조건 순서");
+    assert_eq!(
+        gates,
+        ["approve-design", "code-review", "test-review", "approve-release", "exit"],
+        "설계 승인 → 리뷰(뺄 수 있다) → 출시 승인 → 완료 조건 순서"
+    );
+    // 기본 SOP 의 리뷰 단계는 읽기 전용이고 함께 돌며, 사람이 실행을 시작할 때 뺄 수 있다. 승인과 완료 게이트는 뺄 수 없다.
+    for id in ["app-delivery", "mobile-app"] {
+        let sop = sops.iter().find(|s| s.id == id).unwrap();
+        let reviews: Vec<_> = sop.steps.iter().filter(|s| s.gate == Some(nexus_core::model::Gate::Review)).collect();
+        assert_eq!(reviews.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["code-review", "test-review"], "{id}");
+        for step in &reviews {
+            assert!(step.optional && step.parallel.as_deref() == Some("reviews") && sop.read_only(step), "{id} {}", step.id);
+            assert_eq!(step.rework.as_deref(), Some("qa"), "{id} {}: P1 이면 QA 단계로 돌아가 고친다", step.id);
+        }
+        let optional: Vec<&str> = sop.steps.iter().filter(|s| s.optional).map(|s| s.id.as_str()).collect();
+        assert_eq!(optional, ["code-review", "test-review"], "{id}");
+    }
 }
 
 #[tokio::test]

@@ -13,6 +13,8 @@ roles:
   - { id: qa, name: QA Engineer, title: 인수 테스트 · 기기 점검표, kind: agent, position: { x: 300, y: 240 }, description: 요구사항별 자동 테스트를 쓰고 실행해 결함을 고친다. 사람이 기기에서 확인할 항목을 점검표로 만든다. }
   - { id: security, name: Privacy & Security, title: 권한 · 개인정보 · 비밀값, kind: agent, position: { x: 600, y: 240 }, description: 권한 최소화, 비밀값 저장 위치, 입력 검증을 검토해 고치고 스토어 개인정보 설문 답과 처리방침 초안을 만든다. }
   - { id: release, name: Release Engineer, title: 스토어 패키지 · 출시 가이드, kind: agent, position: { x: 900, y: 240 }, description: 빌드 설정, CI 파이프라인, 스토어 등록 정보, 비개발자도 따라 할 수 있는 출시 가이드를 만든다. 빌드·제출·푸시는 직접 하지 않는다. }
+  - { id: reviewer, name: Code Reviewer, title: 코드 리뷰 (읽기 전용), kind: agent, access: read, position: { x: 300, y: 480 }, description: 구현이 승인된 설계와 요구사항을 따르는지 읽기만 하며 본다. 파일을 바꾸거나 명령을 실행하지 못한다. }
+  - { id: test-reviewer, name: Test Reviewer, title: 테스트 리뷰 (읽기 전용), kind: agent, access: read, position: { x: 900, y: 480 }, description: 요구사항마다 테스트가 있는지와 경계값·실패 경로를 덮는지 읽기만 하며 본다. }
   - { id: harness, name: Harness Engine, title: 가드레일 · 훅 · 완료 조건, kind: harness, position: { x: 600, y: 480 } }
 steps:
   - id: plan
@@ -75,6 +77,29 @@ steps:
     skills: [test-automation, expo-react-native]
     verify: harness
     handoff: [{ to: security, artifact: 테스트 결과 · 점검표 }]
+  # 리뷰 두 가지는 함께 돈다(읽기 전용). P1 지적이 있으면 QA 단계로 돌아가 고친 뒤 다시 리뷰한다.
+  # 실행을 시작할 때 사람이 뺄 수 있다(optional). 빼면 엔진 호출과 시간이 그만큼 준다.
+  - id: code-review
+    role: reviewer
+    title: 코드 리뷰
+    gate: review
+    parallel: reviews
+    optional: true
+    rework: qa
+    skills: [code-review, expo-react-native]
+    goal: >-
+      docs/requirements.md, docs/ux.md, docs/architecture.md 를 읽고 구현이 요구사항과 설계를 지키는지 본다.
+      로직(.ts)과 화면(.tsx)의 경계, 저장 형식, 권한 요청이 설계와 같은지 확인한다.
+      동작이 틀리거나 요구사항을 어기는 것만 P1 로 적고, 취향이나 개선 제안은 P3 이하로 적는다. 범위 밖의 리팩터링은 요구하지 않는다.
+  - id: test-review
+    role: test-reviewer
+    title: 테스트 리뷰
+    gate: review
+    parallel: reviews
+    optional: true
+    rework: qa
+    skills: [test-automation, code-review]
+    goal: 요구사항 ID 마다 그 요구사항을 확인하는 테스트가 있는지, 경계값과 실패 경로(오프라인, 권한 거절, 빈 상태)를 덮는지 본다. 테스트가 없는 요구사항과 항상 통과하는 테스트만 P1 로 적는다.
   - id: privacy
     role: security
     title: 권한과 개인정보 검토

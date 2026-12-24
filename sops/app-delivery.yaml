@@ -13,6 +13,8 @@ roles:
   - { id: qa, name: QA Engineer, title: 요구사항별 테스트 · 수정, kind: agent, position: { x: 600, y: 240 }, description: PRD 인수 조건별 테스트를 작성하고 실행한다. 발견된 결함을 수정하고 재검증한다. }
   - { id: security, name: Security Reviewer, title: 보안 · 경계 조건 검토, kind: agent, position: { x: 900, y: 240 }, description: 입력 검증과 비밀정보 및 오류 처리를 검토하고 결함을 수정해 재검증한다. }
   - { id: release, name: Release Engineer, title: 빌드 · 실행 안내 · 인수 보고, kind: agent, position: { x: 1200, y: 240 }, description: 실행과 빌드 방법을 검증하고 요구사항별 완료 증거 및 남은 한계를 정리한다. 외부 배포는 수행하지 않는다. }
+  - { id: reviewer, name: Code Reviewer, title: 코드 리뷰 (읽기 전용), kind: agent, access: read, position: { x: 300, y: 480 }, description: 구현이 승인된 설계와 요구사항을 따르는지 읽기만 하며 본다. 파일을 바꾸거나 명령을 실행하지 못한다. }
+  - { id: test-reviewer, name: Test Reviewer, title: 테스트 리뷰 (읽기 전용), kind: agent, access: read, position: { x: 900, y: 480 }, description: 요구사항마다 테스트가 있는지와 경계값·실패 경로를 덮는지 읽기만 하며 본다. }
   - { id: harness, name: Harness Engine, title: 가드레일 · 훅 · 완료 조건, kind: harness, position: { x: 600, y: 480 } }
 steps:
   - id: plan
@@ -69,6 +71,28 @@ steps:
     goal: 요구사항별 테스트를 작성하고 실행한다. 실패한 결함을 수정한 뒤 다시 실행하고 docs/qa.md에 실제 결과를 기록한다.
     verify: harness
     handoff: [{ to: security, artifact: 인수 테스트 결과 }]
+  # 리뷰 두 가지는 함께 돈다(읽기 전용). P1 지적이 있으면 QA 단계로 돌아가 고친 뒤 다시 리뷰한다.
+  # 실행을 시작할 때 사람이 뺄 수 있다(optional). 빼면 엔진 호출과 시간이 그만큼 준다.
+  - id: code-review
+    role: reviewer
+    title: 코드 리뷰
+    gate: review
+    parallel: reviews
+    optional: true
+    rework: qa
+    skills: [code-review]
+    goal: >-
+      docs/requirements.md 와 docs/architecture.md 를 읽고 구현이 요구사항과 계약을 지키는지 본다.
+      동작이 틀리거나 요구사항을 어기는 것만 P1 로 적고, 취향이나 개선 제안은 P3 이하로 적는다. 범위 밖의 리팩터링은 요구하지 않는다.
+  - id: test-review
+    role: test-reviewer
+    title: 테스트 리뷰
+    gate: review
+    parallel: reviews
+    optional: true
+    rework: qa
+    skills: [test-automation, code-review]
+    goal: 요구사항 ID 마다 그 요구사항을 확인하는 테스트가 있는지, 경계값과 실패 경로를 덮는지 본다. 테스트가 없는 요구사항과 항상 통과하는 테스트만 P1 로 적는다.
   - id: security
     role: security
     title: 보안과 경계 조건 검토

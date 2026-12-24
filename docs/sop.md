@@ -51,10 +51,10 @@ SOP 는 역할(그래프의 노드)과 단계(역할이 하는 일)로 이루어
 
 | 파일 | 내용 | 시뮬레이션 대본 |
 | --- | --- | --- |
-| `app-delivery.yaml` | PRD 기반 앱 제작. 11개 역할: Coordinator, Product Analyst, Architect, UX Designer, 승인자, Backend, Frontend, QA, Security, Release, Harness. 요구사항·아키텍처·UX 문서를 만든 뒤 승인을 받고 구현·테스트·보안 검토·인수 보고까지 진행 | 없음 |
+| `app-delivery.yaml` | PRD 기반 앱 제작. 13개 역할: Coordinator, Product Analyst, Architect, UX Designer, 승인자, Backend, Frontend, QA, Code Reviewer·Test Reviewer(읽기 전용), Security, Release, Harness. 요구사항·아키텍처·UX 문서를 만든 뒤 승인을 받고 구현·테스트·리뷰·보안 검토·인수 보고까지 진행. 인수 테스트 뒤의 코드 리뷰와 테스트 리뷰는 함께 돌고, P1 지적이 있으면 QA 단계로 돌아가 고친다. 실행을 시작할 때 뺄 수 있다 | 없음 |
 | `fullstack-feature.yaml` | 풀스택 기능 추가 | 있음 |
 | `legacy-modernize.yaml` | 레거시 모듈 현대화 | 있음 |
-| `mobile-app.yaml` | 모바일 앱 원스톱(iOS·Android). PRD → 화면·구조 설계 → 설계 승인 → 로직·화면 구현 → 인수 테스트 → 개인정보 검토 → 스토어 출시 패키지 → 출시 승인 → 최종 보고. 아래 "모바일 앱 원스톱" 참고 | 없음 |
+| `mobile-app.yaml` | 모바일 앱 원스톱(iOS·Android). PRD → 화면·구조 설계 → 설계 승인 → 로직·화면 구현 → 인수 테스트 → 코드·테스트 리뷰(읽기 전용, 뺄 수 있다) → 개인정보 검토 → 스토어 출시 패키지 → 출시 승인 → 최종 보고. 아래 "모바일 앱 원스톱" 참고 | 없음 |
 | `backend-pipeline.yaml` | 백엔드 도메인 하나를 한 흐름으로. 요구 분석(읽기 전용) → 스펙 승인 → TDD 구현 → 구조·계약·테스트 리뷰(읽기 전용, 병렬) → 완료 조건 → 커밋 메시지 초안. 아래 "리뷰 게이트와 읽기 전용 역할" 참고 | 없음 |
 | `interactive.yaml` | 대화형 개발용(사람·에이전트·하네스 역할 하나씩). SOP 실행 목록에는 나오지 않는다 | — |
 
