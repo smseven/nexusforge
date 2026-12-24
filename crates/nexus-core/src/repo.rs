@@ -933,7 +933,14 @@ impl RepoLink {
         let excluded: Vec<&str> = caches.iter().copied().chain(replaced.iter().copied()).collect();
         let gitlinks = index.iter().filter(|e| e.mode == GITLINK_MODE).map(|e| e.path.as_str());
         let mut pathspecs = vec![".".to_string()];
-        pathspecs.extend(excluded.iter().copied().chain(gitlinks).map(|path| format!(":(exclude,literal){path}")));
+        for path in excluded.iter().copied().chain(gitlinks) {
+            // 위 폴더가 링크나 파일이면 Linux 의 git 이 `:(exclude,literal)` 에서 pathspec 오류로 멈춘다.
+            // git 은 링크·파일 너머로 내려가지 않으므로 뺄 목록에 넣지 않아도 된다.
+            if non_dir_ancestor(workspace, path)?.is_some() {
+                continue;
+            }
+            pathspecs.push(format!(":(exclude,literal){path}"));
+        }
         let mut cmd = self.git(workspace)?;
         cmd.args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]);
         output_with_input(cmd, nul_list(pathspecs.iter().map(String::as_str)))?;
@@ -1068,6 +1075,17 @@ impl RepoLink {
         let mut cmd = self.git(workspace)?;
         cmd.args(["rev-parse", "--verify", "-q", &format!("{tree}^{{tree}}")]);
         let full = line(cmd).map_err(|_| anyhow!("이 체크포인트의 내용이 저장소에 더는 없습니다(git 이 오래된 객체를 정리했습니다)"))?;
+        // 서브모듈(gitlink)의 위 폴더가 링크나 파일이면 스테이징 단계에서 git 이 pathspec 오류로 먼저 멈출 수 있다.
+        // 작업 폴더와 인덱스를 건드리기 전에 먼저 거절한다.
+        for (path, _) in self.head_gitlinks(workspace)? {
+            if let Some(place) = non_dir_ancestor(workspace, &path)? {
+                bail!(
+                    "이 체크포인트로 되돌리면 '{path}' 때문에 지금 작업 폴더의 '{place}' 을(를) 지우거나 덮어쓰거나, 그것이 링크면 링크 너머를 바꾸게 됩니다. \
+그것은 '되돌리기 전' 체크포인트로 되살릴 수 없어(작업 폴더 안의 다른 git 저장소, 빌드 캐시, .gitignore 로 무시되는 파일, 서브모듈 자리의 파일, 링크 등) \
+되돌리지 않았습니다. 작업 폴더는 그대로입니다. 그것을 작업 폴더 밖으로 옮기거나 지운 뒤 다시 되돌리세요"
+                );
+            }
+        }
         // 지금 있는 파일을 모두 인덱스에 올려야, 체크포인트 뒤에 생긴 파일까지 지워진다. 이 트리가 "되돌리기 전" 체크포인트다.
         let (safety, excluded) = self.stage_listing_excluded(workspace)?;
         // git 은 체크포인트의 파일을 쓰려고 그 자리에 있는 것(무시되는 파일, 작업 폴더 안의 다른 저장소, 빌드 캐시까지)을
@@ -1690,6 +1708,20 @@ fn on_disk(workspace: &Path, rel: &str) -> Result<Option<std::fs::Metadata>> {
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(anyhow!("작업 폴더의 '{rel}' 을(를) 확인하지 못해 되돌리지 않았습니다. 작업 폴더는 그대로입니다: {e}")),
     }
+}
+
+/// 경로의 위 폴더 자리에 링크나 파일(폴더가 아닌 것)이 있으면 그 첫 자리를 돌려준다.
+fn non_dir_ancestor(workspace: &Path, rel: &str) -> Result<Option<String>> {
+    let segments: Vec<&str> = rel.split('/').collect();
+    for depth in 1..segments.len() {
+        let ancestor = segments[..depth].join("/");
+        match on_disk(workspace, &ancestor)? {
+            Some(meta) if meta.is_dir() => {}
+            Some(_) => return Ok(Some(ancestor)),
+            None => break,
+        }
+    }
+    Ok(None)
 }
 
 /// 폴더 `rel`(작업 폴더 기준) 아래에서 `held`(접은 경로들)에 없는 첫 파일·링크, 또는 `.git` 의 경로. 없으면 `None`.
