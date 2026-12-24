@@ -2317,6 +2317,7 @@ dependencies = [
  "base64 0.23.1",
  "futures",
  "nexus-core",
+ "reqwest",
  "rmcp",
  "schemars 1.2.3",
  "serde",

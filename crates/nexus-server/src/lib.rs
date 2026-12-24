@@ -1,6 +1,7 @@
 //! NexusForge API 서버. Studio 정적 파일과 실행 API(SSE 포함)를 한 포트에서 제공한다.
 //! 웹 서버 바이너리와 데스크톱 앱이 같은 `serve` 를 쓴다.
 
+pub mod cli;
 mod control;
 mod csp;
 mod remote;

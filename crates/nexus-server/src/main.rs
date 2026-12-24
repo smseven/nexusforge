@@ -21,6 +21,16 @@ async fn main() -> anyhow::Result<()> {
         root,
     };
     let port: u16 = std::env::var("PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(4777);
+    // 인자가 없으면 지금처럼 서버를 띄운다. 하위 명령(sops, engines, run, remote)은 로컬 API 의 클라이언트로 돈다.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match nexus_server::cli::parse(&args) {
+        Ok(nexus_server::cli::Command::Serve) => {}
+        Ok(command) => std::process::exit(nexus_server::cli::execute(command, cfg, port).await),
+        Err(reason) => {
+            eprintln!("{reason}\n\n{}", nexus_server::cli::HELP);
+            std::process::exit(nexus_server::cli::USAGE);
+        }
+    }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("NexusForge Studio: http://127.0.0.1:{port}");
     let Built { local, public, control, remote_error } = build_all(cfg, None)?;

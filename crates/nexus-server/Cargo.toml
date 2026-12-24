@@ -21,6 +21,8 @@ tower-http = { version = "0.7.1", features = ["fs", "cors"] }
 # Studio 페이지의 인라인 스크립트 해시(Content-Security-Policy)
 base64 = "0.23.1"
 sha2 = "0.11.3"
+# 명령줄(cli.rs)이 로컬 API 를 부르는 HTTP 클라이언트. 127.0.0.1 만 부르므로 TLS 는 넣지 않는다.
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["full", "test-util"] }

@@ -44,6 +44,9 @@ cargo run -p nexus-server
 
 # 2-b. 데스크톱 앱
 cargo run -p nexusforge-desktop
+
+# 2-c. 화면 없이: SOP 목록, 엔진 점검, SOP 실행 (docs/cli.md)
+cargo run -p nexus-server -- sops
 ```
 
 Studio 를 고치면서 볼 때는 서버를 띄운 채 `cd studio && npm run dev` (http://localhost:3000).
@@ -68,6 +71,7 @@ Claude Code 안에서 서버를 띄워 `claude` 엔진을 쓸 때는 `CLAUDECODE
 
 | 문서 | 내용 |
 | --- | --- |
+| [명령줄(CLI)](docs/cli.md) | 화면 없이 터미널에서 SOP 실행, 엔진 점검, 원격 계정 관리. |
 | [검증](docs/verification.md) | 자동 테스트와, 실제 AI 엔진·브라우저로 돌리는 검증 스크립트. |
 | [로컬 API](docs/api.md) | Studio 가 쓰는 로컬 API 의 경로와 요청·응답. |
 | [Studio 화면](docs/studio.md) | 화면을 쓸 때 알아 둘 것, 프로젝트 설정(브리프), 미리보기. |

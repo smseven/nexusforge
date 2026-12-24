@@ -5,6 +5,7 @@
 ## 구조 원칙
 
 - 엔진 로직은 `crates/nexus-core` 에만 둔다. 서버와 데스크톱 앱은 얇은 껍데기다.
+- 명령줄(`crates/nexus-server/src/cli.rs`, `nexusforge` 의 하위 명령)은 로컬 API 의 클라이언트다. 127.0.0.1 의 서버에 HTTP 로 요청하고 데이터 폴더와 작업 폴더의 파일을 직접 읽거나 쓰지 않는다. 서버가 없으면 같은 포트에 띄워 쓰고 끝나면 끈다(데이터 폴더를 쓰는 프로세스는 그 포트를 잡은 하나뿐이다). 사람에게만 맡긴 일을 옵션으로 대신하지 않는다: 자동 승인 옵션(`--yes` 등), 커밋·push·실행 삭제·체크포인트 되돌리기 명령을 만들지 않는다. 사람이 없으면(표준 입력이 터미널이 아니면) 승인 게이트에서 멈춤으로 남긴다. 임시 비밀번호는 표준 출력에 한 번만 적는다.
 - Studio 는 `nexus_core::model` 의 이벤트 JSON 만 보고 화면을 만든다. 화면 상태는 이벤트 목록에서 계산한다(`studio/src/lib/runState.ts`).
 - SOP·스킬·하네스 프리셋·브리프 템플릿은 코드가 아니라 파일이다. 새 절차나 스택, 업종을 코드에 하드코딩하지 않는다.
 - 에이전트의 명령과 파일 읽기·쓰기는 반드시 `guardrails` 를 거친 뒤 실행한다. 이를 우회하는 경로를 만들지 않는다. 작업 폴더의 파일을 여는 곳은 `guardrails::resolve` 로 경로를 얻는다(링크를 거치는 경로를 막는다). 경로를 확인하기 전에 그 경로의 파일을 열지 않는다.
@@ -69,6 +70,7 @@
 - 프로젝트 설정 화면이나 브리프 템플릿(`templates/brief`)을 바꿨으면 `node scripts/verify-brief.mjs` 를 돌린다. 엔진을 호출하지 않아 금방 끝난다. AI 초안(`brief::draft`, `POST /api/brief/draft`, "AI 로 나머지 채우기")을 바꿨으면 `node scripts/verify-brief-ai.mjs` 로 실제 엔진 검증을 다시 돌린다.
 - AI 초안은 화면의 칸만 채운다. 사람이 읽고 적용하기 전에는 실행에 쓰이지 않게 두고, 사용자가 고친 칸(`keep`)을 엔진의 답으로 덮어쓰는 경로를 만들지 않는다.
 - 원격 접속(`crates/authgate`, `crates/nexus-server/src/remote/`, `remote_admin.rs`, `crates/nexus-core/src/remote.rs`, `repo.rs` 의 `push_result`, Studio 의 원격 접속 화면)을 바꿨으면 `cargo test -p authgate`, `cargo test -p nexus-server --test remote --test remote_publish`(관리 API 는 `--test api`)를 돌리고 `node scripts/verify-remote.mjs` 로 실제 엔진과 브라우저 검증을 다시 돌린다.
+- 명령줄(`cli.rs`, `main.rs` 의 하위 명령 가르기)을 바꿨으면 `cargo test -p nexus-server --lib cli` 와 `cargo test -p nexus-server --test cli` 를 돌린다(한 번에 적으면 이름 거르기가 통합 테스트에도 걸려 하나도 돌지 않는다). 실행 파일을 임시 폴더와 빈 포트로 그대로 띄워 본다.
 - Claude Code 안에서 서버를 띄워 `claude` 엔진을 시험할 때는 `CLAUDECODE` 환경 변수를 지우고 띄운다(`env -u CLAUDECODE ...`).
 
 ## 이 PC 의 빌드 환경
