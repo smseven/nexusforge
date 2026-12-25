@@ -1,14 +1,25 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-import { api, ApiError } from '@/lib/api';
+import { type ArchiveProgress, api, ApiError } from '@/lib/api';
 import type { WorkspaceFile } from '@/lib/types';
 
 /** 한 번에 그리는 파일 수. 큰 저장소에서 목록이 화면을 멈추게 하지 않는다. */
 const SHOWN = 300;
 /** 파일이 이보다 많으면 찾기 칸을 보여 준다. */
 const FILTER_FROM = 12;
+/** 다 받았다는 알림을 보여 두는 시간 */
+const DONE_TOAST_MS = 6000;
+
+const sizeLabel = (n: number) => (n >= 1_048_576 ? `${(n / 1_048_576).toFixed(1)}MB` : n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`);
+
+/** ZIP 받기 버튼에 적는 진행 */
+function archiveLabel(p: ArchiveProgress): string {
+  if (p.phase === 'packing') return '압축 중…';
+  if (p.total) return `받는 중 ${Math.min(100, Math.floor((p.received / p.total) * 100))}%`;
+  return `받는 중 ${sizeLabel(p.received)}`;
+}
 
 /** 격리 작업 폴더의 파일 목록과 내용 보기. `version` 이 바뀌면 목록을 다시 읽는다. */
 export function Files({
@@ -30,6 +41,20 @@ export function Files({
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
+  /** ZIP 받기 진행. 받는 중이 아니면 null */
+  const [archive, setArchive] = useState<ArchiveProgress | null>(null);
+  /** 다 받은 ZIP(알림) */
+  const [archived, setArchived] = useState<{ name: string; bytes: number } | null>(null);
+  const archiveAbort = useRef<AbortController | null>(null);
+
+  // 화면을 떠나면 받던 ZIP 은 그만 받는다.
+  useEffect(() => () => archiveAbort.current?.abort(), []);
+  // 다 받았다는 알림은 잠시 뒤 스스로 닫힌다.
+  useEffect(() => {
+    if (!archived) return;
+    const timer = setTimeout(() => setArchived(null), DONE_TOAST_MS);
+    return () => clearTimeout(timer);
+  }, [archived]);
   /** VS Code 로 열기 전에 서버가 찾은, 에이전트가 만들었을 수 있는 git 저장소. 사람이 확인해야 연다.
    *  경고를 받은 실행(`runId`)에만 보이고, 확인 버튼도 그 실행에만 적용된다. */
   const [repoWarning, setRepoWarning] = useState<{ runId: string; message: string; places: string[]; total: number } | null>(null);
@@ -101,6 +126,22 @@ export function Files({
       });
   };
 
+  const downloadZip = () => {
+    if (!runId || archive) return;
+    const abort = new AbortController();
+    archiveAbort.current = abort;
+    setError(null);
+    setArchived(null);
+    api
+      .downloadArchive(runId, setArchive, abort.signal)
+      .then(setArchived)
+      .catch((e: Error) => !abort.signal.aborted && setError(e.message))
+      .finally(() => {
+        if (archiveAbort.current === abort) archiveAbort.current = null;
+        setArchive(null);
+      });
+  };
+
   const show = (path: string) => {
     if (!runId) return;
     api
@@ -143,9 +184,16 @@ export function Files({
         격리 작업 폴더: <code>{workspace}</code>
       </p>
       <div className="file-tools" role="toolbar" aria-label="작업 결과 꺼내기">
-        <a className={`btn${files.length === 0 ? ' is-disabled' : ''}`} href={files.length > 0 ? api.archiveUrl(runId) : undefined} download title="작업 폴더의 파일을 ZIP 하나로 받습니다(빌드 캐시 제외).">
-          ZIP 받기
-        </a>
+        <button
+          type="button"
+          className={`btn${archive ? ' is-busy' : ''}`}
+          onClick={downloadZip}
+          disabled={files.length === 0 || archive !== null}
+          aria-busy={archive !== null}
+          title="작업 폴더의 파일을 ZIP 하나로 받습니다(빌드 캐시 제외)."
+        >
+          {archive ? archiveLabel(archive) : 'ZIP 받기'}
+        </button>
         {onExport && (
           <button type="button" className="btn" onClick={onExport} disabled={files.length === 0} title="고른 폴더 아래에 새 폴더를 만들어 복사합니다. 있던 파일은 덮어쓰지 않습니다.">
             폴더로 내보내기
@@ -183,6 +231,16 @@ export function Files({
         </div>
       )}
       {notice && <p className="msg-ok" role="status">{notice}</p>}
+      {archived && (
+        <div className="toast" role="status">
+          <span>
+            ZIP 을 받았습니다: <code>{archived.name}</code> · {sizeLabel(archived.bytes)}. 다운로드 폴더를 확인하세요.
+          </span>
+          <button type="button" className="banner-close" onClick={() => setArchived(null)} aria-label="알림 닫기">
+            ×
+          </button>
+        </div>
+      )}
       {error && <p className="msg-bad">{error}</p>}
       {files.length > FILTER_FROM && (
         <div className="file-filter">

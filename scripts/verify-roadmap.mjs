@@ -84,7 +84,10 @@ try {
   // 승인 카드에서 연 파일이 아직 열려 있다. 목록으로 돌아간다.
   await page.getByRole('button', { name: '← 목록' }).click();
   await page.locator('.file-list li').first().waitFor();
-  const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('link', { name: 'ZIP 받기' }).click()]);
+  const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'ZIP 받기' }).click()]);
+  // 다 받으면 알림이 뜨고 버튼은 원래대로 돌아온다.
+  await page.locator('.toast', { hasText: 'ZIP 을 받았습니다' }).waitFor();
+  await page.getByRole('button', { name: 'ZIP 받기' }).waitFor();
   const zip = await readFile(await download.path());
   assert.equal(zip.subarray(0, 2).toString(), 'PK');
   const out = join(fixture, 'exported');

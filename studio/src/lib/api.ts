@@ -47,7 +47,57 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
   return data as T;
 }
 
+/** ZIP 받기의 진행. 서버는 압축을 다 한 뒤에 보내므로, 응답이 오기 전은 `packing` 이다. */
+export type ArchiveProgress = { phase: 'packing' } | { phase: 'receiving'; received: number; total: number | null };
+
+/**
+ * 실행의 작업 폴더를 ZIP 으로 받아 브라우저의 다운로드로 넘긴다. 받는 동안 `onProgress` 로 알린다.
+ * 받은 파일의 이름과 크기를 돌려준다. `signal` 로 취소하면 저장하지 않는다.
+ */
+async function downloadArchive(runId: string, onProgress: (p: ArchiveProgress) => void, signal?: AbortSignal): Promise<{ name: string; bytes: number }> {
+  onProgress({ phase: 'packing' });
+  const res = await fetch(`${BASE}/api/runs/${runId}/archive`, { signal });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new ApiError((data as { error?: string }).error ?? `ZIP 을 받지 못했습니다 (${res.status})`, res.status, data as Record<string, unknown>);
+  }
+  const length = Number(res.headers.get('content-length'));
+  const total = Number.isFinite(length) && length > 0 ? length : null;
+  const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? `nexusforge-${runId}.zip`;
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  onProgress({ phase: 'receiving', received, total });
+  const reader = res.body?.getReader();
+  if (reader) {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.byteLength;
+      onProgress({ phase: 'receiving', received, total });
+    }
+  } else {
+    const whole = new Uint8Array(await res.arrayBuffer());
+    chunks.push(whole);
+    received = whole.byteLength;
+  }
+  const url = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: 'application/zip' }));
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    // 브라우저가 저장을 시작할 시간을 두고 놓는다.
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+  return { name, bytes: received };
+}
+
 export const api = {
+  downloadArchive,
   draftBriefSections: (body: { engine: string; model?: string; summary: string; prd: string; stack: string; architecture: string; convention: string; keep: string[] }) =>
     request<{ sections: { prd: string; stack: string; architecture: string; convention: string }; harness: string | null }>('/api/brief/draft', body),
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
@@ -68,7 +118,6 @@ export const api = {
   continueAsChat: (runId: string, engine: string, model?: string) =>
     request<{ sessionId: string; workspace: string }>(`/api/runs/${runId}/chat`, { engine, model }),
   review: (runId: string) => request<{ review: ApprovalReview | null }>(`/api/runs/${runId}/review`),
-  archiveUrl: (runId: string) => `${BASE}/api/runs/${runId}/archive`,
   exportTo: (runId: string, path: string) => request<{ path: string }>(`/api/runs/${runId}/export`, { path }),
   openWith: (runId: string, opener: 'folder' | 'editor', confirmRepositories = false) =>
     request<{ ok: boolean }>(`/api/runs/${runId}/open`, { with: opener, confirmRepositories }),

@@ -2876,12 +2876,13 @@ select:focus-visible,
   gap: 6px;
   margin-bottom: 8px;
 }
-.file-tools a.btn {
-  text-decoration: none;
-}
-.file-tools a.btn.is-disabled {
-  pointer-events: none;
-  opacity: 0.5;
+/* ZIP 받는 중: 눌리지 않지만 흐리게 하지 않고 진행을 보여 준다. 글자가 바뀌어도 폭이 흔들리지 않게 한다. */
+.file-tools .btn.is-busy:disabled {
+  opacity: 1;
+  cursor: progress;
+  min-width: 9em;
+  font-variant-numeric: tabular-nums;
+  color: var(--cyan);
 }
 .toast {
   position: fixed;
@@ -3432,7 +3433,6 @@ fieldset.field {
   letter-spacing: 0.06em;
   user-select: all;
 }
-/* 원격(MCP)으로 시작한 실행: "원격 · 이름" */
 /* 이 실행이 부르는 엔진과 CLI 가 알려 준 모델: "작동 중 · 엔진 · 모델" */
 .badge-engine {
   flex: none;
@@ -3455,6 +3455,7 @@ fieldset.field {
   color: var(--cyan);
   border-color: rgba(92, 211, 232, 0.45);
 }
+/* 원격(MCP)으로 시작한 실행: "원격 · 이름" */
 .badge-remote {
   flex: none;
   font-size: 11.5px;
