@@ -247,6 +247,14 @@ pub struct EngineCheck {
     pub duration_ms: u64,
     pub error_kind: Option<ErrorKind>,
     pub error: Option<String>,
+    /// 시험 호출에서 CLI 가 실제로 쓴 모델(출력에 적혀 있을 때). 모델을 고르지 않았으면 CLI 의 기본 모델이다.
+    pub model: Option<String>,
+    /// `model` 이 엔진의 모델 목록에 있는지
+    pub model_listed: Option<bool>,
+    /// 점검이 목록에 새로 더한 모델 id
+    pub added_model: Option<String>,
+    /// 목록에 더하지 못한 이유
+    pub model_error: Option<String>,
 }
 
 /// 시험 호출을 기다리는 최대 시간
@@ -254,7 +262,18 @@ const CHECK_TIMEOUT_MS: u64 = 90_000;
 
 /// 이 엔진을 지금 쓸 수 있는지 확인한다. 실제로 한 번 호출하므로 구독 사용량을 조금 쓴다.
 pub async fn check(spec: &EngineSpec, cwd: &Path) -> EngineCheck {
-    let mut result = EngineCheck { installed: is_available(spec), version: None, ok: false, duration_ms: 0, error_kind: None, error: None };
+    let mut result = EngineCheck {
+        installed: is_available(spec),
+        version: None,
+        ok: false,
+        duration_ms: 0,
+        error_kind: None,
+        error: None,
+        model: None,
+        model_listed: None,
+        added_model: None,
+        model_error: None,
+    };
     if !result.installed {
         result.error_kind = Some(ErrorKind::Spawn);
         result.error = Some("CLI 를 PATH 에서 찾을 수 없습니다".into());
@@ -269,10 +288,14 @@ pub async fn check(spec: &EngineSpec, cwd: &Path) -> EngineCheck {
     let mut spec = spec.clone();
     spec.timeout_ms = spec.timeout_ms.min(CHECK_TIMEOUT_MS);
     let started = std::time::Instant::now();
-    let answer = CliModel { spec, cwd: cwd.to_path_buf() }.complete("Reply with exactly this word and nothing else: OK").await;
+    let answer = CliModel { spec: spec.clone(), cwd: cwd.to_path_buf() }.complete_reported("Reply with exactly this word and nothing else: OK", &[], &|_, _| {}).await;
     result.duration_ms = started.elapsed().as_millis() as u64;
     match answer {
-        Ok(text) if !text.trim().is_empty() => result.ok = true,
+        Ok((text, model)) if !text.trim().is_empty() => {
+            result.ok = true;
+            result.model_listed = model.as_ref().map(|id| spec.models.iter().any(|m| &m.id == id));
+            result.model = model;
+        }
         Ok(_) => {
             result.error_kind = Some(ErrorKind::Output);
             result.error = Some("엔진이 빈 답을 돌려줬습니다".into());
@@ -283,6 +306,40 @@ pub async fn check(spec: &EngineSpec, cwd: &Path) -> EngineCheck {
         }
     }
     result
+}
+
+/// 점검으로 찾은 CLI 의 기본 모델이 목록에 없으면 목록 맨 앞에 더한다. CLI 를 올리면 기본 모델이 새 모델로 바뀌므로,
+/// 점검할 때마다 목록이 CLI 가 권하는 최신 모델을 따라간다. 모델을 골라 점검했으면(`chosen`) 그 모델의 확인일 뿐이라 더하지 않는다.
+pub fn adopt_checked_model(root: &Path, spec: &EngineSpec, chosen: bool, result: &mut EngineCheck) {
+    let (false, Some(false), Some(id)) = (chosen, result.model_listed, result.model.clone()) else { return };
+    if spec.model_arg.is_none() {
+        result.model_error = Some("이 엔진은 모델을 고르는 옵션(model_arg)이 없어 목록에 더할 수 없습니다".into());
+        return;
+    }
+    let model = ModelChoice { id: id.clone(), name: id.clone(), description: Some("엔진 점검에서 찾은 CLI 의 기본 모델".into()) };
+    match insert_model(root, &spec.id, &model, true) {
+        Ok(()) => {
+            result.added_model = Some(id);
+            result.model_listed = Some(true);
+        }
+        Err(e) => result.model_error = Some(format!("{e:#}")),
+    }
+}
+
+/// CLI 출력에서 이번 호출에 쓴 모델 id 를 찾는다. 줄 단위 JSON 이면 `system`/`init` 줄의 `model`,
+/// 아니면 머리말의 `model: <id>` 줄(표준 오류를 먼저 본다). 셸에 들어갈 수 없는 글자가 있으면 버린다.
+fn reported_model(out: &str, err: &str) -> Option<String> {
+    let from_json = out.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok()).find_map(|v| {
+        (v.get("type").and_then(|t| t.as_str()) == Some("system") && v.get("subtype").and_then(|t| t.as_str()) == Some("init"))
+            .then(|| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
+            .flatten()
+    });
+    let from_header = || {
+        [err, out].into_iter().find_map(|text| {
+            text.lines().find_map(|line| line.trim().strip_prefix("model:").map(|rest| rest.trim().to_string()).filter(|id| !id.contains(' ')))
+        })
+    };
+    from_json.or_else(from_header).filter(|id| is_model_id(id))
 }
 
 /// 모델 id 에 쓸 수 있는 글자만 있는지. 이 값은 엔진을 부르는 셸 명령에 들어간다.
@@ -321,6 +378,11 @@ fn edit_models(root: &Path, engine: &str, change: impl FnOnce(&mut toml_edit::Ar
 
 /// 엔진에 고를 수 있는 모델을 추가한다. 명령은 바꿀 수 없고 모델 항목만 더한다.
 pub fn add_model(root: &Path, engine: &str, model: &ModelChoice) -> Result<()> {
+    insert_model(root, engine, model, false)
+}
+
+/// 모델 항목을 목록 끝에, `front` 면 맨 앞에 더한다.
+fn insert_model(root: &Path, engine: &str, model: &ModelChoice, front: bool) -> Result<()> {
     let id = model.id.trim();
     let name = model.name.trim();
     if !is_model_id(id) {
@@ -344,6 +406,19 @@ pub fn add_model(root: &Path, engine: &str, model: &ModelChoice) -> Result<()> {
             table["description"] = toml_edit::value(text);
         }
         table.decor_mut().set_prefix("\n");
+        if front {
+            // 첫 모델과 같은 위치를 주고 배열 앞에 둔다. 위치가 같으면 배열 순서대로 적힌다.
+            if let Some(position) = models.iter().filter_map(|m| m.position()).min() {
+                table.set_position(Some(position));
+            }
+            let rest: Vec<toml_edit::Table> = models.iter().cloned().collect();
+            models.clear();
+            models.push(table);
+            for old in rest {
+                models.push(old);
+            }
+            return Ok(());
+        }
         // 같은 엔진의 마지막 모델 바로 뒤에 놓는다. 위치를 적지 않으면 파일 끝(다음 엔진 뒤)에 붙어 다른 엔진의 모델이 된다.
         if let Some(position) = models.iter().filter_map(|m| m.position()).max() {
             table.set_position(Some(position));
@@ -390,6 +465,11 @@ pub trait ChatModel: Send + Sync {
         let _ = on_output;
         self.complete_with(prompt, media).await
     }
+
+    /// `complete_observed` 와 같고, 엔진이 이번 호출에 실제로 쓴 모델도 돌려준다(알 수 없으면 `None`).
+    async fn complete_reported(&self, prompt: &str, media: &[MediaInput], on_output: &Observer<'_>) -> Result<(String, Option<String>)> {
+        self.complete_observed(prompt, media, on_output).await.map(|answer| (answer, None))
+    }
 }
 
 /// `EngineSpec` 의 CLI 를 호출하는 모델.
@@ -421,8 +501,8 @@ fn error_detail(text: &str) -> String {
 }
 
 impl CliModel {
-    /// 명령을 실행해 `input` 을 표준 입력으로 주고 표준 출력을 돌려준다. 실패와 시간 초과는 오류로 돌려준다.
-    async fn run(&self, command: &str, input: Vec<u8>, on_output: &Observer<'_>) -> Result<String> {
+    /// 명령을 실행해 `input` 을 표준 입력으로 주고 표준 출력과 표준 오류를 돌려준다. 실패와 시간 초과는 오류로 돌려준다.
+    async fn run(&self, command: &str, input: Vec<u8>, on_output: &Observer<'_>) -> Result<(String, String)> {
         let hint = self.spec.login_hint.clone().unwrap_or_default();
         let mut child = own_group(&mut shell(command))
             .current_dir(&self.cwd)
@@ -476,7 +556,30 @@ impl CliModel {
             };
             return Err(failure(classify_failure(&detail), format!("엔진 호출이 실패했습니다.\n{detail}\n{hint}")));
         }
-        Ok(out)
+        Ok((out, err))
+    }
+
+    /// 기본 명령의 표준 출력에서 답을 꺼낸다.
+    fn answer(&self, out: &str) -> Result<String> {
+        let hint = self.spec.login_hint.clone().unwrap_or_default();
+        match self.spec.output {
+            OutputKind::Text => Ok(out.trim().to_string()),
+            OutputKind::Stream => stream_answer(out, &hint),
+            OutputKind::Json => {
+                let value: serde_json::Value = serde_json::from_str(out.trim())
+                    .map_err(|_| failure(ErrorKind::Output, format!("엔진 출력이 JSON 이 아닙니다: {}", tail(out, 300))))?;
+                if value.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                    let reason = value.get(self.spec.json_field.as_deref().unwrap_or("result")).and_then(|v| v.as_str()).unwrap_or_default();
+                    return Err(failure(classify_failure(reason), format!("엔진이 오류를 돌려줬습니다: {}\n{hint}", tail(&value.to_string(), 400))));
+                }
+                let field = self.spec.json_field.as_deref().unwrap_or("result");
+                value
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| failure(ErrorKind::Output, format!("엔진 출력에 '{field}' 필드가 없습니다")))
+            }
+        }
     }
 }
 
@@ -523,6 +626,10 @@ impl ChatModel for CliModel {
     }
 
     async fn complete_observed(&self, prompt: &str, media: &[MediaInput], on_output: &Observer<'_>) -> Result<String> {
+        self.complete_reported(prompt, media, on_output).await.map(|(answer, _)| answer)
+    }
+
+    async fn complete_reported(&self, prompt: &str, media: &[MediaInput], on_output: &Observer<'_>) -> Result<(String, Option<String>)> {
         let hint = self.spec.login_hint.clone().unwrap_or_default();
         if !media.is_empty() {
             let Some(spec) = &self.spec.attachments else {
@@ -532,28 +639,11 @@ impl ChatModel for CliModel {
                 bail!("{} 은(는) {} 을(를) 받을 수 없습니다", self.spec.name, bad.kind.label());
             }
             let MediaMode::Messages = spec.mode;
-            let out = self.run(&spec.command, messages_input(prompt, media), on_output).await?;
-            return stream_answer(&out, &hint);
+            let (out, err) = self.run(&spec.command, messages_input(prompt, media), on_output).await?;
+            return Ok((stream_answer(&out, &hint)?, reported_model(&out, &err)));
         }
-        let out = self.run(&self.spec.command, prompt.as_bytes().to_vec(), on_output).await?;
-        match self.spec.output {
-            OutputKind::Text => Ok(out.trim().to_string()),
-            OutputKind::Stream => stream_answer(&out, &hint),
-            OutputKind::Json => {
-                let value: serde_json::Value = serde_json::from_str(out.trim())
-                    .map_err(|_| failure(ErrorKind::Output, format!("엔진 출력이 JSON 이 아닙니다: {}", tail(&out, 300))))?;
-                if value.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
-                    let reason = value.get(self.spec.json_field.as_deref().unwrap_or("result")).and_then(|v| v.as_str()).unwrap_or_default();
-                    return Err(failure(classify_failure(reason), format!("엔진이 오류를 돌려줬습니다: {}\n{hint}", tail(&value.to_string(), 400))));
-                }
-                let field = self.spec.json_field.as_deref().unwrap_or("result");
-                value
-                    .get(field)
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .ok_or_else(|| failure(ErrorKind::Output, format!("엔진 출력에 '{field}' 필드가 없습니다")))
-            }
-        }
+        let (out, err) = self.run(&self.spec.command, prompt.as_bytes().to_vec(), on_output).await?;
+        Ok((self.answer(&out)?, reported_model(&out, &err)))
     }
 }
 
@@ -659,13 +749,14 @@ name = "X"
     }
 
     #[test]
-    fn project_engines_offer_five_to_seven_models_each() {
+    fn project_engines_offer_at_least_five_models_each() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let engines = load_engines(&root).unwrap();
         assert!(!engines.is_empty());
         for engine in engines {
             let count = engine.model_choices().len();
-            assert!((5..=7).contains(&count), "{}: 모델 {count}개", engine.id);
+            // 점검이 새 기본 모델을 더하므로 위쪽 한도는 두지 않는다.
+            assert!(count >= 5, "{}: 모델 {count}개", engine.id);
             for choice in engine.model_choices() {
                 let picked = engine.clone().with_model(Some(&choice.id)).unwrap();
                 assert!(picked.command.contains(&choice.id) && !picked.command.contains('{'), "{}", picked.command);
@@ -827,6 +918,78 @@ console.log(JSON.stringify({type:'result',result:'{}',is_error:false}))})";
         remove_model(&dir, "claude", "claude-next-9").unwrap();
         assert_eq!(models("claude"), claude);
         assert!(remove_model(&dir, "claude", "claude-next-9").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_model_a_cli_reports_is_read_from_its_init_line_or_header() {
+        let stream = "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-opus-5-6\"}\n{\"type\":\"result\",\"result\":\"OK\"}\n";
+        assert_eq!(reported_model(stream, ""), Some("claude-opus-5-6".into()));
+        let header = "OpenAI Codex v0.179.0\n--------\nworkdir: C:\\x\nmodel: gpt-6.2-sol\nprovider: openai\n";
+        assert_eq!(reported_model("OK", header), Some("gpt-6.2-sol".into()));
+        assert_eq!(reported_model("OK", ""), None);
+        // 셸에 들어갈 수 없는 값은 모델로 보지 않는다.
+        assert_eq!(reported_model("{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"a;calc\"}", ""), None);
+        assert_eq!(reported_model("OK", "model: --yolo"), None);
+    }
+
+    #[tokio::test]
+    async fn a_call_returns_the_model_its_cli_reported() {
+        let init = "node -e \"console.log(JSON.stringify({type:'system',subtype:'init',model:'claude-opus-5-6'}));console.log(JSON.stringify({type:'result',result:'OK'}))\"";
+        let (answer, model) = spec(init, OutputKind::Stream).complete_reported("x", &[], &|_, _| {}).await.unwrap();
+        assert_eq!((answer.as_str(), model.as_deref()), ("OK", Some("claude-opus-5-6")));
+        let header = "node -e \"console.error('model: gpt-6.2-sol');console.log('OK')\"";
+        let (_, model) = spec(header, OutputKind::Text).complete_reported("x", &[], &|_, _| {}).await.unwrap();
+        assert_eq!(model.as_deref(), Some("gpt-6.2-sol"));
+        let (_, model) = spec(ECHO, OutputKind::Text).complete_reported("x", &[], &|_, _| {}).await.unwrap();
+        assert_eq!(model, None);
+    }
+
+    #[test]
+    fn a_checked_default_model_missing_from_the_list_is_added_first_and_only_when_no_model_was_chosen() {
+        let dir = std::env::temp_dir().join(format!("nexus-adopt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines.toml")).unwrap();
+        std::fs::write(dir.join("engines.toml"), &project).unwrap();
+        let engine = |id: &str| load_engines(&dir).unwrap().into_iter().find(|e| e.id == id).unwrap();
+        let ids = |id: &str| engine(id).models.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let (claude, codex) = (ids("claude"), ids("codex"));
+        let checked = |model: &str, listed: bool| EngineCheck {
+            installed: true,
+            version: None,
+            ok: true,
+            duration_ms: 1,
+            error_kind: None,
+            error: None,
+            model: Some(model.into()),
+            model_listed: Some(listed),
+            added_model: None,
+            model_error: None,
+        };
+
+        let mut chosen = checked("claude-next-9", false);
+        adopt_checked_model(&dir, &engine("claude"), true, &mut chosen);
+        assert_eq!((ids("claude"), chosen.added_model), (claude.clone(), None), "고른 모델의 점검은 목록을 바꾸지 않는다");
+
+        let mut listed = checked(&claude[0], true);
+        adopt_checked_model(&dir, &engine("claude"), false, &mut listed);
+        assert_eq!(ids("claude"), claude, "이미 있는 모델은 다시 더하지 않는다");
+
+        let mut fresh = checked("claude-next-9", false);
+        adopt_checked_model(&dir, &engine("claude"), false, &mut fresh);
+        assert_eq!(fresh.added_model.as_deref(), Some("claude-next-9"));
+        assert_eq!(fresh.model_listed, Some(true));
+        assert_eq!(ids("claude"), [vec!["claude-next-9".to_string()], claude.clone()].concat(), "새 모델은 목록 맨 앞에 온다");
+        assert_eq!(ids("codex"), codex, "다른 엔진의 목록은 그대로다");
+        let text = std::fs::read_to_string(dir.join("engines.toml")).unwrap();
+        for line in project.lines() {
+            assert!(text.contains(line.trim_end()), "주석과 설정이 남아야 한다: {line}");
+        }
+
+        let mut codex_new = checked("gpt-next", false);
+        adopt_checked_model(&dir, &engine("codex"), false, &mut codex_new);
+        assert_eq!(ids("codex"), [vec!["gpt-next".to_string()], codex].concat());
+        assert_eq!(ids("claude")[0], "claude-next-9");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

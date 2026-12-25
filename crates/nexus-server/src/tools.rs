@@ -144,6 +144,7 @@ pub(super) struct CheckRequest {
 }
 
 /// 엔진을 점검한다: CLI 설치, 버전, 짧은 시험 호출. 시험 호출은 구독 사용량을 조금 쓴다.
+/// 모델을 고르지 않고 점검했고 CLI 가 쓴 기본 모델이 목록에 없으면 목록 맨 앞에 더한다(`engines::adopt_checked_model`).
 pub(super) async fn engine_check(
     State(state): State<Shared>,
     Path(id): Path<String>,
@@ -158,7 +159,9 @@ pub(super) async fn engine_check(
         .map_err(bad)?;
     let cwd = state.cfg.data.join("engine-cwd");
     std::fs::create_dir_all(&cwd).map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!(engines::check(&spec, &cwd).await)))
+    let mut result = engines::check(&spec, &cwd).await;
+    engines::adopt_checked_model(&state.cfg.root, &spec, req.model.is_some(), &mut result);
+    Ok(Json(json!(result)))
 }
 
 /// 엔진에 모델을 추가한다. 명령은 바꿀 수 없고 `[[engine.model]]` 항목만 더한다.

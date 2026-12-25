@@ -599,6 +599,14 @@ export interface EngineCheck {
   durationMs: number;
   errorKind?: EngineErrorKind | null;
   error?: string | null;
+  /** 시험 호출에서 CLI 가 실제로 쓴 모델. 모델을 고르지 않았으면 CLI 의 기본(최신 권장) 모델 */
+  model?: string | null;
+  /** model 이 엔진의 모델 목록에 있는지 */
+  modelListed?: boolean | null;
+  /** 점검이 목록 맨 앞에 새로 더한 모델 */
+  addedModel?: string | null;
+  /** 목록에 더하지 못한 이유 */
+  modelError?: string | null;
 }
 
 /** `.nexus-brief.md` 의 내용 */

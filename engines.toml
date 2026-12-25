@@ -10,6 +10,8 @@
 #               command 에 {model_arg} 를 적으면 그 자리에, 없으면 명령 끝에 붙는다
 #   [[engine.model]]  Studio 에서 고를 수 있는 모델(id, name, description). 고르지 않으면 CLI 의 기본 모델을 쓴다.
 #               목록은 2026-12-09 의 각 CLI 공식 문서 기준이다. 요금제나 CLI 버전에 따라 못 쓰는 모델이 있을 수 있다.
+#               Studio 의 엔진 점검(모델을 고르지 않은 시험 호출)이 CLI 가 실제로 쓴 기본 모델을 출력에서 읽어
+#               (줄 단위 JSON 의 system/init 줄 model, 아니면 머리말의 "model: <id>" 줄) 목록에 없으면 맨 앞에 더한다.
 
 [[engine]]
 id = "claude"
@@ -29,6 +31,11 @@ model_arg = "--model {model}"
 mode = "messages"
 command = 'claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence'
 kinds = ["image", "pdf"]
+
+[[engine.model]]
+id = "claude-opus-5-6"
+name = "Opus 5.6"
+description = "Claude Code 2.1.358 의 기본 모델(엔진 점검이 2026-12-25 에 찾았다)."
 
 [[engine.model]]
 id = "claude-fable-5-2"

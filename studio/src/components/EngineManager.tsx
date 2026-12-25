@@ -27,6 +27,17 @@ function CheckResult({ engine, result }: { engine: EngineInfo; result: EngineChe
         : `${result.errorKind ? ERROR_LABEL[result.errorKind] : '실패'} · ${result.error ?? ''}`,
     ],
   ];
+  if (result.ok) {
+    rows.push(
+      !result.model
+        ? ['최신 모델', false, 'CLI 출력에서 쓴 모델을 찾지 못했습니다']
+        : result.addedModel
+          ? ['최신 모델', true, `${result.model} · 목록에 없어 맨 앞에 추가했습니다`]
+          : result.modelListed
+            ? ['최신 모델', true, `${result.model} · 목록에 있습니다`]
+            : ['최신 모델', false, `${result.model} · 목록에 더하지 못했습니다${result.modelError ? ` (${result.modelError})` : ''}`],
+    );
+  }
   return (
     <div className="engine-check">
       {rows.map(([label, ok, detail]) => (
@@ -40,7 +51,8 @@ function CheckResult({ engine, result }: { engine: EngineInfo; result: EngineChe
 }
 
 /**
- * 엔진 점검과 모델 관리. 점검은 CLI 설치 여부, 버전, 짧은 시험 호출(구독 사용량을 조금 쓴다)을 본다.
+ * 엔진 점검과 모델 관리. 점검은 CLI 설치 여부, 버전, 짧은 시험 호출(구독 사용량을 조금 쓴다)을 보고,
+ * 시험 호출에서 CLI 가 쓴 기본 모델이 목록에 없으면 서버가 목록 맨 앞에 더한다. CLI 를 올리면 새 기본 모델을 따라간다.
  * 모델은 engines.toml 을 열지 않고 추가·삭제한다. 엔진을 부르는 명령은 여기서 바꿀 수 없다.
  */
 export function EngineManager({ engines, onChanged, onClose }: { engines: EngineInfo[]; onChanged: () => void; onClose: () => void }) {
@@ -57,6 +69,7 @@ export function EngineManager({ engines, onChanged, onClose }: { engines: Engine
     try {
       const result = await api.checkEngine(id);
       setResults((r) => ({ ...r, [id]: result }));
+      if (result.addedModel) onChanged();
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -85,7 +98,10 @@ export function EngineManager({ engines, onChanged, onClose }: { engines: Engine
         <header className="modal-head">
           <div>
             <h2>엔진 점검 · 모델</h2>
-            <p>엔진 CLI 가 설치돼 있는지, 구독 계정으로 실제 답을 받는지 확인합니다. 시험 호출은 짧은 질문 하나라 사용량을 조금 씁니다.</p>
+            <p>
+              엔진 CLI 가 설치돼 있는지, 구독 계정으로 실제 답을 받는지, CLI 의 최신 기본 모델이 목록에 있는지 확인합니다. 목록에 없는 기본 모델은
+              맨 앞에 추가합니다. 시험 호출은 짧은 질문 하나라 사용량을 조금 씁니다.
+            </p>
           </div>
           <button type="button" className="btn btn-ghost" onClick={onClose}>
             닫기
@@ -147,7 +163,7 @@ export function EngineManager({ engines, onChanged, onClose }: { engines: Engine
             );
           })}
           <p className="panel-note">
-            모델 목록은 engines.toml 의 <code>[[engine.model]]</code> 에 저장합니다. 모델 옵션(model_arg)이 없는 엔진에는 추가할 수 없습니다. 추가한 모델이 요금제나 CLI 버전 때문에 안 되면 점검의 시험 호출로 확인하세요.
+            모델 목록은 engines.toml 의 <code>[[engine.model]]</code> 에 저장합니다. 모델 옵션(model_arg)이 없는 엔진에는 추가할 수 없습니다. 추가한 모델이 요금제나 CLI 버전 때문에 안 되면 점검의 시험 호출로 확인하세요. 새 모델이 나오면 CLI 를 최신 버전으로 올린 뒤 점검하면 목록에 들어옵니다.
           </p>
         </div>
       </div>

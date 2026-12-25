@@ -34,7 +34,7 @@
 | `POST /api/harness/detect`, `/generate`, `/save` | 하네스 생성기 |
 | `GET /api/memory?run=\|repo=`, `POST /api/memory/{id}/delete`, `POST /api/memory/{id}/move` | 장기 메모리. 실행이나 저장소 경로를 주면 그 저장소의 메모(`scope: "repo"`)도 함께 준다. 지우기·옮기기는 `{ scope, run?, repo? }` |
 | `POST /api/brief/number`, `/load`, `/save` | 프로젝트 브리프: 인수 조건에 ID 붙이기(`{ prd }`), 폴더의 `.nexus-brief.md` 읽기·쓰기(`{ path, brief, overwrite? }`, 내용이 다른 파일이 있으면 409 와 `exists`) |
-| `POST /api/engines/{id}/check`, `POST /api/engines/{id}/models`, `/models/delete` | 엔진 점검(설치, 버전, 짧은 시험 호출), `engines.toml` 에 모델 추가·삭제(`{ id, name, description? }`) |
+| `POST /api/engines/{id}/check`, `POST /api/engines/{id}/models`, `/models/delete` | 엔진 점검(설치, 버전, 짧은 시험 호출, 시험 호출에서 CLI 가 쓴 모델 `model`·`modelListed`. `{ model }` 없이 점검했고 그 모델이 목록에 없으면 목록 맨 앞에 더하고 `addedModel` 로 알린다), `engines.toml` 에 모델 추가·삭제(`{ id, name, description? }`) |
 | `GET /api/stats` | 실행 통계: 첫 검증 통과율, 자가 수정 성공률, 단계별 소요, 엔진 호출, 승인한 개선 제안의 전후. 시뮬레이션은 따로 센다 |
 | `GET /api/insights`, `POST /api/insights/propose`, `POST /api/insights/proposals/{id}` | 개선 제안 집계·생성·승인/반려 |
 | `GET /api/remote` | 원격 접속 상태(`enabled`, `publicUrl`, `mcpUrl`), 팀원, 연결(토큰 묶음), `remote.toml` 의 프로젝트(이 PC 의 경로 포함). 꺼져 있으면 켜지 못한 이유(`error`)와 `remote.toml` 예시(`example`) |
