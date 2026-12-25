@@ -394,6 +394,9 @@ pub enum EventBody {
         /// 실패했을 때의 종류(`engines::ErrorKind`)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<crate::engines::ErrorKind>,
+        /// 엔진 CLI 가 이번 호출에서 실제로 쓴 모델(CLI 출력에 적혀 있을 때). 모델을 고르지 않았으면 CLI 의 기본 모델이다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     #[serde(rename = "memory.saved", rename_all = "camelCase")]
     MemorySaved {

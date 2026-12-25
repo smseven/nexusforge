@@ -498,6 +498,8 @@ export type RunEventBody =
       promptChars?: number;
       bytes?: number;
       error?: EngineErrorKind | null;
+      /** 엔진 CLI 가 이 호출에서 실제로 쓴 모델(CLI 출력에 적혀 있을 때). 모델을 고르지 않았으면 CLI 의 기본 모델 */
+      model?: string | null;
     }
   | { type: 'memory.saved'; stepId: string; role: string; text: string; scope?: 'global' | 'repo' }
   | { type: 'turn.failed'; stepId: string; role: string; reason: string }

@@ -10,7 +10,7 @@ import { clipLine } from '@/lib/ui';
 
 import { ApprovalCard } from './ApprovalCard';
 import { encodeFiles, PendingFiles, useAttachments } from './Attachments';
-import { CallStatus } from './CallStatus';
+import { CallStatus, EngineBadge } from './CallStatus';
 import { Changes } from './Changes';
 import { Chat, type PendingFile } from './Chat';
 import { Dashboard } from './Dashboard';
@@ -1402,6 +1402,7 @@ export function Studio() {
       <div className="stepper">
         <ElapsedTime events={events} interactive={isChat} frozen={archived} />
         {!archived && <CallStatus call={run.call} progress={progress} />}
+        {run.engine && <EngineBadge engine={run.engine} />}
         {run.requestedBy && (
           <span className="badge-remote" title={`팀원 ${run.requestedBy.name}(${run.requestedBy.accountId}) 이 원격(MCP)으로 시작한 실행입니다. 승인은 그 팀원이 승인 페이지에서 하거나, 이 PC 에서 할 수 있습니다.`}>
             원격 · {run.requestedBy.name}

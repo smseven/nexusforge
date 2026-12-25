@@ -49,6 +49,11 @@ export interface RunView {
   instructions: InstructionFile[];
   /** 지금 답을 기다리는 엔진 호출 */
   call: { stepId: string; iteration: number; maxIterations: number; ts: number; engine: string } | null;
+  /**
+   * 이 실행에서 마지막으로 부른 엔진과, 그 엔진 CLI 가 실제로 쓴 모델(마지막으로 알려 준 것).
+   * `active` 면 지금 그 엔진의 답을 기다리는 중이다. 엔진을 아직 부르지 않았으면(시뮬레이션 포함) null.
+   */
+  engine: { name: string; model: string | null; active: boolean } | null;
   /** 원격(MCP)으로 시작한 실행이면 그 팀원: SOP 는 `run.started` 의 요청자, 대화는 첫 원격 지시의 사람 */
   requestedBy: Actor | null;
 }
@@ -130,6 +135,7 @@ export function deriveRun(sop: Sop, all: RunEvent[]): RunView {
     reviews: [],
     instructions: [],
     call: null,
+    engine: null,
     requestedBy: null,
   };
   const role = (id: string) => (view.roles[id] ??= emptyRole());
@@ -157,6 +163,8 @@ export function deriveRun(sop: Sop, all: RunEvent[]): RunView {
     switch (e.type) {
       case 'engine.started':
         view.call = { stepId: e.stepId, iteration: e.iteration, maxIterations: e.maxIterations, ts: e.ts, engine: e.engine };
+        // 모델은 답이 와야 알 수 있다. 같은 엔진이면 앞서 알려 준 모델을 그대로 보여 준다.
+        view.engine = { name: e.engine, model: view.engine?.name === e.engine ? view.engine.model : null, active: true };
         break;
       case 'checkpoint.restored':
         if (!sop.interactive) {
@@ -289,6 +297,7 @@ export function deriveRun(sop: Sop, all: RunEvent[]): RunView {
         break;
       case 'engine.call':
         if (!e.ok) Object.assign(role(e.role), { activity: '엔진 호출 실패', tone: 'bad' });
+        view.engine = { name: e.engine, model: e.model ?? (view.engine?.name === e.engine ? view.engine.model : null), active: false };
         break;
       case 'turn.failed':
         Object.assign(role(e.role), { activity: e.reason.split(/\r?\n/)[0], tone: 'bad' });
@@ -384,6 +393,8 @@ export function deriveRun(sop: Sop, all: RunEvent[]): RunView {
         break;
     }
   }
+  // 답을 기다리는 호출이 끝났으면(답, 단계 끝, 중단) 작동 중이 아니다.
+  if (view.engine) view.engine.active = view.call !== null;
   return view;
 }
 

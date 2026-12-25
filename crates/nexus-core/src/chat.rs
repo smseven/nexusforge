@@ -1267,13 +1267,13 @@ Now reply with the next JSON object."#,
             // SOP 중단 요청은 엔진 응답을 기다리지 않는다. future 를 버리면 CLI 프로세스도 종료된다(kill_on_drop).
             let answer = if self.sop_mode {
                 tokio::select! {
-                    answer = self.model.complete_observed(&prompt, &media, &on_bytes) => answer,
+                    answer = self.model.complete_reported(&prompt, &media, &on_bytes) => answer,
                     _ = run.stopped() => return Err(STOPPED_BY_USER.into()),
                 }
             } else {
                 // 대화의 중단 요청도 엔진 응답을 기다리지 않는다.
                 tokio::select! {
-                    answer = self.model.complete_observed(&prompt, &media, &on_bytes) => answer,
+                    answer = self.model.complete_reported(&prompt, &media, &on_bytes) => answer,
                     _ = &mut cancelled => return Err(STOPPED_BY_USER.into()),
                 }
             };
@@ -1287,8 +1287,9 @@ Now reply with the next JSON object."#,
                 prompt_chars,
                 bytes: bytes.load(Ordering::Relaxed),
                 error: answer.as_ref().err().map(error_kind),
+                model: answer.as_ref().ok().and_then(|(_, model)| model.clone()),
             });
-            let answer = answer.map_err(|e| format!("{e:#}"))?;
+            let answer = answer.map(|(answer, _)| answer).map_err(|e| format!("{e:#}"))?;
             // 답이 온 사이에 중단을 요청했으면 그 답의 행동(파일 쓰기, 명령)은 실행하지 않는다.
             if stopped() {
                 return Err(STOPPED_BY_USER.into());

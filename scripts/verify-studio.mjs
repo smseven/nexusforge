@@ -97,8 +97,8 @@ try {
   await page.goto('http://127.0.0.1:4778');
   await page.getByRole('tab', { name: 'SOP 실행', exact: true }).click();
   await page.getByLabel('SOP 선택').selectOption('app-delivery');
-  await page.locator('.react-flow__node').nth(10).waitFor();
-  assert.equal(await page.locator('.react-flow__node').count(), 11);
+  await page.locator('.react-flow__node').nth(12).waitFor();
+  assert.equal(await page.locator('.react-flow__node').count(), 13);
   await page.screenshot({ path: '.nexus/studio-roles.png', fullPage: true });
   await page.getByLabel('SOP 선택').selectOption('browser-fixture');
   await page.getByLabel('SOP AI 엔진 선택').selectOption(simulated ? '' : engine);
@@ -174,12 +174,15 @@ try {
     await page.getByRole('button', { name: '중단', exact: true }).waitFor();
     await page.getByRole('button', { name: '보내기', exact: true }).waitFor({ timeout: 300_000 });
     assert.equal(await page.locator('.bubble-error').count(), 0);
+    // 상태 줄에 이 실행의 엔진과, 그 CLI 가 답과 함께 알려 준 모델이 보인다.
+    const badge = (await page.locator('.badge-engine').textContent()) ?? '';
+    assert.match(badge, /^엔진 · .+ · (?!모델 미확인)\S+$/, badge);
     await page.getByRole('tab', { name: '파일', exact: true }).click();
     await page.getByRole('button', { name: /square\.test\.mjs/ }).waitFor();
     await page.screenshot({ path: '.nexus/studio-chat.png', fullPage: true });
   }
   assert.deepEqual(errors, []);
-  console.log(`PASS: ${simulated ? 'SIMULATED SOP (no LLM; chat not tested)' : `real ${engine} SOP and chat`}, main/sub design review, missing/truncated artifacts, HTML isolation, stop/resume, human approval and completion; no browser errors.`);
+  console.log(`PASS: ${simulated ? 'SIMULATED SOP (no LLM; chat not tested)' : `real ${engine} SOP and chat (engine · model badge)`}, main/sub design review, missing/truncated artifacts, HTML isolation, stop/resume, human approval and completion; no browser errors.`);
 } finally {
   await browser?.close();
   server.kill();

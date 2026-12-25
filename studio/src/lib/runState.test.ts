@@ -146,3 +146,28 @@ describe('deriveRun', () => {
     expect(view.reviews).toEqual([]);
   });
 });
+
+describe('엔진과 모델 표시', () => {
+  const call = (model?: string): RunEventBody => ({ type: 'engine.call', stepId: 'build', role: 'builder', engine: 'Claude', durationMs: 10, ok: true, iteration: 1, model });
+  const begin: RunEventBody = { type: 'engine.started', stepId: 'build', role: 'builder', engine: 'Claude', iteration: 1, maxIterations: 12, promptChars: 10 };
+
+  it('엔진을 부르지 않았으면 없다', () => {
+    expect(deriveRun(sop, log(started, start('build', 'builder'))).engine).toBeNull();
+  });
+
+  it('답을 기다리는 동안은 작동 중이고, 답에 적혀 온 모델을 보여 준다', () => {
+    expect(deriveRun(sop, log(started, start('build', 'builder'), begin)).engine).toEqual({ name: 'Claude', model: null, active: true });
+    const answered = log(started, start('build', 'builder'), begin, call('claude-opus-5-6'));
+    expect(deriveRun(sop, answered).engine).toEqual({ name: 'Claude', model: 'claude-opus-5-6', active: false });
+  });
+
+  it('다음 호출을 기다리는 동안과 모델을 알려 주지 않은 답에는 앞서 알려 준 모델을 그대로 쓴다', () => {
+    const again = log(started, start('build', 'builder'), begin, call('claude-opus-5-6'), begin);
+    expect(deriveRun(sop, again).engine).toEqual({ name: 'Claude', model: 'claude-opus-5-6', active: true });
+    expect(deriveRun(sop, log(started, start('build', 'builder'), begin, call('claude-opus-5-6'), begin, call())).engine?.model).toBe('claude-opus-5-6');
+  });
+
+  it('단계가 끝나면 작동 중이 아니다', () => {
+    expect(deriveRun(sop, log(started, start('build', 'builder'), begin, done('build', 'builder'))).engine?.active).toBe(false);
+  });
+});

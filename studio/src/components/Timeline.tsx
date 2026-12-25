@@ -290,6 +290,7 @@ export function EventRow({ e, roleName, restorer }: { e: RunEvent; roleName: (id
         <Row tone={e.ok ? 'dim' : 'bad'} tag="엔진">
           {e.engine}{' '}
           <small>
+            {e.model ? `${e.model} · ` : ''}
             {e.iteration ? `${e.iteration}회차 · ` : ''}
             {(e.durationMs / 1000).toFixed(1)}초{e.ok ? '' : ` · 실패${e.error ? `(${ERROR_LABEL[e.error]})` : ''}`}
           </small>
